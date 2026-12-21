@@ -65,7 +65,9 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(response)
 
-    do_REPORT = do_PROPFIND = do_GET = do_PUT = do_DELETE = do_MOVE = do_MKCOL = reply
+    do_COPY = do_REPORT = do_PROPFIND = do_GET = do_PUT = do_DELETE = do_MOVE = (
+        do_MKCOL
+    ) = reply
 
 
 class Suite(unittest.TestCase):
@@ -126,6 +128,27 @@ class Suite(unittest.TestCase):
         self.assertEqual(self.http.calls[-1][2]["If-Match"], '"abc"')
         self.assertEqual(self.call("read_contact", path="a.vcf")["content"], "data")
         self.assertEqual(self.call("read_event", path="a.ics")["etag"], '"abc"')
+
+    def test_management_requests(self):
+        self.call("search_events", query="Work & fun")
+        self.assertIn(b"Work &amp; fun", self.http.calls[-1][-1])
+        with self.assertRaises(ToolError):
+            self.call(
+                "check_availability", start="20261201T000000Z", end="20261202T000000Z"
+            )
+        self.assertIn(b"free-busy-query", self.http.calls[-1][-1])
+        result = self.call("search_files", query="100a.bin", max_folders=1)
+        self.assertTrue(result["truncated"])
+        self.assertIn("100a.bin", [row["path"] for row in result["items"]])
+        self.call("copy_file", path="a.bin", destination="copy file", etag='"abc"')
+        method, path, headers, _ = self.http.calls[-1]
+        self.assertEqual((method, path), ("COPY", "/drive/a.bin"))
+        self.assertTrue(headers["Destination"].endswith("/drive/copy%20file"))
+        self.assertEqual(headers["Overwrite"], "F")
+        self.assertEqual(headers["If-Match"], '"abc"')
+        self.call("move_directory", path="sub", destination="new", etag='"abc"')
+        self.assertEqual(self.http.calls[-1][:2], ("MOVE", "/drive/sub/"))
+        self.assertTrue(self.http.calls[-1][2]["Destination"].endswith("/drive/new/"))
 
     def test_files(self):
         payload = self.call("download_file", path="space here.bin")["base64"]

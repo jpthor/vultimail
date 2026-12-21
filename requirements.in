@@ -1,3 +1,4 @@
 mcp>=1.26,<2
 httpx>=0.28,<1
 defusedxml==0.7.1
+icalendar>=6.3,<7

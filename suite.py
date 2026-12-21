@@ -36,7 +36,9 @@ def guarded(fn):
             return {"warning": NOTICE, **result}
         except Denied:
             raise
-        except Exception:  # noqa: BLE001 - sanitize provider failures at the MCP boundary
+        except (
+            Exception
+        ):  # noqa: BLE001 - sanitize provider failures at the MCP boundary
             raise Denied(
                 "Request failed. Check local service and credentials. Verify state before retrying writes."
             ) from None
@@ -136,7 +138,9 @@ class DAV:
                     raise Denied("Response exceeds 5 MiB. Narrow the request.")
             return bytes(buf), reply.headers.get("etag", "")
 
-    def listing(self, path="", report=None, offset=0, limit=50, query="", exact=None):
+    def listing(
+        self, path="", report=None, offset=0, limit=50, query="", exact=None, scan=False
+    ):
         if not 1 <= limit <= 100 or not 0 <= offset <= 1000000:
             raise Denied("Invalid offset or limit.")
         raw, _ = self.request(
@@ -194,6 +198,8 @@ class DAV:
                     "bytes": prop.findtext(NS + "getcontentlength", ""),
                 }
             )
+        if scan:
+            return rows
         return {
             "items": rows[offset : offset + limit],
             "more": len(rows) > offset + limit,
@@ -224,19 +230,28 @@ def register_dav(server, cfg):
     def change(fn):
         return server.tool(annotations=WRITE)(guarded(fn))
 
-    def backend(name):
+    def backend(name, calendar="default"):
         if name not in services:
             raise Denied("Service not enabled.")
-        return DAV(name, services[name])
+        config = services[name]
+        api = DAV(name, config)
+        if calendar == "default":
+            return api
+        if name != "calendar" or calendar not in config.get("calendars", {}):
+            raise Denied("Unknown calendar.")
+        other = DAV(name, {**config, "url": config["calendars"][calendar]})
+        if other.origin != api.origin:
+            raise Denied("Additional calendars must use the same local adapter.")
+        return other
 
-    def record(name, path, content=None, etag=""):
+    def record(name, path, content=None, etag="", calendar="default"):
         suffix, kind, mime = {
             "calendar": (".ics", "VCALENDAR", "text/calendar"),
             "contacts": (".vcf", "VCARD", "text/vcard"),
         }[name]
         if "/" in path or not path.endswith(suffix):
             raise Denied("Use one resource filename in the configured collection.")
-        api = backend(name)
+        api = backend(name, calendar)
         if content is None:
             raw, tag = api.request("GET", path)
             return {"path": path, "etag": tag, "content": raw.decode("utf-8-sig")}
@@ -260,7 +275,11 @@ def register_dav(server, cfg):
 
         @tool
         def list_events(
-            start: str = "", end: str = "", offset: int = 0, limit: int = 50
+            start: str = "",
+            end: str = "",
+            offset: int = 0,
+            limit: int = 50,
+            calendar: str = "default",
         ) -> dict[str, object]:
             """List event paths. Optional UTC window uses YYYYMMDDTHHMMSSZ for both bounds."""
             report = None
@@ -272,26 +291,26 @@ def register_dav(server, cfg):
                     raise Denied("Invalid UTC time range.")
                 for bound in (start, end):
                     datetime.datetime.strptime(bound, "%Y%m%dT%H%M%SZ")
-                report = f'''<c:calendar-query xmlns:c="urn:ietf:params:xml:ns:caldav" xmlns:d="DAV:">
+                report = f"""<c:calendar-query xmlns:c="urn:ietf:params:xml:ns:caldav" xmlns:d="DAV:">
 <d:prop><d:getetag/></d:prop><c:filter><c:comp-filter name="VCALENDAR"><c:comp-filter name="VEVENT">
-<c:time-range start="{start}" end="{end}"/></c:comp-filter></c:comp-filter></c:filter></c:calendar-query>'''.encode()
-            return backend("calendar").listing(
+<c:time-range start="{start}" end="{end}"/></c:comp-filter></c:comp-filter></c:filter></c:calendar-query>""".encode()
+            return backend("calendar", calendar).listing(
                 report=report, offset=offset, limit=limit
             )
 
         @tool
-        def read_event(path: str) -> dict[str, object]:
+        def read_event(path: str, calendar: str = "default") -> dict[str, object]:
             """Read the original iCalendar resource, including recurrence and attendees."""
-            return record("calendar", path)
+            return record("calendar", path, calendar=calendar)
 
         if services["calendar"].get("write") is True:
 
             @change
             def save_event(
-                path: str, icalendar: str, etag: str = ""
+                path: str, icalendar: str, etag: str = "", calendar: str = "default"
             ) -> dict[str, object]:
                 """Create UID.ics or replace using its ETag. The server may notify attendees."""
-                return record("calendar", path, icalendar, etag)
+                return record("calendar", path, icalendar, etag, calendar)
 
     if "contacts" in services:
 
@@ -402,11 +421,13 @@ def register_dav(server, cfg):
     if deletable:
 
         @change
-        def delete_resource(service: str, path: str, etag: str) -> dict[str, object]:
+        def delete_resource(
+            service: str, path: str, etag: str, calendar: str = "default"
+        ) -> dict[str, object]:
             """Delete one calendar event, contact or file using a strong ETag. May be permanent."""
             if service not in deletable or not etag:
                 raise Denied("Deletion disabled or missing ETag.")
-            api = backend(service)
+            api = backend(service, calendar)
             relative(path)
             if service != "drive" and "/" in path:
                 raise Denied("Expected a resource filename.")
@@ -414,3 +435,7 @@ def register_dav(server, cfg):
                 raise Denied("No matching file found. Check path and ETag.")
             api.request("DELETE", path, headers=condition(etag))
             return {"deleted": path}
+
+    from management import register_management
+
+    register_management(services, tool, change, backend, record)
