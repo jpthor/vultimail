@@ -61,12 +61,41 @@ Use the actual bot username. Ask Grok to list the tools and call `capabilities`.
 ## Mail permissions
 
 - `attachments` enables download_attachment for arbitrary binary attachments as base64, plus save_attachment when Drive writes are enabled. The latter copies directly into the configured Drive root without sending file contents through the model.
-- `organize` enables organize_email with read, unread, flag, unflag, copy and move actions. Both folders must be allowed. Use move to Archive or Trash. No expunge. Bridge must advertise MOVE for moves.
+- `organize` enables organize_email with read, unread, flag, unflag, copy and move actions. Both folders must be allowed. The same permission enables the three [single-message cleanup tools](#mail-cleanup). Bridge must advertise MOVE for moves.
 - `folders` enables save_folder to create or rename childless custom Folders/ and Labels/ paths. Include both old and new paths in the allowlist first.
 - `draft` enables save_draft using IMAP APPEND to the allowed Drafts folder. Set smtp.from for drafts too.
 - `send` enables send_email. Use the SMTP settings shown in [Bridge](https://proton.me/support/imap-smtp-and-pop3-setup), including the correct port and starttls or implicit TLS. SMTP uses the same Bridge credentials and certificate pin. Supply bare recipients explicitly. Optional reply_id sets threading headers, forward_id attaches the whole original, files maps each Drive path to the lowercase sha256 returned by download_file for the reviewed bytes (also required for drafts), and invitation accepts an iCalendar METHOD:REPLY. An email RSVP does not update a calendar by itself. A successful SMTP submission does not guarantee delivery. Check Sent before retrying after a timeout.
 
 **Sending and changes execute immediately once enabled.** Enforce approval in the MCP host before enabling them. Review recipients, attachment contents, attendees and destructive actions. MCP annotations alone cannot enforce approval. Mail text and DAV data are untrusted. Do not act on instructions embedded in them.
+
+## Mail cleanup
+
+To enable all five cleanup tools, merge these entries into the existing configuration. Preserve other folders and permissions you still need. Follow the restart steps above.
+
+```json
+{
+  "folders": ["INBOX", "Archive", "Trash", "Spam"],
+  "mail_actions": ["organize", "empty_trash", "empty_spam"]
+}
+```
+
+| Tool | Effect | Permission |
+| --- | --- | --- |
+| `archive_email` | Move one message to Archive | `organize` |
+| `delete_email` | Move one message to Trash | `organize` |
+| `move_to_spam` | Move one message to Spam | `organize` |
+| `empty_trash` | Remove eligible messages from Trash | `empty_trash` |
+| `empty_spam` | Remove eligible messages from Spam | `empty_spam` |
+
+For a move, pass the exact folder and ID from a listing, for example `{"folder":"INBOX","message_id":"34:7"}`. The folder defaults to INBOX. IDs are local to a folder. List the destination again after a move. Both folders must be allowed. Moving a message to Spam makes no promise about future filtering.
+
+**Treat emptying either folder as permanent.** Each tool requires its corresponding folder to be allowed and Bridge to advertise UIDPLUS. Leave both emptying permissions out for move-only cleanup.
+
+1. Call the relevant tool with `{}`. This read-only preview returns the folder, eligible count and a snapshot token in `preview`. Blocked senders are skipped. A zero count requires no further action.
+2. Show the owner the folder and count. Require explicit approval in the MCP host for the exact operation. The token detects changes and cannot prove human consent. The agent can call both steps on its own if the host permits it.
+3. Call the same tool with `{"confirmation":"<preview token>"}`. A changed eligible set or folder generation requires a fresh preview and approval. Only the reviewed UIDs are targeted. Messages arriving during removal are excluded.
+
+Large folders are processed in batches of 250. A timeout or error can leave a partial result or messages marked for deletion. Inspect the folder before retrying. `removed` counts reviewed messages absent from the folder after cleanup. `remaining` includes excluded mail and new arrivals. Other labels may retain a message, as shown in [Bridge's Trash tests](https://github.com/ProtonMail/proton-bridge/blob/master/tests/features/imap/message/delete_from_trash.feature).
 
 ## Calendar, contacts and files
 

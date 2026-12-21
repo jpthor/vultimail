@@ -54,6 +54,8 @@ def settings():
     cfg = json.loads(path.read_text())
     if not re.fullmatch("[0-9a-f]{64}", cfg["sha256"]):
         raise Refused("Invalid certificate fingerprint.")
+    if not isinstance(cfg.get("mail_actions", []), list) or not isinstance(cfg.get("folders"), list):
+        raise Refused("Mail permissions and folders must be lists.")
     return cfg
 
 
@@ -114,7 +116,7 @@ def mailbox(action, folder, writable=False):
     try:
         cfg = settings()
         check_folder(folder, cfg)
-        if writable and "organize" not in cfg.get("mail_actions", []):
+        if writable and action not in cfg.get("mail_actions", []):
             raise Refused("Mailbox is read-only.")
         with connect(cfg) as client:
             value(client.select('"' + folder + '"', readonly=not writable))
@@ -123,7 +125,7 @@ def mailbox(action, folder, writable=False):
                 raise Refused("Missing UIDVALIDITY.")
             yield client, version, cfg
         result = "ok"
-    except Refused:
+    except (Refused, Denied):
         raise
     except Exception:  # noqa: BLE001 - prevent IMAP details from reaching clients
         result = "error"
@@ -348,6 +350,45 @@ def read_attachment(
     return read(folder, message_id, number)
 
 
+def supports(client, feature):
+    return feature in b" ".join(value(client.capability())).upper().split()
+
+
+def empty_mailbox(folder, confirmation):
+    permission = {"Trash": "empty_trash", "Spam": "empty_spam"}[folder]
+    with mailbox(permission, folder, writable=bool(confirmation)) as (client, version, cfg):
+        if permission not in cfg.get("mail_actions", []):
+            raise Denied("Folder cleanup is disabled.")
+        if not supports(client, b"UIDPLUS"):
+            raise Denied("UIDPLUS is required for targeted removal.")
+        raw = value(client.uid("SEARCH", None, "ALL"))[0].split()
+        if any(not re.fullmatch(rb"[1-9][0-9]{0,9}", uid) for uid in raw):
+            raise Denied("Invalid folder snapshot.")
+        ids = sorted({int(uid) for uid in raw})
+        if cfg.get("blocked_senders"):
+            ids = [uid for uid in ids if allowed(fetch(client, str(uid), HEADERS), cfg)]
+        # Bind approval to this account, folder generation and exact set of UIDs.
+        snapshot = json.dumps([cfg["username"], cfg["sha256"], folder, version, ids])
+        token = hashlib.sha256(snapshot.encode()).hexdigest()
+        if not confirmation:
+            return {"folder": folder, "eligible": len(ids), "preview": token if ids else ""}
+        if not ids or not hmac.compare_digest(token, confirmation):
+            raise Denied("Folder changed or preview invalid. Preview again.")
+
+        # Never issue bare EXPUNGE or CLOSE. Other clients can flag new mail
+        # for deletion while cleanup runs. Keep each UID command below 4 KiB.
+        for start in range(0, len(ids), 250):
+            batch = ",".join(map(str, ids[start:start + 250]))
+            if client.uid("STORE", batch, "+FLAGS.SILENT", r"(\Deleted)")[0] != "OK":
+                raise Denied("Flagging failed. Check for partial changes before retrying.")
+            if client.uid("EXPUNGE", batch)[0] != "OK":
+                raise Denied("Expunge failed. Check for messages still flagged for deletion.")
+        remaining = value(client.uid("SEARCH", None, "ALL"))[0].split()
+        if set(ids).intersection(map(int, remaining)):
+            raise Denied("Some targeted messages remain. Check the folder before retrying.")
+        return {"folder": folder, "removed": len(ids), "remaining": len(remaining)}
+
+
 def register_mail(host, cfg):
     def extra(fn):
         return host.tool(annotations=READ)(guarded(fn))
@@ -473,12 +514,7 @@ def register_mail(host, cfg):
 
     if "organize" in actions:
 
-        @mutation
-        def organize_email(
-            message_id: str, action: str, folder: str = "INBOX", destination: str = ""
-        ) -> dict[str, object]:
-            """Mark read/unread, flag/unflag, move or copy. Archive or trash by moving to that
-            allowed folder. No permanent expunge or fallback deletions."""
+        def organize(message_id, action, folder, destination):
             with mailbox("organize", folder, writable=True) as (
                 client,
                 version,
@@ -492,8 +528,11 @@ def register_mail(host, cfg):
                     raise Denied("Message unavailable.")
                 if action in ("move", "copy"):
                     check_folder(destination, config)
-                    if action == "move" and "MOVE" not in client.capabilities:
-                        raise Denied("IMAP MOVE is unavailable.")
+                    if action == "move":
+                        if folder == destination:
+                            raise Denied("Message is already in the destination folder.")
+                        if not supports(client, b"MOVE"):
+                            raise Denied("IMAP MOVE is unavailable.")
                     result = client.uid(action.upper(), uid, client._quote(destination))
                 elif action in ("read", "unread", "flag", "unflag"):
                     op = "-" if action.startswith("un") else "+"
@@ -504,6 +543,44 @@ def register_mail(host, cfg):
                 if result[0] != "OK":
                     raise Denied("IMAP rejected the change.")
                 return {"accepted": True}
+
+        @mutation
+        def organize_email(
+            message_id: str, action: str, folder: str = "INBOX", destination: str = ""
+        ) -> dict[str, object]:
+            """Mark read/unread, flag/unflag, move or copy between allowed folders."""
+            return organize(message_id, action, folder, destination)
+
+        @mutation
+        def archive_email(message_id: str, folder: str = "INBOX") -> dict[str, object]:
+            """Move one message from the specified folder to Archive."""
+            return organize(message_id, "move", folder, "Archive")
+
+        @mutation
+        def delete_email(message_id: str, folder: str = "INBOX") -> dict[str, object]:
+            """Move one message to Trash. Never permanently delete it."""
+            return organize(message_id, "move", folder, "Trash")
+
+        @mutation
+        def move_to_spam(message_id: str, folder: str = "INBOX") -> dict[str, object]:
+            """Move one message from the specified folder to Spam."""
+            return organize(message_id, "move", folder, "Spam")
+
+    if "empty_trash" in actions and "Trash" in cfg["folders"]:
+
+        @mutation
+        def empty_trash(confirmation: str = "") -> dict[str, object]:
+            """Preview Trash with no arguments. Only after explicit owner approval,
+            pass preview as confirmation to permanently remove eligible messages."""
+            return empty_mailbox("Trash", confirmation)
+
+    if "empty_spam" in actions and "Spam" in cfg["folders"]:
+
+        @mutation
+        def empty_spam(confirmation: str = "") -> dict[str, object]:
+            """Preview Spam with no arguments. Only after explicit owner approval,
+            pass preview as confirmation to permanently remove eligible messages."""
+            return empty_mailbox("Spam", confirmation)
 
     if "folders" in actions:
 
