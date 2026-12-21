@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ $# -lt 1 || $# -gt 2 || $1 == --help ]]; then
+  echo 'Usage: sudo ./install.sh BOT_LINUX_USER [verified-protonmail-bridge.deb]'
+  exit 0
+fi
+[[ $EUID == 0 ]] || { echo 'Run with sudo.' >&2; exit 1; }
+root=$(cd -- "$(dirname -- "$0")" && pwd)
+# shellcheck source=deploy/preflight.sh
+source "$root/deploy/preflight.sh"
+bot=$1
+vultimail_bot_user_ok "$bot" ||
+  { echo 'Specify an existing non-root bot user.' >&2; exit 1; }
+if ! vultimail_supported_os; then
+  echo 'Requires Ubuntu 22.04+ or Debian 12+.' >&2
+  exit 1
+fi
+mode=$(vultimail_init_mode)
+packages=(python3-venv socat ca-certificates)
+if [[ $# == 2 ]]; then
+  deb=$(realpath "$2")
+  [[ $(dpkg-deb -f "$deb" Package) == protonmail-bridge ]] ||
+    { echo 'Expected official protonmail-bridge package.' >&2; exit 1; }
+  packages+=("$deb" pass gnupg)
+fi
+cd -- "$root"
+umask 022
+apt-get update
+apt-get install -y --no-install-recommends "${packages[@]}"
+base=/opt/vultimail
+install -d -o root -g root -m 0755 "$base"
+install -d -o root -g root -m 0700 /etc/vultimail
+getent group vultimail-clients >/dev/null || groupadd --system vultimail-clients
+python3 -m venv "$base/venv"
+"$base/venv/bin/python" -Im pip --isolated install --only-binary=:all: --require-hashes -r requirements.txt
+install -m 0644 vultimail.py configure.py deploy/check.py "$base/"
+install -m 0755 deploy/vultimail-{mcp,configure,ctl} /usr/local/bin/
+"$base/venv/bin/python" -I -B "$base/vultimail.py" </dev/null
+if [[ $mode == systemd ]]; then
+  if [[ -x /usr/local/bin/vultimail-ctl ]]; then
+    /usr/local/bin/vultimail-ctl stop >/dev/null 2>&1 || true
+  fi
+  install -m 0644 deploy/vultimail.socket deploy/vultimail@.service /etc/systemd/system/
+  systemctl daemon-reload
+  systemctl enable --now vultimail.socket
+else
+  if getent passwd vultimail >/dev/null; then
+    :
+  else
+    useradd --system --user-group --home-dir /nonexistent --shell /usr/sbin/nologin \
+      --comment 'VultiMail worker' vultimail
+  fi
+  install -m 0755 deploy/vultimail-supervisor.py "$base/vultimail-supervisor.py"
+  install -d -o root -g root -m 0755 /run/vultimail
+  touch /var/log/vultimail.log
+  chown root:root /var/log/vultimail.log
+  chmod 0600 /var/log/vultimail.log
+  if [[ -d /run/systemd/system ]]; then
+    systemctl disable --now vultimail.socket >/dev/null 2>&1 || true
+  fi
+  rm -f /etc/systemd/system/vultimail.socket /etc/systemd/system/vultimail@.service
+  /usr/local/bin/vultimail-ctl restart
+fi
+usermod -aG vultimail-clients "$bot"
+echo "Restart the bot's login or service to pick up its new group."
+echo 'Start Bridge under a separate trusted user, then run sudo /usr/local/bin/vultimail-configure.'
+echo 'Set your MCP client command to /usr/local/bin/vultimail-mcp (no arguments).'
+if [[ $mode == standalone ]]; then
+  echo 'No systemd is running. Manage the socket listener with sudo vultimail-ctl start|stop|status.'
+  echo 'After a reboot, start the listener again with sudo vultimail-ctl start.'
+fi

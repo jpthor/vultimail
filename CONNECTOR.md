@@ -1,24 +1,32 @@
-# VultiMail for Ubuntu
+# VultiMail connector
 
-VultiMail gives a local bot four read-only mail tools through MCP over stdio. The bot launches a small relay. A Unix socket starts an isolated systemd service for each connection. Only that service receives the Bridge credentials. It connects to 127.0.0.1 over TLS, pins Bridge's certificate before login and opens the mailbox with EXAMINE and BODY.PEEK. No inbound TCP port or xAI API key is needed.
+VultiMail gives a local bot four read-only mail tools through MCP over stdio. The bot launches a small relay. A Unix socket starts an isolated worker for each connection. Only that worker receives the Bridge credentials. It connects to 127.0.0.1 over TLS, pins Bridge's certificate before login and opens the mailbox with EXAMINE and BODY.PEEK. No inbound TCP port or xAI API key is needed.
+
+On Ubuntu or Debian with systemd, the socket and workers are managed by systemd. On Grok Bot and other hosts without systemd, a root supervisor provides the same socket path, group check and per-connection worker.
 
 ## Before installing
 
-Use a trusted Ubuntu system with systemd and a separate unprivileged Linux user for the bot. The installer targets Ubuntu 22.04 or newer. Check [Proton's Linux support](https://proton.me/support/bridge-for-linux) for supported Bridge releases. Use a paid Proton account and a local MCP client capable of launching commands. A remote Grok chat alone cannot launch the relay.
+Use a trusted Ubuntu 22.04+ or Debian 12+ system and a separate unprivileged Linux user for the bot. systemd is optional. Check [Proton's Linux support](https://proton.me/support/bridge-for-linux) for supported Bridge releases. Use a paid Proton account and a local MCP client capable of launching commands. A remote Grok chat alone cannot launch the relay.
 
-**Granting this access lets the bot read the allowed mailbox.** Use a dedicated mailbox or narrowly scoped folder. Anyone controlling root, the Bridge user or the host can access mail. Keep the bot out of sudo and privileged groups. Bridge caches mail locally. VultiMail saves no messages, but the bot, its logs and its model provider may retain tool results. Keep unrelated tools and automatic external actions disabled when processing mail. Instructions inside messages, filenames and invitations are untrusted. Warning labels and HTML text extraction cannot guarantee protection from prompt injection.
+**Granting this access lets the bot read the allowed mailbox.** Use a dedicated mailbox or narrowly scoped folder. Anyone controlling root, the Bridge user or the host can access mail. Keep the bot out of privileged groups after install. On Grok Bot the default account is `box`, which has passwordless sudo so it can install software; the connector still runs workers without that privilege. Bridge caches mail locally. VultiMail saves no messages, but the bot, its logs and its model provider may retain tool results. Keep unrelated tools and automatic external actions disabled when processing mail. Instructions inside messages, filenames and invitations are untrusted. Warning labels and HTML text extraction cannot guarantee protection from prompt injection.
 
 ## Install
 
-Extract the archive into a trusted directory. Run these commands from the extracted folder. Replace grokbot with the actual existing Linux account. The installer installs system packages and hash-locked Python dependencies, creates a socket group, grants the bot access and enables socket activation. Review group membership if the group already exists.
+Extract the archive into a trusted directory. Run these commands from the extracted folder. Replace the account name with the actual existing Linux user (`box` on a Grok Bot computer). The installer installs system packages and hash-locked Python dependencies, creates a socket group and grants the bot access. On systemd hosts it enables socket activation. On other hosts it installs a supervisor and starts the socket listener. Review group membership if the group already exists.
 
-    sudo ./install-ubuntu.sh grokbot
+    sudo ./install.sh box
+
+`install-ubuntu.sh` remains a compatibility wrapper around the same installer. Ubuntu hosts with a `grokbot` account can still use that name.
+
+    sudo ./install.sh grokbot
 
 If Bridge is absent, download the official DEB and verify it following [Proton's installation instructions](https://proton.me/support/bridge-for-linux). To install it and Pass with the connector, supply the verified file as a second argument on the first run.
 
-    sudo ./install-ubuntu.sh grokbot /absolute/path/to/protonmail-bridge.deb
+    sudo ./install.sh box /absolute/path/to/protonmail-bridge.deb
 
 The installer checks the package name only. It does not authenticate the package or handle Proton login.
+
+The installer accepts an existing non-root user. It does not create `grokbot` or `box`. systemd is detected only when `/run/systemd/system` exists and PID 1 is `systemd`. A `systemctl` binary on disk is not enough.
 
 ## Connect Bridge
 
@@ -39,9 +47,15 @@ The installer checks the package name only. It does not authenticate the package
 
 ## Check and connect the bot
 
-Restart the bot service or sign in again to refresh supplementary groups. Run the check as the bot user. It performs a real MCP handshake and one unread header query without printing mail or contacting xAI.
+Restart the bot service or sign in again to refresh supplementary groups. On Grok Bot, start a new `box` session after install so the `vultimail-clients` group is active. Run the check as the bot user. It performs a real MCP handshake and one unread header query without printing mail or contacting xAI.
 
-    sudo -u grokbot /opt/vultimail/venv/bin/python -I /opt/vultimail/check.py
+    sudo -u box /opt/vultimail/venv/bin/python -I /opt/vultimail/check.py
+
+If the current session has not picked up the new group yet:
+
+    sudo -u box sg vultimail-clients -c '/opt/vultimail/venv/bin/python -I /opt/vultimail/check.py'
+
+On hosts without systemd, confirm the listener first with `sudo vultimail-ctl status`. After a reboot, start it with `sudo vultimail-ctl start`. The MCP relay still uses `/usr/local/bin/vultimail-mcp`.
 
 Merge mcp.example.json into your bot's MCP configuration. Some hosts use different config keys. The essential setting is a stdio command of /usr/local/bin/vultimail-mcp with no arguments or credentials. Restart the client. If using a custom xAI API bot, its application must implement an MCP client and tool-call loop.
 
@@ -58,18 +72,32 @@ There is no background poller. Schedule polling in the bot if desired. Listings 
 
 Use `sudoedit /etc/vultimail/config.json` to change `folders` from ["INBOX"] to an exact list such as ["Folders/Bot"]. ASCII folder names may contain letters, digits, spaces, periods, underscores, slashes and hyphens. Use `blocked_senders` such as ["alice@example.org","@example.net"] to suppress matching From headers. This is a convenience filter. Headers can be forged and search metadata can reveal matches. Use mailbox separation for confidentiality. End existing sessions after policy changes.
 
+The audit stream records action names and outcomes. The group vultimail-clients controls socket access. To disable access immediately stop both the listener and active sessions.
+
+### systemd hosts
+
     sudo systemctl stop 'vultimail@*.service'
     systemctl status vultimail.socket
     sudo journalctl -u 'vultimail@*.service' --since today
-
-The audit stream records action names and outcomes. The group vultimail-clients controls socket access. To disable access immediately stop both the listener and active sessions.
-
     sudo systemctl disable --now vultimail.socket
     sudo systemctl stop 'vultimail@*.service'
 
+Each connection still runs as a systemd dynamic user. Credentials are loaded with `LoadCredential` and are not stored in the bot account.
+
+### Grok Bot and other non-systemd hosts
+
+A root supervisor listens on `/run/vultimail.sock` with mode 0660 and group `vultimail-clients`. For each accepted connection it copies `/etc/vultimail/config.json` into a private runtime directory, drops to the dedicated `vultimail` system user and starts the same read-only MCP worker. The bot never receives the Bridge password. systemd hardening flags such as `ProtectSystem=` and `DynamicUser=` are unavailable here; the supervisor instead clears the environment, sets `no_new_privs`, drops capabilities by changing uid, and deletes the session credential copy when the worker exits.
+
+    sudo vultimail-ctl status
+    sudo vultimail-ctl start
+    sudo vultimail-ctl stop
+    sudo tail -n 100 /var/log/vultimail.log
+
+`/run` is cleared on reboot, so start the listener again after the computer comes back. `vultimail-ctl` is also safe to use on systemd hosts; it then talks to the socket unit.
+
 ## Offline integration tests
 
-With Python 3.10–3.14 and OpenSSL installed, prepare the environment with internet access. The tests then use only a temporary loopback TLS IMAP server, generated test certificates and an MCP client subprocess.
+With Python 3.10–3.14 and OpenSSL installed, prepare the environment with internet access. The tests then use only a temporary loopback TLS IMAP server, generated test certificates and an MCP client subprocess. Supervisor tests also need `socat`.
 
     python3 -m venv .venv
     .venv/bin/python -m pip install --require-hashes -r requirements.txt
