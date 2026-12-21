@@ -34,9 +34,9 @@ jobs:
         run: |
           sudo useradd --create-home suitebot
           sudo ln -s /bin/false /usr/local/bin/protonmail-bridge
-          sudo ./install.sh suitebot --full
+          sudo ./install.sh suitebot --full --protonlite
           /opt/vultimail/carbonate --help
           /opt/vultimail/rclone help backends | grep protondrive
-          systemd-analyze verify /etc/systemd/user/vultimail-{carbonate,drive,simplelogin}.service
+          systemd-analyze verify /etc/systemd/user/vultimail-{carbonate,drive,simplelogin,protonlite}.service
           test -x /usr/local/bin/vultimail-setup
           test -x /usr/local/bin/vultimail-status

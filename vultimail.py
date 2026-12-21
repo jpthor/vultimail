@@ -55,6 +55,12 @@ def settings():
         Path(os.environ.get("CREDENTIALS_DIRECTORY", "/etc/vultimail")) / "config.json"
     )
     cfg = json.loads(path.read_text())
+    if cfg.get("backend") == "protonlite":
+        if set(cfg) - {"backend", "protonlite", "simplelogin"}:
+            raise Refused("Unexpected credentials for ProtonLite.")
+        return cfg
+    if cfg.get("backend", "bridge") != "bridge":
+        raise Refused("Unsupported backend.")
     if not re.fullmatch("[0-9a-f]{64}", cfg["sha256"]):
         raise Refused("Invalid certificate fingerprint.")
     if not isinstance(cfg.get("mail_actions", []), list) or not isinstance(cfg.get("folders"), list):
@@ -813,6 +819,20 @@ def deliver(cfg, msg, recipients):
         client.close()
 
 
+def configured_server(cfg):
+    if cfg.get("backend") == "protonlite":
+        import lite
+        # Fresh registry excludes the module-level Bridge tools, even on adapter failure.
+        backend = FastMCP("VultiMail", instructions=(
+            "Read-only ProtonLite metadata. Never open a Proton login page, ask for credentials "
+            "or use other tools for access. Check capabilities. On failure stop and refer the "
+            "owner to vultimail-setup --protonlite. " + WARNING), log_level="ERROR")
+        lite.register(backend, cfg)
+        return backend
+    register_mail(server, cfg)
+    return server
+
+
 if __name__ == "__main__":
     logging.disable(logging.CRITICAL)
     # The installer starts with no credentials as an import smoke test.
@@ -820,5 +840,5 @@ if __name__ == "__main__":
         os.environ.get("CREDENTIALS_DIRECTORY")
         or Path("/etc/vultimail/config.json").is_file()
     ):
-        register_mail(server, settings())
+        server = configured_server(settings())
     server.run(transport="stdio")

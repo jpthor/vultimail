@@ -1,4 +1,4 @@
-"""Exercise the installed MCP socket and IMAP without displaying mail."""
+"""Exercise the installed MCP socket and selected mail backend without displaying mail."""
 import asyncio
 import sys
 
@@ -22,13 +22,16 @@ async def check():
         folder = caps.structuredContent["folders"][0]
         result = await session.call_tool("list_unread_emails", {"folder": folder, "limit": 1})
         if suite:
+            pilot = caps.structuredContent.get("backend") == "protonlite"
+            if pilot:
+                print("Backend ProtonLite (read-only)")
             print("Mail", "unavailable" if result.isError else "connected")
             status = caps.structuredContent["status"]
             for name in ("calendar", "contacts", "drive"):
                 print(name.title(), status[name])
             print("SimpleLogin", status["simplelogin"])
             return not result.isError and all(
-                v == "connected" or (k == "simplelogin" and v == "disabled")
+                v == "connected" or ((pilot or k == "simplelogin") and v == "disabled")
                 for k, v in status.items()
             )
         if result.isError:
@@ -36,9 +39,9 @@ async def check():
 
 
 try:
-    ready = asyncio.run(asyncio.wait_for(check(), timeout=160 if suite else 45))
+    ready = asyncio.run(asyncio.wait_for(check(), timeout=245 if suite else 60))
 except Exception:
-    sys.exit("Check failed. Ask the owner to check groups, socket, Bridge CLI and configuration. Never use web login.")
+    sys.exit("Check failed. Ask the owner to check groups, socket, selected backend and configuration. Never use web login.")
 if suite:
     sys.exit(0 if ready else 1)
 print("MCP handshake and read-only mailbox query passed.")

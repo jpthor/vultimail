@@ -14,6 +14,8 @@ def configure():
     os.umask(0o077)
     directory = Path("/etc/vultimail")
     path = directory / "config.json"
+    if (directory / "before-protonlite.json").exists():
+        raise SystemExit("Restore the prior configuration with vultimail-setup --restore first.")
     if path.exists() and input("Replace credentials and reset all optional services and permissions? [y/N] ") != "y":
         return
     cert = Path(input("Path to Bridge exported public PEM certificate: ").strip())

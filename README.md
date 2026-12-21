@@ -1,5 +1,7 @@
 # VultiMail private mail setup
 
+For a single owner session across four services, see the optional [read-only ProtonLite pilot](PROTONLITE.md). It exposes selected metadata only.
+
 For Mail, Calendar, Contacts, Drive and SimpleLogin through one MCP connection, use the [full suite installer and owner wizard](SUITE.md#full-suite-installation).
 
 For the bot integration on Ubuntu, Debian or a Grok Bot computer, see the [VultiMail connector installation and verification guide](CONNECTOR.md).

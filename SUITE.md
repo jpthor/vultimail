@@ -1,5 +1,7 @@
 # Suite tools for Grok
 
+For a single owner session across four services, see the optional [read-only ProtonLite pilot](PROTONLITE.md). It exposes selected metadata only.
+
 Start with [the connector installer](CONNECTOR.md). VultiMail implements MCP operations only. Your bot decides when to call them. There is no model, scheduler, vault integration or persistent index here.
 
 ## Full suite installation

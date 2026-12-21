@@ -4,19 +4,20 @@ set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
 useradd --create-home box
 if [[ $1 == systemd ]]; then
-  ./install-ubuntu.sh box
+  ./install-ubuntu.sh box --protonlite
   systemctl is-active vultimail.socket
 else
-  ./install.sh box
+  ./install.sh box --protonlite
   vultimail-ctl status
 fi
 python=/opt/vultimail/venv/bin/python
 # Use a copy accessible to the unprivileged test account on both runners.
 work=$(mktemp -d)
-cp -R tests deploy install.sh install-ubuntu.sh vultimail.py suite.py simplelogin.py management.py configure.py "$work/"
+cp -R tests deploy install.sh install-ubuntu.sh vultimail.py lite.py suite.py simplelogin.py management.py configure.py "$work/"
 chmod 755 "$work"
 cd "$work"
-runuser -u box -- "$python" -B -m unittest discover -s tests -v
+"$python" -I -c 'import importlib.util; assert importlib.util.find_spec("protonlite") is None'
+runuser -u box -- env VULTIMAIL_TEST_LITE_PYTHON=/opt/vultimail/lite-venv/bin/python "$python" -B -m unittest discover -s tests -v
 # Tool discovery exercises the installed relay and credential handoff.
 echo '{"sha256":"0000000000000000000000000000000000000000000000000000000000000000","folders":["INBOX"]}' >/etc/vultimail/config.json
 chmod 600 /etc/vultimail/config.json
