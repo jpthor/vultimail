@@ -119,6 +119,16 @@ class Supervisor(unittest.TestCase):
         self.assertEqual(self.pidfile.read_text().strip(), str(self.proc.pid))
         self.assertEqual(self.config.stat().st_mode & 0o777, 0o600)
 
+    def test_duplicate_start_preserves_listener(self):
+        original = self.socket_path.stat()
+        duplicate = subprocess.run(self.proc.args, capture_output=True, text=True, timeout=5)
+        self.assertNotEqual(duplicate.returncode, 0)
+        self.assertIn("already running", duplicate.stderr)
+        self.assertEqual(self.pidfile.read_text().strip(), str(self.proc.pid))
+        self.assertEqual(self.socket_path.stat().st_ino, original.st_ino)
+        with self.connect():
+            self.assertIsNone(self.proc.poll())
+
     def test_mcp_over_socket(self):
         async def exercise():
             params = StdioServerParameters(

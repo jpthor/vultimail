@@ -1,0 +1,25 @@
+name: Linux connector
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        host: [ubuntu-systemd, debian-standalone]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Debian 13 without systemd
+        if: matrix.host == 'debian-standalone'
+        run: docker run --rm --init -v "$PWD:/src:ro" -w /src debian:13 bash tests/linux.sh standalone
+      - name: Ubuntu 24.04 with systemd
+        if: matrix.host == 'ubuntu-systemd'
+        run: sudo bash tests/linux.sh systemd

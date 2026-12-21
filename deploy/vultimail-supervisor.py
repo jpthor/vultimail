@@ -225,13 +225,26 @@ def serve(args):
         raise SystemExit("Run the installed supervisor as root.")
     os.umask(0o022)
     runtime = Path(args.runtime_dir)
-    sessions = prepare_runtime(runtime, args.socket)
+    runtime.mkdir(mode=0o755, parents=True, exist_ok=True)
     pidfile = args.pidfile or str(runtime / "supervisor.pid")
     log_path = args.log
     Path(log_path).parent.mkdir(parents=True, exist_ok=True)
     if args.daemon:
         daemonize(log_path)
+    # Lock in the final daemon process before touching the listener or sessions.
     pid_fd = write_pidfile(pidfile)
+    try:
+        serve_locked(args, runtime, log_path)
+    finally:
+        # Keep one stable lock inode across restarts, including failed binds.
+        try:
+            os.ftruncate(pid_fd, 0)
+        finally:
+            os.close(pid_fd)
+
+
+def serve_locked(args, runtime, log_path):
+    sessions = prepare_runtime(runtime, args.socket)
     log_fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
     server = bind_socket(args.socket, args.client_group)
     children = {}
@@ -313,11 +326,6 @@ def serve(args):
             except ProcessLookupError:
                 pass
         os.close(log_fd)
-        os.close(pid_fd)
-        try:
-            os.unlink(pidfile)
-        except FileNotFoundError:
-            pass
 
 
 def main(argv=None):

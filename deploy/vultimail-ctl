@@ -14,7 +14,8 @@ systemd_running() {
 running_pid() {
   if [ -f "$pidfile" ]; then
     pid=$(cat "$pidfile" 2>/dev/null || true)
-    if [ -n "${pid:-}" ] && kill -0 "$pid" 2>/dev/null; then
+    if [ -n "${pid:-}" ] && kill -0 "$pid" 2>/dev/null &&
+       tr '\0' '\n' <"/proc/$pid/cmdline" 2>/dev/null | grep -Fxq "$supervisor"; then
       printf '%s\n' "$pid"
       return 0
     fi
@@ -63,7 +64,7 @@ stop_standalone() {
       kill -9 "$pid" 2>/dev/null || true
     fi
   fi
-  rm -f "$socket" "$pidfile"
+  # Only the locked supervisor may remove the socket or clear its PID.
   echo "VultiMail supervisor stopped."
 }
 
