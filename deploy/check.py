@@ -25,5 +25,5 @@ async def check():
 try:
     asyncio.run(asyncio.wait_for(check(), timeout=45))
 except Exception:
-    sys.exit("Check failed. Verify group membership, socket listener, Bridge and configuration.")
+    sys.exit("Check failed. Ask the owner to check groups, socket, Bridge CLI and configuration. Never use web login.")
 print("MCP handshake and read-only mailbox query passed.")

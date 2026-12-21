@@ -4,7 +4,7 @@ For the bot integration on Ubuntu, Debian or a Grok Bot computer, see the [Vulti
 
 For calendar, contacts, files, mail actions and email verification alerts, see [suite setup](SUITE.md).
 
-Use one personal Proton mailbox with a custom domain you control. Use Proton's web and mobile apps directly. No computer at home needs to stay online. Proton controls live mail service. Domain ownership lets you move future delivery elsewhere, but does not give you access to stored mail during an outage.
+Use one personal Proton mailbox with a custom domain you control. For agent access, use the [local CLI setup](CONNECTOR.md#connect-bridge). Only the owner signs in through the Bridge CLI. Agents must never use a Proton sign-in page. The domain administration steps below are for the owner. No computer at home needs to stay online. Proton controls live mail service. Domain ownership lets you move future delivery elsewhere, but does not give you access to stored mail during an outage.
 
 ## Before switching
 
