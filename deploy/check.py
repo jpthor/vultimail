@@ -26,13 +26,17 @@ async def check():
             status = caps.structuredContent["status"]
             for name in ("calendar", "contacts", "drive"):
                 print(name.title(), status[name])
-            return not result.isError and all(v == "connected" for v in status.values())
+            print("SimpleLogin", status["simplelogin"])
+            return not result.isError and all(
+                v == "connected" or (k == "simplelogin" and v == "disabled")
+                for k, v in status.items()
+            )
         if result.isError:
             raise RuntimeError()
 
 
 try:
-    ready = asyncio.run(asyncio.wait_for(check(), timeout=110 if suite else 45))
+    ready = asyncio.run(asyncio.wait_for(check(), timeout=160 if suite else 45))
 except Exception:
     sys.exit("Check failed. Ask the owner to check groups, socket, Bridge CLI and configuration. Never use web login.")
 if suite:

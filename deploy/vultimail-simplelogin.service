@@ -1,0 +1,15 @@
+[Unit]
+Description=VultiMail simplelogin adapter
+
+[Service]
+ExecStart=/usr/local/bin/vultimail-adapters simplelogin
+Restart=on-failure
+RestartSec=15
+UMask=0077
+NoNewPrivileges=yes
+LimitCORE=0
+StandardOutput=null
+StandardError=null
+
+[Install]
+WantedBy=default.target

@@ -53,7 +53,7 @@ fi
 getent group vultimail-clients >/dev/null || groupadd --system vultimail-clients
 python3 -m venv "$base/venv"
 "$base/venv/bin/python" -Im pip --isolated install --only-binary=:all: --require-hashes -r requirements.txt
-install -m 0644 vultimail.py suite.py management.py configure.py deploy/check.py "$base/"
+install -m 0644 vultimail.py suite.py simplelogin.py management.py configure.py deploy/check.py "$base/"
 install -m 0755 deploy/vultimail-{mcp,configure,ctl,login,status} /usr/local/bin/
 "$base/venv/bin/python" -I -B "$base/vultimail.py" </dev/null
 if [[ $mode == systemd ]]; then
@@ -84,8 +84,8 @@ fi
 usermod -aG vultimail-clients "$bot"
 echo "Restart the bot's login or service to pick up its new group."
 echo 'Agents use only local MCP. Never open a Proton login page or request credentials.'
-echo 'For initial setup the owner runs /usr/local/bin/vultimail-login in a separate trusted user terminal.'
 if [[ $full == no ]]; then
+  echo 'For initial setup the owner runs /usr/local/bin/vultimail-login in a separate trusted user terminal.'
   echo 'Keep Bridge running. The owner then runs sudo /usr/local/bin/vultimail-configure in another terminal.'
 fi
 echo 'Set your MCP client command to /usr/local/bin/vultimail-mcp (no arguments).'
@@ -94,5 +94,5 @@ if [[ $mode == standalone ]]; then
   echo 'After a reboot, start the listener again with sudo vultimail-ctl start.'
 fi
 if [[ $full == yes ]]; then
-  echo 'With Bridge running, run vultimail-setup privately as the trusted owner without sudo.'
+  echo 'Run vultimail-setup privately as the trusted owner without sudo to connect all five services.'
 fi

@@ -13,6 +13,7 @@ import tempfile
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import simplelogin
 from suite import DAV, relative
 
 BASE = Path("/opt/vultimail")
@@ -49,14 +50,14 @@ def merge(path, services):
     save(path, json.dumps(cfg, indent=2) + "\n")
 
 
-def start(restart=False):
+def start(restart=False, names=("carbonate", "drive")):
     systemd = Path("/run/systemd/system").exists() and subprocess.run(
         ["systemctl", "--user", "show-environment"], stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL
     ).returncode == 0
     if systemd:
         run("systemctl", "--user", "daemon-reload")
-    for name in ("carbonate", "drive"):
+    for name in names:
         unit = "vultimail-" + name
         if systemd:
             run("systemctl", "--user", "enable", unit + ".service")
@@ -114,19 +115,87 @@ def owner_listener(port):
     return False
 
 
-def setup():
+def configure_simplelogin():
+    path = STATE / "simplelogin.json"
+    existing = json.loads(path.read_text()) if path.exists() else {}
+    if existing and input("Reuse saved SimpleLogin authorization and permissions? [Y/n] ") != "n":
+        adapter = existing
+    else:
+        key = getpass.getpass("SimpleLogin API key (never your account password): ").strip()
+        if not key:
+            raise ValueError()
+        adapter = {
+            "key": key, "token": secrets.token_urlsafe(32),
+            "write": input("Allow creating aliases, changing enabled state and reverse aliases? [y/N] ") == "y",
+            "forwarding": input("Allow changing forwarding destinations and defaults? [y/N] ") == "y",
+            "delete": input("Allow permanent alias deletion? [y/N] ") == "y",
+        }
+    print("Checking SimpleLogin API access.")
+    simplelogin.API(adapter["key"]).simplelogin_stats()
+    run("sudo", "install", "-d", "-m", "0711", "-o", str(os.getuid()),
+        str(simplelogin.SOCKET.parent))
+    save(path, json.dumps(adapter))
+    start(restart=True, names=("simplelogin",))
+    local = {k: adapter[k] for k in ("token", "write", "forwarding", "delete")}
+    for _ in range(30):
+        try:
+            with socket.socket(socket.AF_UNIX) as probe:
+                probe.settimeout(1)
+                probe.connect(str(simplelogin.SOCKET))
+            break
+        except OSError:
+            time.sleep(0.5)
+    else:
+        raise SystemExit("SimpleLogin adapter did not start.")
+    simplelogin.call(local, "simplelogin_stats", {})
+    run("sudo", "-v")
+    run("sudo", "-n", "/usr/local/bin/vultimail-setup", "--save-simplelogin",
+        input=json.dumps(local), text=True)
+
+
+def save_simplelogin(path, local):
+    if (set(local) != {"token", "write", "forwarding", "delete"}
+            or not isinstance(local["token"], str) or len(local["token"]) < 32
+            or any(type(local[k]) is not bool for k in ("write", "forwarding", "delete"))):
+        raise ValueError()
+    cfg = json.loads(path.read_text())
+    cfg["simplelogin"] = local
+    save(path, json.dumps(cfg, indent=2) + "\n")
+
+
+def setup(only_simplelogin=False):
+    STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
+    STATE.chmod(0o700)
     run("sudo", "-v")
     if subprocess.run(["sudo", "test", "-f", str(CONFIG)]).returncode:
+        if input("Open the private Bridge CLI now? [Y/n] ") != "n":
+            print("Sign in privately. After checking Bridge settings press Ctrl-B then D to continue.")
+            run("tmux", "-L", "vultimail", "new-session", "-A", "-s", "bridge",
+                "/usr/local/bin/vultimail-login")
+            save(STATE / "managed-bridge", "tmux")
         run("sudo", "/usr/local/bin/vultimail-configure")
+    if not only_simplelogin:
+        if input("Set up or change Calendar, Contacts and Drive? [Y/n] ") != "n":
+            setup_dav()
+    if only_simplelogin or input("Connect SimpleLogin? [Y/n] ") != "n":
+        configure_simplelogin()
+    print("Reconnect MCP clients and run vultimail-status as the bot.")
+
+
+def setup_dav():
     print("This replaces Calendar, Contacts and Drive settings with read-only access.")
     print("Use a trusted host with ports 8080 and 8686 reserved for these adapters.")
     if input("Continue and restart both adapters? [y/N] ") != "y":
         return
-    STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
-    STATE.chmod(0o700)
-    print("First time? In a separate private owner terminal run /opt/vultimail/carbonate auth.")
-    user = input("Carbonate full address: ").strip()
-    password = getpass.getpass("Carbonate local bridge password (never your Proton password): ")
+    saved = STATE / "carbonate.secret"
+    email = STATE / "carbonate.user"
+    if saved.exists() and email.exists() and input("Reuse Carbonate authorization? [Y/n] ") != "n":
+        user, password = email.read_text(), saved.read_text()
+    else:
+        if input("Run Carbonate's private authorization now? [Y/n] ") != "n":
+            run(str(BASE / "carbonate"), "auth")
+        user = input("Carbonate full address: ").strip()
+        password = getpass.getpass("Carbonate local bridge password (never your Proton password): ")
     if not user or not password:
         raise ValueError()
     remote = STATE / "rclone.conf"
@@ -148,7 +217,8 @@ def setup():
     hashed = subprocess.check_output(["htpasswd", "-niB", "local"], input=secret+"\n", text=True)
     save(STATE / "htpasswd", hashed)
     save(STATE / "folder", folder)
-    save(STATE / "carbonate.secret", password)
+    save(saved, password)
+    save(email, user)
     start(restart=True)
     print("Waiting for the local adapters.")
     for port in (8080, 8686):
@@ -166,7 +236,7 @@ def setup():
     run("sudo", "-v")
     run("sudo", "-n", "/usr/local/bin/vultimail-setup", "--merge",
         input=json.dumps(services), text=True)
-    print("Saved. Reconnect MCP clients and run vultimail-status as the bot.")
+    print("Calendar, Contacts and Drive saved.")
 
 
 def main():
@@ -174,15 +244,31 @@ def main():
     if os.geteuid() == 0 and sys.argv[1:] == ["--merge"]:
         merge(CONFIG, json.load(sys.stdin))
         return
+    if os.geteuid() == 0 and sys.argv[1:] == ["--save-simplelogin"]:
+        save_simplelogin(CONFIG, json.load(sys.stdin))
+        return
     groups = os.getgrouplist(pwd.getpwuid(os.getuid()).pw_name, os.getgid())
     if os.geteuid() == 0 or grp.getgrnam("vultimail-clients").gr_gid in groups:
         raise SystemExit("Use the separate trusted owner account without sudo.")
     if sys.argv[1:] == ["--start"]:
-        start()
-    elif len(sys.argv) == 1 and all(os.isatty(fd) for fd in (0, 1, 2)):
-        setup()
+        if (STATE / "managed-bridge").exists():
+            tmux = ["tmux", "-L", "vultimail"]
+            if subprocess.run([*tmux, "has-session", "-t", "=bridge"],
+                              stderr=subprocess.DEVNULL).returncode:
+                run(*tmux, "new-session", "-d", "-s", "bridge", "/usr/local/bin/vultimail-login")
+        names = []
+        if (STATE / "carbonate.secret").exists():
+            names.append("carbonate")
+        if (STATE / "htpasswd").exists():
+            names.append("drive")
+        if (STATE / "simplelogin.json").exists():
+            names.append("simplelogin")
+        if names:
+            start(names=names)
+    elif sys.argv[1:] in ([], ["--simplelogin"]) and all(os.isatty(fd) for fd in (0, 1, 2)):
+        setup(only_simplelogin=len(sys.argv) > 1)
     else:
-        raise SystemExit("Run vultimail-setup [--start] in a private terminal.")
+        raise SystemExit("Run vultimail-setup [--start|--simplelogin] in a private terminal.")
 
 
 if __name__ == "__main__":

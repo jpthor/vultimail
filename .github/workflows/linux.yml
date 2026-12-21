@@ -37,6 +37,6 @@ jobs:
           sudo ./install.sh suitebot --full
           /opt/vultimail/carbonate --help
           /opt/vultimail/rclone help backends | grep protondrive
-          systemd-analyze verify /etc/systemd/user/vultimail-{carbonate,drive}.service
+          systemd-analyze verify /etc/systemd/user/vultimail-{carbonate,drive,simplelogin}.service
           test -x /usr/local/bin/vultimail-setup
           test -x /usr/local/bin/vultimail-status
