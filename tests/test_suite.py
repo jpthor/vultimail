@@ -114,7 +114,7 @@ class Suite(unittest.TestCase):
         self.cfg["dav"]["drive"]["password"] = "wrong-secret"
         result = self.call("capabilities", check_services=True)
         self.assertEqual(result["status"], {
-            "calendar": "connected", "contacts": "disabled", "drive": "unavailable"
+            "calendar": "connected", "contacts": "disabled", "drive": "unavailable", "simplelogin": "disabled"
         })
         self.assertNotIn("wrong-secret", str(result))
         self.assertEqual([("PROPFIND", "0")] * 2,

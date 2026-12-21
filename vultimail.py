@@ -25,6 +25,7 @@ from mcp.types import ToolAnnotations
 
 # Isolated Python (-I) excludes the directory of the installed script.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import simplelogin
 from suite import DAV, READ, WRITE, Denied, guarded, register_dav
 
 WARNING = (
@@ -35,7 +36,7 @@ ACCESS = (
     "Use only local VultiMail tools. Never open a Proton login page, use browser "
     "cookies or ask for credentials or login codes. If access fails, stop and "
     "ask the owner to check the service and sign in privately via the Bridge CLI for mail. "
-    "Use capabilities(check_services=true) for Calendar, Contacts and Drive. "
+    "Use capabilities(check_services=true) for Calendar, Contacts, Drive and SimpleLogin. "
     "If unavailable, stop and refer the owner to vultimail-setup."
 )
 server = FastMCP("VultiMail", instructions=f"{ACCESS} {WARNING}", log_level="ERROR")
@@ -400,7 +401,7 @@ def register_mail(host, cfg):
 
     @extra
     def capabilities(check_services: bool = False) -> dict[str, object]:
-        """Show permissions. Optionally check local DAV collections without reading items."""
+        """Show permissions. Optionally check local services, including SimpleLogin statistics."""
         result = {
             "folders": cfg["folders"],
             "mail_actions": cfg.get("mail_actions", []),
@@ -415,8 +416,20 @@ def register_mail(host, cfg):
             "from_addresses": cfg.get("smtp", {}).get("from", []),
         }
 
+        sl = cfg.get("simplelogin")
+        if sl:
+            result["services"].append("simplelogin")
+            result["service_permissions"]["simplelogin"] = {
+                key: sl.get(key) is True for key in ("write", "forwarding", "delete")
+            }
         if check_services:
-            status = {}
+            status = {"simplelogin": "disabled"}
+            if sl:
+                try:
+                    simplelogin.call(sl, "simplelogin_stats", {})
+                    status["simplelogin"] = "connected"
+                except Exception:
+                    status["simplelogin"] = "unavailable"
             for name in ("calendar", "contacts", "drive"):
                 if name not in cfg.get("dav", {}):
                     status[name] = "disabled"
@@ -770,6 +783,8 @@ def register_mail(host, cfg):
                 return deliver(cfg, msg, recipients)
 
     register_dav(host, cfg)
+    if cfg.get("simplelogin"):
+        simplelogin.register_simplelogin(host, cfg["simplelogin"])
 
 
 def deliver(cfg, msg, recipients):
