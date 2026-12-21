@@ -136,6 +136,25 @@ class DAV:
                     raise Denied("Response exceeds 5 MiB. Narrow the request.")
             return bytes(buf), reply.headers.get("etag", "")
 
+    def probe(self):
+        """Require a successful PROPFIND on this collection, without listing children."""
+        raw, _ = self.request("PROPFIND", body=PROPS, headers={
+            "Depth": "0", "Content-Type": "application/xml"
+        }, collection=True)
+        root = ET.fromstring(raw)
+        if root.tag == NS + "multistatus":
+            for row in root.findall(NS + "response"):
+                href = urlsplit(row.findtext(NS + "href", ""))
+                if href.netloc and f"{href.scheme}://{href.netloc}" != self.origin:
+                    continue
+                if not href.path or unquote(href.path).rstrip("/") != unquote(self.base).rstrip("/"):
+                    continue
+                for prop in row.findall(NS + "propstat"):
+                    if (" 200 " in prop.findtext(NS + "status", "")
+                            and prop.find(f"{NS}prop/{NS}resourcetype/{NS}collection") is not None):
+                        return
+        raise Denied("Local DAV collection unavailable.")
+
     def listing(self, path="", report=None, offset=0, limit=50, query="", exact=None):
         if not 1 <= limit <= 100 or not 0 <= offset <= 1000000:
             raise Denied("Invalid offset or limit.")

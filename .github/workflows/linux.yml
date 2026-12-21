@@ -23,3 +23,20 @@ jobs:
       - name: Ubuntu 24.04 with systemd
         if: matrix.host == 'ubuntu-systemd'
         run: sudo bash tests/linux.sh systemd
+  full-suite:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Install pinned adapters without Proton credentials
+        run: |
+          sudo useradd --create-home suitebot
+          sudo ln -s /bin/false /usr/local/bin/protonmail-bridge
+          sudo ./install.sh suitebot --full
+          /opt/vultimail/carbonate --help
+          /opt/vultimail/rclone help backends | grep protondrive
+          systemd-analyze verify /etc/systemd/user/vultimail-{carbonate,drive}.service
+          test -x /usr/local/bin/vultimail-setup
+          test -x /usr/local/bin/vultimail-status
