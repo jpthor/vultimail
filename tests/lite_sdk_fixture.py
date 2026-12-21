@@ -47,6 +47,17 @@ def simulate(method, url, **kwargs):
                     }
                 ]
             }
+    elif url.endswith("/mail/v4/messages/private") and method == "GET":
+        data = {
+            "Message": {
+                "ID": "private",
+                "LabelIDs": ["0"],
+                "Sender": {"Address": "a@example.invalid"},
+            }
+        }
+    elif url.endswith("/mail/v4/messages/label") and method == "PUT":
+        assert kwargs["json"] == {"IDs": ["private"], "LabelID": "3"}
+        data = {"Code": 1001, "Responses": [{"Response": {"Code": 1000}}]}
     else:
         raise AssertionError()
     response._content = json.dumps(data).encode()
@@ -64,5 +75,10 @@ if __name__ == "__main__":
         ),
         service.SESSION,
     )
+    marker = Path("protonlite-recipient")
+    if marker.exists():
+        service.protect(marker.read_text())
+    else:
+        service.session_path = lambda: service.SESSION
     with patch("requests.Session.request", side_effect=simulate):
         service.main()

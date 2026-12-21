@@ -42,7 +42,7 @@ if [[ $full == yes ]]; then
   packages+=(curl unzip apache2-utils tmux sudo util-linux)
 fi
 if [[ $protonlite == yes ]]; then
-  packages+=(tmux sudo)
+  packages+=(tmux sudo gnupg)
 fi
 cd -- "$root"
 umask 022
@@ -57,7 +57,7 @@ fi
 if [[ $protonlite == yes ]]; then
   python3 -m venv "$base/lite-venv"
   "$base/lite-venv/bin/python" -Im pip --isolated install --only-binary=:all: --require-hashes -r requirements-protonlite.txt
-  "$base/lite-venv/bin/python" -I -c 'import protonlite; assert protonlite.__version__ == "0.4.0"'
+  "$base/lite-venv/bin/python" -I -c 'import protonlite; assert protonlite.__version__ == "0.4.0+jpthor.2"'
   install -m 0644 deploy/protonlite_service.py deploy/PROTONLITE-NOTICES.md "$base/"
 fi
 if [[ $full == yes || $protonlite == yes ]]; then
@@ -120,5 +120,5 @@ if [[ $full == yes ]]; then
 fi
 
 if [[ $protonlite == yes ]]; then
-  echo 'Optional pilot installed. The trusted owner selects it with vultimail-setup --protonlite in a private terminal.'
+  echo 'Owner setup options include --protonlite, --protonlite-rw and --hybrid. See PROTONLITE.md.'
 fi

@@ -59,7 +59,7 @@ def settings():
         if set(cfg) - {"backend", "protonlite", "simplelogin"}:
             raise Refused("Unexpected credentials for ProtonLite.")
         return cfg
-    if cfg.get("backend", "bridge") != "bridge":
+    if cfg.get("backend", "bridge") not in ("bridge", "hybrid"):
         raise Refused("Unsupported backend.")
     if not re.fullmatch("[0-9a-f]{64}", cfg["sha256"]):
         raise Refused("Invalid certificate fingerprint.")
@@ -399,6 +399,11 @@ def empty_mailbox(folder, confirmation):
 
 
 def register_mail(host, cfg):
+    hybrid = cfg.get("backend") == "hybrid"
+    if hybrid:
+        import lite
+        lite.register(host, cfg, prefix="protonlite_")
+
     def extra(fn):
         return host.tool(annotations=READ)(guarded(fn))
 
@@ -422,6 +427,9 @@ def register_mail(host, cfg):
             "from_addresses": cfg.get("smtp", {}).get("from", []),
         }
 
+        if hybrid:
+            result["backend"] = "hybrid"
+            result["protonlite"] = lite.permissions(cfg["protonlite"])
         sl = cfg.get("simplelogin")
         if sl:
             result["services"].append("simplelogin")
@@ -446,6 +454,8 @@ def register_mail(host, cfg):
                     status[name] = "unavailable"
                 else:
                     status[name] = "connected"
+            if hybrid:
+                status.update(lite.health(cfg["protonlite"]))
             result["status"] = status
         return result
 
@@ -824,9 +834,9 @@ def configured_server(cfg):
         import lite
         # Fresh registry excludes the module-level Bridge tools, even on adapter failure.
         backend = FastMCP("VultiMail", instructions=(
-            "Read-only ProtonLite metadata. Never open a Proton login page, ask for credentials "
+            "ProtonLite. Use only explicitly granted actions. Inspect state after failed writes. Never open a Proton login page, ask for credentials "
             "or use other tools for access. Check capabilities. On failure stop and refer the "
-            "owner to vultimail-setup --protonlite. " + WARNING), log_level="ERROR")
+            "owner to the selected ProtonLite setup mode. " + WARNING), log_level="ERROR")
         lite.register(backend, cfg)
         return backend
     register_mail(server, cfg)

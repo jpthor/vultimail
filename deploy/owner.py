@@ -47,7 +47,7 @@ def merge(path, services):
         DAV(name, entry)
         if set(entry) != {"url", "username", "password", "write"} or entry["write"] is not False:
             raise ValueError()
-    if cfg.get("backend") == "protonlite":
+    if cfg.get("backend") in ("protonlite", "hybrid"):
         raise ValueError("Restore the previous configuration first.")
     cfg.setdefault("dav", {}).update(services)
     save(path, json.dumps(cfg, indent=2) + "\n")
@@ -118,7 +118,7 @@ def owner_listener(port):
     return False
 
 
-def configure_simplelogin():
+def configure_simplelogin(*, attach=True):
     path = STATE / "simplelogin.json"
     existing = json.loads(path.read_text()) if path.exists() else {}
     if existing and input("Reuse saved SimpleLogin authorization and permissions? [Y/n] ") != "n":
@@ -151,18 +151,24 @@ def configure_simplelogin():
     else:
         raise SystemExit("SimpleLogin adapter did not start.")
     simplelogin.call(local, "simplelogin_stats", {})
+    if not attach:
+        return local
     run("sudo", "-v")
     run("sudo", "-n", "/usr/local/bin/vultimail-setup", "--save-simplelogin",
         input=json.dumps(local), text=True)
 
 
-def save_simplelogin(path, local):
+def validate_simplelogin(local):
     if (set(local) != {"token", "write", "forwarding", "delete"}
             or not isinstance(local["token"], str) or len(local["token"]) < 32
             or any(type(local[k]) is not bool for k in ("write", "forwarding", "delete"))):
         raise ValueError()
+
+
+def save_simplelogin(path, local):
+    validate_simplelogin(local)
     cfg = json.loads(path.read_text())
-    if cfg.get("backend") == "protonlite":
+    if cfg.get("backend") in ("protonlite", "hybrid"):
         raise ValueError("Restore the previous configuration first.")
     cfg["simplelogin"] = local
     save(path, json.dumps(cfg, indent=2) + "\n")
@@ -258,14 +264,14 @@ def switch_config(action, *args):
 
 def previous_policy(path):
     current = json.loads(path.read_text()) if path.exists() else {}
-    if current.get("backend") == "protonlite":
-        raise SystemExit("Pilot already active. Restore the previous configuration before changing scope.")
+    if current.get("backend") in ("protonlite", "hybrid"):
+        raise SystemExit("ProtonLite already active. Restore the previous configuration before changing scope.")
     if current and "INBOX" not in current.get("folders", []):
         raise SystemExit("The existing configuration does not grant INBOX.")
     return current.get("blocked_senders", [])
 
 
-def activate_lite(path, local, blocked):
+def activate_lite(path, local, blocked, hybrid=False, aliases=None):
     lite.validate(local)
     if blocked != previous_policy(path):
         raise ValueError("Mail policy changed.")
@@ -274,10 +280,21 @@ def activate_lite(path, local, blocked):
         raise SystemExit("A previous configuration is already saved. Check it before proceeding.")
     old = json.loads(path.read_text()) if path.exists() else None
     cfg = {"backend": "protonlite", "protonlite": local}
+    if hybrid:
+        if not old or not old.get("sha256"):
+            raise SystemExit("Configure Bridge before selecting hybrid mode.")
+        cfg = dict(old, backend="hybrid", protonlite=local)
     sl = (old or {}).get("simplelogin")
     # Do not hand a read-only worker a token that can authorize changes.
-    if sl and not any(sl.get(k) for k in ("write", "delete", "forwarding")):
+    if not hybrid and sl and local.get("grants"):
+        cfg["simplelogin"] = sl
+    elif not hybrid and sl and not any(sl.get(k) for k in ("write", "delete", "forwarding")):
         cfg["simplelogin"] = {"token": sl["token"]}
+    if aliases is not None:
+        if not local.get("grants") or sl:
+            raise ValueError()
+        validate_simplelogin(aliases)
+        cfg["simplelogin"] = aliases
     save(backup, json.dumps(old))
     try:
         save(path, json.dumps(cfg, indent=2) + "\n")
@@ -288,8 +305,8 @@ def activate_lite(path, local, blocked):
 
 def restore_lite(path, uid):
     current = json.loads(path.read_text())
-    if current.get("backend") != "protonlite" or current["protonlite"]["uid"] != uid:
-        raise SystemExit("No active pilot for this owner.")
+    if current.get("backend") not in ("protonlite", "hybrid") or current["protonlite"]["uid"] != uid:
+        raise SystemExit("No active ProtonLite configuration for this owner.")
     backup = path.with_name("before-protonlite.json")
     previous = json.loads(backup.read_text())
     if previous is None:
@@ -317,21 +334,38 @@ def stop_lite():
     raise SystemExit("Stop the ProtonLite owner service before continuing.")
 
 
-def setup_lite():
+def setup_lite(mode="--protonlite"):
     python = BASE / "lite-venv/bin/python"
     if not python.exists():
         raise SystemExit("Install the optional backend with install.sh BOT_USER --protonlite.")
     STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
     STATE.chmod(0o700)
     print("Experimental ProtonLite mode. Disconnect existing MCP sessions before changing backends.")
-    print("This grants read-only access to recent INBOX headers. Other services are opt-in.")
+    hybrid = mode == "--hybrid"
+    if hybrid:
+        print("Hybrid keeps ALL existing tools and permissions, including writes.")
+    if mode != "--protonlite":
+        print("Full read-write access includes sending, all six system mail folders, edits and "
+              "deletions in selected services and existing SimpleLogin permissions.")
+    else:
+        print("Read-only access to recent INBOX headers. Other services are opt-in.")
     if input("Proceed with the owner session? [y/N] ") != "y":
         return
     run("sudo", "-v")
     admin = ["sudo", "-n", "/usr/local/bin/vultimail-setup"]
-    blocked = json.loads(subprocess.check_output([*admin, "--lite-policy"]))
+    if mode == "--protonlite":
+        blocked = json.loads(subprocess.check_output([*admin, "--lite-policy"]))
+    else:
+        blocked, has_aliases = json.loads(subprocess.check_output([*admin, "--rw-policy"]))
     stop_lite()
-    session = STATE / "protonlite-session.json"
+    marker = STATE / "protonlite-recipient"
+    fingerprint = (marker.read_text() if marker.exists() else
+                   input("Full fingerprint of your trusted GPG encryption key: ").strip())
+    session = STATE / lite.session_name(fingerprint)
+    if (STATE / "protonlite-session.json").exists():
+        run(str(python), "-I", "-B", str(BASE / "protonlite_service.py"),
+            "--protect", fingerprint, cwd=STATE)
+    save(marker, fingerprint)
     if not session.exists() or input("Reuse saved ProtonLite session? [Y/n] ") == "n":
         print("Complete the ProtonLite CLI privately. Keep its prompts and output away from agents.")
         run(str(python), "-I", "-B", "-m", "protonlite", "--session", str(session), "login")
@@ -350,13 +384,23 @@ def setup_lite():
             raise ValueError()
         policy["calendar_id"] = rows[choice - 1]["id"]
         local["services"].append("calendar")
-    if input("Include all contact names and email addresses? [y/N] ") == "y":
+    if input("Include Contacts for the entire account? [y/N] ") == "y":
         local["services"].append("contacts")
-    folder = input("Existing Drive subfolder to list (blank disables Drive): ").strip()
+    folder = input("Existing Drive subfolder (blank disables Drive): ").strip()
     if folder:
         relative(folder)
         policy["drive_root"] = folder
         local["services"].append("drive")
+    aliases = None
+    if mode != "--protonlite":
+        local["folders"] = list(lite.LABELS)
+        local["grants"] = [key for key, (scope, _) in lite.GRANTS.items()
+                           if scope == "mail" or scope in local["services"]]
+        local["senders"] = input("Approved sender addresses separated by spaces: ").split()
+        lite.validate(local)
+        policy.update(local, hybrid=hybrid)
+        if not has_aliases and input("Set up SimpleLogin now? [y/N] ") == "y":
+            aliases = configure_simplelogin(attach=False)
     run("sudo", "install", "-d", "-m", "0711", "-o", str(os.getuid()), str(lite.SOCKET.parent))
     save(STATE / "protonlite.json", json.dumps(policy))
     try:
@@ -376,24 +420,30 @@ def setup_lite():
             print("Checking", service)
             lite.call(local, "probe", service=service)
         run("sudo", "-v")
-        run(*admin, "--activate-lite", input=json.dumps([local, blocked]), text=True)
+        payload = [local, blocked] if aliases is None else [local, blocked, aliases]
+        run(*admin, "--activate-hybrid" if hybrid else "--activate-lite",
+            input=json.dumps(payload), text=True)
     except BaseException:
         stop_lite()
         (STATE / "protonlite.json").unlink(missing_ok=True)
         raise
-    print("Read-only pilot saved. Reconnect MCP and run vultimail-status as the bot.")
+    print("ProtonLite configuration saved. Reconnect MCP and run vultimail-status as the bot.")
 
 
 def main():
     os.umask(0o077)
+    if os.geteuid() == 0 and sys.argv[1:] == ["--rw-policy"]:
+        current = json.loads(CONFIG.read_text()) if CONFIG.exists() else {}
+        print(json.dumps([previous_policy(CONFIG), bool(current.get("simplelogin"))]))
+        return
     if os.geteuid() == 0 and sys.argv[1:] == ["--lite-policy"]:
         print(json.dumps(previous_policy(CONFIG)))
         return
-    if os.geteuid() == 0 and sys.argv[1:] == ["--activate-lite"]:
-        local, blocked = json.load(sys.stdin)
+    if os.geteuid() == 0 and sys.argv[1:] in (["--activate-lite"], ["--activate-hybrid"]):
+        local, blocked, *aliases = json.load(sys.stdin)
         if local["uid"] != int(os.environ["SUDO_UID"]):
             raise ValueError()
-        switch_config(activate_lite, CONFIG, local, blocked)
+        switch_config(activate_lite, CONFIG, local, blocked, sys.argv[1] == "--activate-hybrid", *aliases)
         return
     if os.geteuid() == 0 and sys.argv[1:] == ["--restore-lite"]:
         switch_config(restore_lite, CONFIG, int(os.environ["SUDO_UID"]))
@@ -408,8 +458,8 @@ def main():
     if os.geteuid() == 0 or grp.getgrnam("vultimail-clients").gr_gid in groups:
         raise SystemExit("Use the separate trusted owner account without sudo.")
     private = all(os.isatty(fd) for fd in (0, 1, 2))
-    if private and sys.argv[1:] == ["--protonlite"]:
-        setup_lite()
+    if private and sys.argv[1:] in (["--protonlite"], ["--protonlite-rw"], ["--hybrid"]):
+        setup_lite(sys.argv[1])
         return
     if private and sys.argv[1:] == ["--restore"]:
         print("Restoring the previous backend may re-enable writes and disconnects MCP clients.")
@@ -423,13 +473,15 @@ def main():
         return
     if sys.argv[1:] == ["--start"]:
         if (STATE / "protonlite.json").exists():
+            policy = json.loads((STATE / "protonlite.json").read_text())
             names = ["protonlite"]
-            if (STATE / "simplelogin.json").exists():
+            if not policy.get("hybrid") and (STATE / "simplelogin.json").exists():
                 sl = json.loads((STATE / "simplelogin.json").read_text())
-                if not any(sl.get(k) for k in ("write", "forwarding", "delete")):
+                if policy.get("grants") or not any(sl.get(k) for k in ("write", "forwarding", "delete")):
                     names.append("simplelogin")
             start(names=names)
-            return
+            if not policy.get("hybrid"):
+                return
         if (STATE / "managed-bridge").exists():
             tmux = ["tmux", "-L", "vultimail"]
             if subprocess.run([*tmux, "has-session", "-t", "=bridge"],
@@ -449,7 +501,7 @@ def main():
             raise SystemExit("Run vultimail-setup --restore before changing backends.")
         setup(only_simplelogin=len(sys.argv) > 1)
     else:
-        raise SystemExit("Run vultimail-setup [--start|--simplelogin|--protonlite|--restore] in a private terminal.")
+        raise SystemExit("Run vultimail-setup [--start|--simplelogin|--protonlite|--protonlite-rw|--hybrid|--restore] in a private terminal.")
 
 
 if __name__ == "__main__":
