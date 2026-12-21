@@ -33,7 +33,7 @@ install -d -o root -g root -m 0700 /etc/vultimail
 getent group vultimail-clients >/dev/null || groupadd --system vultimail-clients
 python3 -m venv "$base/venv"
 "$base/venv/bin/python" -Im pip --isolated install --only-binary=:all: --require-hashes -r requirements.txt
-install -m 0644 vultimail.py configure.py deploy/check.py "$base/"
+install -m 0644 vultimail.py suite.py configure.py deploy/check.py "$base/"
 install -m 0755 deploy/vultimail-{mcp,configure,ctl} /usr/local/bin/
 "$base/venv/bin/python" -I -B "$base/vultimail.py" </dev/null
 if [[ $mode == systemd ]]; then

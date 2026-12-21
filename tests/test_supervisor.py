@@ -137,7 +137,7 @@ class Supervisor(unittest.TestCase):
             async with stdio_client(params) as streams, ClientSession(*streams) as session:
                 await session.initialize()
                 tools = (await session.list_tools()).tools
-                self.assertEqual(len(tools), 4)
+                self.assertEqual(len(tools), 7)
                 self.assertTrue(all(tool.annotations.readOnlyHint for tool in tools))
                 result = await session.call_tool("list_unread_emails", {"limit": 1})
                 self.assertFalse(result.isError, result.content)

@@ -2,6 +2,8 @@
 
 For the bot integration on Ubuntu, Debian or a Grok Bot computer, see the [VultiMail connector installation and verification guide](CONNECTOR.md).
 
+For calendar, contacts, files, mail actions and email verification alerts, see [suite setup](SUITE.md).
+
 Use one personal Proton mailbox with a custom domain you control. Use Proton's web and mobile apps directly. No computer at home needs to stay online. Proton controls live mail service. Domain ownership lets you move future delivery elsewhere, but does not give you access to stored mail during an outage.
 
 ## Before switching

@@ -61,6 +61,7 @@ class Bridge(socketserver.StreamRequestHandler):
             elif command == b'EXAMINE "INBOX"':
                 send(b"* 1 EXISTS")
                 send(b"* OK [UIDVALIDITY 45] ok")
+                send(b"* OK [UIDNEXT 13] ok")
             elif command.startswith(b"UID SEARCH "):
                 send(b"* SEARCH 12")
             elif command == b"UID FETCH 12 (RFC822.SIZE)":
@@ -152,6 +153,23 @@ class Connector(unittest.TestCase):
         with self.assertRaises(vm.Refused):
             vm.read_email("45:12")
 
+    def test_arrival_no_code_or_subject(self):
+        server = vm.FastMCP("test")
+        vm.register_mail(server, self.cfg)
+        async def exercise():
+            async def call(**kw):
+                blocks, raw = await server.call_tool("wait_for_verification_email", dict(timeout=0, **kw))
+                self.assertNotIn("654321", str(blocks) + str(raw))
+                self.assertNotIn("Subject", str(raw))
+                return raw
+            result = await call(sender="alice@example.test")
+            self.assertFalse(result["arrived"])
+            self.assertEqual(result["cursor"], "45:12")
+            self.assertFalse((await call(sender="else@example.test", after_id="45:11"))["arrived"])
+            self.assertTrue((await call(sender="alice@example.test", after_id="45:11"))["arrived"])
+        with patch(__name__+".HEADER", HEADER.replace(b"Private subject", b"Verification code 654321")):
+            asyncio.run(exercise())
+
     def test_stdio(self):
         async def exercise():
             params = StdioServerParameters(command=sys.executable, args=["-I", str(Path(vm.__file__))],
@@ -160,7 +178,7 @@ class Connector(unittest.TestCase):
                 async with stdio_client(params, errlog=log) as streams, ClientSession(*streams) as session:
                     await session.initialize()
                     tools = (await session.list_tools()).tools
-                    self.assertEqual(len(tools), 4)
+                    self.assertEqual(len(tools), 7)
                     self.assertTrue(all(t.annotations.readOnlyHint for t in tools))
 
                     async def call(tool, **args):
