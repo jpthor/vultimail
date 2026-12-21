@@ -39,7 +39,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.path, "a.bin"
             )
             response = f"""<multistatus xmlns="DAV:"><response><href>{self.path}</href></response>
-<response><href>{self.path}{name}</href><propstat><prop><getetag>"abc"</getetag></prop>
+<response><href>{self.path}{name}</href><propstat><prop><getetag>abc</getetag></prop>
 <status>HTTP/1.1 200 OK</status></propstat></response>
 <response><href>http://other.example/files/private</href></response></multistatus>""".encode()
         elif self.command == "GET":

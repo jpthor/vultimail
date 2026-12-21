@@ -169,10 +169,15 @@ class DAV:
                 continue
             if query and query.casefold() not in key.split("/")[-1].casefold():
                 continue
+            # WsgiDAV drops the HTTP quotes from PROPFIND's getetag property.
+            # Normalize plain tokens only. Do not promote weak tags.
+            tag = prop.findtext(NS + "getetag", "")
+            if re.fullmatch(r"[a-zA-Z0-9_.:-]{1,512}", tag):
+                tag = f'"{tag}"'
             rows.append(
                 {
                     "path": key,
-                    "etag": prop.findtext(NS + "getetag", ""),
+                    "etag": tag,
                     "name": prop.findtext(NS + "displayname") or key.split("/")[-1],
                     "collection": prop.find(NS + "resourcetype/" + NS + "collection")
                     is not None,
