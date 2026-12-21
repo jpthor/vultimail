@@ -11,9 +11,13 @@ async def check():
     async with stdio_client(params) as streams, ClientSession(*streams) as session:
         await session.initialize()
         tools = (await session.list_tools()).tools
-        if not tools or not all(tool.annotations.readOnlyHint for tool in tools):
+        if not any(t.name == "list_unread_emails" and t.annotations.readOnlyHint for t in tools):
             raise RuntimeError()
-        result = await session.call_tool("list_unread_emails", {"limit": 1})
+        caps = await session.call_tool("capabilities", {})
+        if caps.isError:
+            raise RuntimeError()
+        folder = caps.structuredContent["folders"][0]
+        result = await session.call_tool("list_unread_emails", {"folder": folder, "limit": 1})
         if result.isError:
             raise RuntimeError()
 
@@ -22,4 +26,4 @@ try:
     asyncio.run(asyncio.wait_for(check(), timeout=45))
 except Exception:
     sys.exit("Check failed. Verify group membership, socket listener, Bridge and configuration.")
-print("MCP handshake and read-only INBOX query passed.")
+print("MCP handshake and read-only mailbox query passed.")

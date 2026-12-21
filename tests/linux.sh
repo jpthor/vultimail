@@ -13,12 +13,12 @@ fi
 python=/opt/vultimail/venv/bin/python
 # Use a copy accessible to the unprivileged test account on both runners.
 work=$(mktemp -d)
-cp -R tests deploy install.sh install-ubuntu.sh vultimail.py configure.py "$work/"
+cp -R tests deploy install.sh install-ubuntu.sh vultimail.py suite.py configure.py "$work/"
 chmod 755 "$work"
 cd "$work"
 runuser -u box -- "$python" -B -m unittest discover -s tests -v
 # Tool discovery exercises the installed relay and credential handoff.
-echo '{}' >/etc/vultimail/config.json
+echo '{"sha256":"0000000000000000000000000000000000000000000000000000000000000000","folders":["INBOX"]}' >/etc/vultimail/config.json
 chmod 600 /etc/vultimail/config.json
 vultimail-ctl restart
 runuser -u box -- "$python" -I - <<'PY'
@@ -30,7 +30,7 @@ async def smoke():
     params = StdioServerParameters(command="/usr/local/bin/vultimail-mcp")
     async with stdio_client(params) as streams, ClientSession(*streams) as session:
         await session.initialize()
-        assert len((await session.list_tools()).tools) == 4
+        assert len((await session.list_tools()).tools) == 7
 
 asyncio.run(asyncio.wait_for(smoke(), 30))
 PY

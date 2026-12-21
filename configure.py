@@ -14,7 +14,7 @@ def configure():
     os.umask(0o077)
     directory = Path("/etc/vultimail")
     path = directory / "config.json"
-    if path.exists() and input("Replace credentials and reset folder and sender policies? [y/N] ") != "y":
+    if path.exists() and input("Replace credentials and reset all optional services and permissions? [y/N] ") != "y":
         return
     cert = Path(input("Path to Bridge exported public PEM certificate: ").strip())
     pin = hashlib.sha256(ssl.PEM_cert_to_DER_cert(cert.read_text())).hexdigest()

@@ -1,6 +1,6 @@
 # VultiMail connector
 
-VultiMail gives a local bot four read-only mail tools through MCP over stdio. The bot launches a small relay. A Unix socket starts an isolated worker for each connection. Only that worker receives the Bridge credentials. It connects to 127.0.0.1 over TLS, pins Bridge's certificate before login and opens the mailbox with EXAMINE and BODY.PEEK. No inbound TCP port or xAI API key is needed.
+VultiMail gives a local bot seven default read-only mail tools and optional suite tools through MCP over stdio. The bot launches a small relay. A Unix socket starts an isolated worker for each connection. Only that worker receives the Bridge credentials. It connects to 127.0.0.1 over TLS, pins Bridge's certificate before login and uses EXAMINE and BODY.PEEK for reads. No inbound TCP port or xAI API key is needed.
 
 On Ubuntu or Debian with systemd, the socket and workers are managed by systemd. On Grok Bot and other hosts without systemd, a root supervisor provides the same socket path, group check and per-connection worker.
 
@@ -61,12 +61,15 @@ Merge mcp.example.json into your bot's MCP configuration. Some hosts use differe
 
 | Tool | Inputs and behavior |
 |---|---|
+| capabilities | Show enabled services and folder permissions. |
+| list_folders | Read configured folder counts. |
+| wait_for_verification_email | Wait for mail from an exact sender. Returns arrival and cursor only. See [email alerts](SUITE.md). |
 | list_unread_emails | Returns up to 10 recent unread headers by default. Set limit to 1–50. |
 | search_emails | Optional printable ASCII query uses IMAP TEXT. Empty query lists recent mail. For monitoring, save the first response's cursor and poll with after_id set to that cursor in the same folder with an empty query. Save each new cursor. New mail returns oldest first. |
 | read_email | Pass message_id from a listing and the same folder. Returns up to 12,000 characters and metadata for the first 50 attachments. |
 | read_attachment | Pass message_id, same folder and attachment number. Returns plain text, CSV or calendar text. No binary downloads, opening links or RSVPs. |
 
-There is no background poller. Schedule polling in the bot if desired. Listings scan at most 100 candidates per call. Use after_id with the new cursor to drain successive batches after the initial poll. IDs expire when the mailbox UIDVALIDITY changes. Re-list to recover. Reading a message or attachment fetches the whole message into memory up to 5 MiB. Summaries and reply drafts are produced by your bot. There are no write, send, delete or calendar modification tools.
+There is no background poller. Schedule polling in the bot if desired. Listings scan at most 100 candidates per call. Use after_id with the new cursor to drain successive batches after the initial poll. IDs expire when the mailbox UIDVALIDITY changes. Re-list to recover. Reading a message or attachment fetches the whole message into memory up to 5 MiB. Summaries and reply drafts are produced by your bot. See [suite configuration](SUITE.md) for optional write access, calendar, contacts and Drive. These features are off by default.
 
 ## Access and operations
 
@@ -86,7 +89,7 @@ Each connection still runs as a systemd dynamic user. Credentials are loaded wit
 
 ### Grok Bot and other non-systemd hosts
 
-A root supervisor listens on `/run/vultimail.sock` with mode 0660 and group `vultimail-clients`. For each accepted connection it copies `/etc/vultimail/config.json` into a private runtime directory, drops to the dedicated `vultimail` system user and starts the same read-only MCP worker. The bot never receives the Bridge password. systemd hardening flags such as `ProtectSystem=` and `DynamicUser=` are unavailable here; the supervisor instead clears the environment, sets `no_new_privs`, drops capabilities by changing uid, and deletes the session credential copy when the worker exits.
+A root supervisor listens on `/run/vultimail.sock` with mode 0660 and group `vultimail-clients`. For each accepted connection it copies `/etc/vultimail/config.json` into a private runtime directory, drops to the dedicated `vultimail` system user and starts the same permission-scoped MCP worker. The bot never receives the Bridge password. systemd hardening flags such as `ProtectSystem=` and `DynamicUser=` are unavailable here; the supervisor instead clears the environment, sets `no_new_privs`, drops capabilities by changing uid, and deletes the session credential copy when the worker exits.
 
     sudo vultimail-ctl status
     sudo vultimail-ctl start

@@ -1,7 +1,7 @@
 """Standalone Unix-socket supervisor for hosts without systemd.
 
 Listens on the same socket as the systemd unit, then starts one isolated
-read-only MCP worker per connection. Credentials stay root-owned; each worker
+permission-scoped MCP worker per connection. Credentials stay root-owned; each worker
 receives a private copy and drops to the dedicated vultimail user.
 """
 from __future__ import annotations
