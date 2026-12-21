@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "vultimail": {
+      "command": "/usr/local/bin/vultimail-mcp",
+      "args": []
+    }
+  }
+}

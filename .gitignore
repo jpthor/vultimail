@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.pyc
+.env*
+config.json
+*.pem
+*.key
+
+.DS_Store
+*-domains.html
+VultiMail-ubuntu.tar.gz

@@ -1,0 +1,27 @@
+[Unit]
+Description=VultiMail read-only MCP session
+After=network.target
+
+[Service]
+DynamicUser=yes
+LoadCredential=config.json:/etc/vultimail/config.json
+ExecStart=/opt/vultimail/venv/bin/python -I -B /opt/vultimail/vultimail.py
+StandardInput=socket
+StandardOutput=inherit
+StandardError=journal
+UMask=0077
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_INET
+IPAddressDeny=any
+IPAddressAllow=127.0.0.1/32
+LimitCORE=0
+MemoryMax=384M
+TasksMax=32

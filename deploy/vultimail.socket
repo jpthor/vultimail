@@ -1,0 +1,14 @@
+[Unit]
+Description=VultiMail local MCP socket
+
+[Socket]
+ListenStream=/run/vultimail.sock
+Accept=yes
+SocketUser=root
+SocketGroup=vultimail-clients
+SocketMode=0660
+MaxConnections=4
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target
