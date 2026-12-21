@@ -1,6 +1,6 @@
 # VultiMail connector
 
-VultiMail gives a local bot seven default read-only mail tools and optional suite tools through MCP over stdio. The bot launches a small relay. A Unix socket starts an isolated worker for each connection. Only that worker receives the Bridge credentials. It connects to 127.0.0.1 over TLS, pins Bridge's certificate before login and uses EXAMINE and BODY.PEEK for reads. No inbound TCP port or xAI API key is needed.
+VultiMail gives a local bot seven default read-only mail tools and optional suite tools through MCP over stdio. See [mail cleanup](SUITE.md#mail-cleanup) to enable archiving, moving to Trash or Spam, and emptying either folder. The bot launches a small relay. A Unix socket starts an isolated worker for each connection. Only that worker receives the Bridge credentials. It connects to 127.0.0.1 over TLS, pins Bridge's certificate before login and uses EXAMINE and BODY.PEEK for reads. No inbound TCP port or xAI API key is needed.
 
 On Ubuntu or Debian with systemd, the socket and workers are managed by systemd. On Grok Bot and other hosts without systemd, a root supervisor provides the same socket path, group check and per-connection worker.
 
