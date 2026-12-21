@@ -13,7 +13,7 @@ fi
 python=/opt/vultimail/venv/bin/python
 # Use a copy accessible to the unprivileged test account on both runners.
 work=$(mktemp -d)
-cp -R tests deploy vultimail.py configure.py "$work/"
+cp -R tests deploy install.sh install-ubuntu.sh vultimail.py configure.py "$work/"
 chmod 755 "$work"
 cd "$work"
 runuser -u box -- "$python" -B -m unittest discover -s tests -v
