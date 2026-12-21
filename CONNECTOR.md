@@ -30,8 +30,12 @@ The installer accepts an existing non-root user. It does not create `grokbot` or
 
 ## Connect Bridge
 
+**Agent access is CLI-only.** Launch `/usr/local/bin/vultimail-mcp` without arguments. If the connection fails, report the error to the owner and stop. Never open a Proton login page, read browser cookies, collect secrets or record the setup terminal. This also applies when optional services are unavailable.
+
+The owner performs the following steps privately.
+
 1. Run Bridge under a trusted regular account separate from the bot. Use an unlocked GNOME Keyring or an initialized Pass store. For a new headless account with no existing Pass store, use `gpg --full-generate-key` with an encryption-capable key, then `pass init YOUR_KEY_FINGERPRINT`. Do not reinitialize an existing store. See [Proton keychain help](https://proton.me/support/bridge-cannot-access-keychain).
-2. Start Bridge in that user session with `protonmail-bridge -c`. Use `login` and `info` in its [interactive CLI](https://proton.me/support/bridge-cli-guide). Keep the process running, for example in a persistent tmux session. Bridge and its unlocked keyring must be available after a reboot. The installer starts the connector on demand, not Bridge.
+2. Start Bridge in that user session with `/usr/local/bin/vultimail-login`. This runs `protonmail-bridge -c`. Use `login` if signed out, complete any two-factor prompt there, and use `info` privately in its [interactive CLI](https://proton.me/support/bridge-cli-guide). Keep the process running, for example in a persistent tmux session. Bridge and its unlocked keyring must be available after a reboot. The installer starts the connector on demand, not Bridge.
 3. Obtain Bridge's **public TLS certificate** in PEM format from its certificate export. Never copy the private key to the bot. Alternatively, for headless STARTTLS, check the listener with `sudo ss -ltnp 'sport = :1143'`. Confirm it belongs to your trusted Bridge process before capturing its certificate locally. Substitute your actual IMAP port. This fallback trusts the local listener at setup time.
 
        umask 077

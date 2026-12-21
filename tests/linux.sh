@@ -29,7 +29,9 @@ from mcp.client.stdio import stdio_client
 async def smoke():
     params = StdioServerParameters(command="/usr/local/bin/vultimail-mcp")
     async with stdio_client(params) as streams, ClientSession(*streams) as session:
-        await session.initialize()
+        hello = await session.initialize()
+        assert "Bridge CLI" in hello.instructions
+        assert "Never open a Proton login page" in hello.instructions
         assert len((await session.list_tools()).tools) == 7
 
 asyncio.run(asyncio.wait_for(smoke(), 30))

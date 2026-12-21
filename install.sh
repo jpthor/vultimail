@@ -34,7 +34,7 @@ getent group vultimail-clients >/dev/null || groupadd --system vultimail-clients
 python3 -m venv "$base/venv"
 "$base/venv/bin/python" -Im pip --isolated install --only-binary=:all: --require-hashes -r requirements.txt
 install -m 0644 vultimail.py suite.py configure.py deploy/check.py "$base/"
-install -m 0755 deploy/vultimail-{mcp,configure,ctl} /usr/local/bin/
+install -m 0755 deploy/vultimail-{mcp,configure,ctl,login} /usr/local/bin/
 "$base/venv/bin/python" -I -B "$base/vultimail.py" </dev/null
 if [[ $mode == systemd ]]; then
   if [[ -x /usr/local/bin/vultimail-ctl ]]; then
@@ -63,7 +63,9 @@ else
 fi
 usermod -aG vultimail-clients "$bot"
 echo "Restart the bot's login or service to pick up its new group."
-echo 'Start Bridge under a separate trusted user, then run sudo /usr/local/bin/vultimail-configure.'
+echo 'Agents use only local MCP. Never open a Proton login page or request credentials.'
+echo 'For initial setup the owner runs /usr/local/bin/vultimail-login in a separate trusted user terminal.'
+echo 'Keep Bridge running. The owner then runs sudo /usr/local/bin/vultimail-configure in another terminal.'
 echo 'Set your MCP client command to /usr/local/bin/vultimail-mcp (no arguments).'
 if [[ $mode == standalone ]]; then
   echo 'No systemd is running. Manage the socket listener with sudo vultimail-ctl start|stop|status.'
