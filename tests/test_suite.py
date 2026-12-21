@@ -38,10 +38,21 @@ class Handler(BaseHTTPRequestHandler):
             name = {"/contacts/": "a.vcf", "/calendar/": "a.ics"}.get(
                 self.path, "a.bin"
             )
+            extra = ""
+            if self.path == "/drive/":
+                extra = "".join(
+                    f"<response><href>/drive/{i}a.bin</href><propstat><prop><resourcetype/></prop><status>HTTP/1.1 200 OK</status></propstat></response>"
+                    for i in range(101)
+                )
+                extra += "<response><href>/drive/sub/</href><propstat><prop><resourcetype><collection/></resourcetype><getetag>abc</getetag></prop><status>HTTP/1.1 200 OK</status></propstat></response>"
             response = f"""<multistatus xmlns="DAV:"><response><href>{self.path}</href></response>
-<response><href>{self.path}{name}</href><propstat><prop><getetag>abc</getetag></prop>
+{extra}<response><href>{self.path}{name}</href><propstat><prop><resourcetype/><getetag>abc</getetag></prop>
 <status>HTTP/1.1 200 OK</status></propstat></response>
 <response><href>http://other.example/files/private</href></response></multistatus>""".encode()
+        elif self.command == "MOVE" and self.headers["Destination"].endswith(
+            "/partial"
+        ):
+            status = 207
         elif self.command == "GET":
             status = 200
             response = b"data"
@@ -91,8 +102,8 @@ class Suite(unittest.TestCase):
         self.server = FastMCP("test")
         vm.register_mail(self.server, self.cfg)
 
-    def call(self, name, **kw):
-        return asyncio.run(self.server.call_tool(name, kw))[1]
+    def call(self, tool, **kw):
+        return asyncio.run(self.server.call_tool(tool, kw))[1]
 
     def test_dav(self):
         listing = self.call(
@@ -121,7 +132,7 @@ class Suite(unittest.TestCase):
         self.assertEqual(self.http.calls[-1][1], "/drive/space%20here.bin")
         self.call("upload_file", path="new", content_base64=payload)
         self.assertEqual(self.http.calls[-1][-1], b"data")
-        self.call("move_file", path="new", destination="sub/next")
+        self.call("move_file", path="a.bin", destination="sub/next")
         self.assertEqual(self.http.calls[-1][2]["Overwrite"], "F")
         self.call("create_directory", path="sub")
         self.call("delete_resource", service="drive", path="a.bin", etag='"abc"')
@@ -130,6 +141,66 @@ class Suite(unittest.TestCase):
             self.call("upload_file", path="new", content_base64=payload, etag='"stale"')
         with self.assertRaises(ToolError):
             self.call("download_file", path="redirect")
+
+    def test_move_scope(self):
+        with self.assertRaises(ToolError):
+            self.call("move_file", path="sub", destination="other")
+        self.assertEqual([c[0] for c in self.http.calls], ["PROPFIND"])
+        with self.assertRaises(ToolError):
+            self.call("move_file", path="a.bin", destination="partial")
+        self.assertEqual(self.http.calls[-1][2]["If-Match"], '"abc"')
+
+    def test_parameterized_uid(self):
+        uid = "UID;VALUE=uri:urn:uuid:12345678-1234-1234-1234-123456789abc"
+        self.call("save_contact", path="a.vcf", vcard=f"BEGIN:VCARD\n{uid}\nEND:VCARD")
+        self.assertIn(uid.encode(), self.http.calls[-1][-1])
+        with self.assertRaises(ToolError):
+            self.call(
+                "save_contact", path="a.vcf", vcard="BEGIN:VCARD\nUID:\nEND:VCARD"
+            )
+
+    def test_rename_scope(self):
+        self.cfg["folders"] += ["Folders/Old", "Folders/New"]
+        with patch.object(vm, "connect") as imap:
+            client = imap.return_value.__enter__.return_value
+            client.list.return_value = ("OK", [b"child"])
+            with self.assertRaises(ToolError):
+                self.call(
+                    "save_folder", name="Folders/New", previous_name="Folders/Old"
+                )
+            client.rename.assert_not_called()
+            client.list.return_value = ("OK", [None])
+            client.rename.return_value = ("OK", [])
+            self.call("save_folder", name="Folders/New", previous_name="Folders/Old")
+            client.rename.assert_called_once()
+
+    def test_attached_message(self):
+        outer = vm.EmailMessage()
+        inner = vm.EmailMessage()
+        inner["Subject"] = "attached"
+        inner.set_content("content")
+        outer.add_attachment(inner)
+        self.assertIn(b"Subject: attached", vm.attachment_bytes(vm.get_part(outer, 1)))
+        with patch.object(vm, "MAX_BYTES", 1), self.assertRaises(Denied):
+            vm.attachment_bytes(vm.get_part(outer, 1))
+
+    def test_send_binds_file_contents(self):
+        params = {
+            "sender": "a@example.test",
+            "recipients": ["b@example.test"],
+            "subject": "Test",
+            "body": "Hello",
+        }
+        sha = self.call("download_file", path="a.bin")["sha256"]
+        with patch.object(vm, "deliver", return_value={}) as send:
+            with self.assertRaises(ToolError):
+                self.call("send_email", files={"a.bin": "0" * 64}, **params)
+            send.assert_not_called()
+            self.call("send_email", files={"a.bin": sha}, **params)
+            msg = send.call_args.args[1]
+            self.assertEqual(
+                next(msg.iter_attachments()).get_payload(decode=True), b"data"
+            )
 
     def test_validation(self):
         for path in ("../x", "dir/../x", "/x", "%2e%2e", "a//b", "a\\b", "a?x", "a\r"):

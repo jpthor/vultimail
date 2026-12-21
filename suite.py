@@ -3,6 +3,7 @@
 import base64
 import binascii
 import datetime
+import hashlib
 import re
 import sys
 from functools import wraps
@@ -111,16 +112,21 @@ class DAV:
             raise Denied("Service is read-only.")
         item = relative(path, collection)
         url = self.origin + self.base + item + ("/" if item and collection else "")
-        with httpx.Client(
-            trust_env=False,
-            follow_redirects=False,
-            timeout=20,
-            auth=(self.config["username"], self.config["password"]),
-        ) as client, client.stream(
-            method, url, headers=headers or {}, content=body
-        ) as reply:
+        with (
+            httpx.Client(
+                trust_env=False,
+                follow_redirects=False,
+                timeout=20,
+                auth=(self.config["username"], self.config["password"]),
+            ) as client,
+            client.stream(method, url, headers=headers or {}, content=body) as reply,
+        ):
             if reply.status_code in (409, 412):
                 raise Denied("Conflict. Refresh the listing and ETag.")
+            if reply.status_code == 207 and method not in ("PROPFIND", "REPORT"):
+                raise Denied(
+                    "DAV reported multiple results. Check state before retrying."
+                )
             if reply.status_code not in (200, 201, 204, 207):
                 raise Denied(f"DAV returned HTTP {reply.status_code}.")
             buf = bytearray()
@@ -130,7 +136,7 @@ class DAV:
                     raise Denied("Response exceeds 5 MiB. Narrow the request.")
             return bytes(buf), reply.headers.get("etag", "")
 
-    def listing(self, path="", report=None, offset=0, limit=50, query=""):
+    def listing(self, path="", report=None, offset=0, limit=50, query="", exact=None):
         if not 1 <= limit <= 100 or not 0 <= offset <= 1000000:
             raise Denied("Invalid offset or limit.")
         raw, _ = self.request(
@@ -167,6 +173,10 @@ class DAV:
             )
             if prop is None:
                 continue
+            if exact is not None and (
+                key != exact or prop.find(NS + "resourcetype") is None
+            ):
+                continue
             if query and query.casefold() not in key.split("/")[-1].casefold():
                 continue
             # WsgiDAV drops the HTTP quotes from PROPFIND's getetag property.
@@ -188,6 +198,13 @@ class DAV:
             "items": rows[offset : offset + limit],
             "more": len(rows) > offset + limit,
         }
+
+    def file_tag(self, path):
+        relative(path)
+        rows = self.listing(path.rpartition("/")[0], exact=path)["items"]
+        if len(rows) != 1 or rows[0]["collection"] or not rows[0]["etag"]:
+            raise Denied("Expected one non-collection resource with an ETag.")
+        return rows[0]["etag"]
 
     def put(self, path, data, mime, etag=""):
         if len(data) > MAX:
@@ -229,7 +246,10 @@ def register_dav(server, cfg):
             or lines[0] != "BEGIN:" + kind
             or lines[-1] != "END:" + kind
             or lines.count("BEGIN:" + kind) != 1
-            or not any(l.startswith("UID:") for l in lines)
+            or not any(
+                re.fullmatch(r'UID(?:;(?:[^":]|"[^"]*")+)?:.+', line, re.IGNORECASE)
+                for line in lines
+            )
         ):
             raise Denied("Supply one complete calendar or vCard with UID.")
         return api.put(
@@ -333,7 +353,11 @@ def register_dav(server, cfg):
         def download_file(path: str) -> dict[str, object]:
             """Read one file up to 5 MiB as base64."""
             data, etag = backend("drive").request("GET", path)
-            return {"base64": base64.b64encode(data).decode(), "etag": etag}
+            return {
+                "base64": base64.b64encode(data).decode(),
+                "etag": etag,
+                "sha256": hashlib.sha256(data).hexdigest(),
+            }
 
         if services["drive"].get("write") is True:
 
@@ -359,7 +383,13 @@ def register_dav(server, cfg):
                 api = backend("drive")
                 dest = api.origin + api.base + relative(destination)
                 api.request(
-                    "MOVE", path, headers={"Destination": dest, "Overwrite": "F"}
+                    "MOVE",
+                    path,
+                    headers={
+                        "Destination": dest,
+                        "Overwrite": "F",
+                        **condition(api.file_tag(path)),
+                    },
                 )
                 return {"path": destination}
 
@@ -380,13 +410,7 @@ def register_dav(server, cfg):
             relative(path)
             if service != "drive" and "/" in path:
                 raise Denied("Expected a resource filename.")
-            items = api.listing(
-                path.rpartition("/")[0], limit=100, query=path.split("/")[-1]
-            )
-            if not any(
-                r["path"] == path and not r["collection"] and r["etag"] == etag
-                for r in items["items"]
-            ):
+            if api.file_tag(path) != etag:
                 raise Denied("No matching file found. Check path and ETag.")
             api.request("DELETE", path, headers=condition(etag))
             return {"deleted": path}

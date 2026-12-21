@@ -260,6 +260,19 @@ def attachments(msg):
     ]
 
 
+def attachment_bytes(part):
+    data = part.get_payload(decode=True)
+    if (
+        data is None
+        and part.get_content_type() == "message/rfc822"
+        and part.is_multipart()
+    ):
+        data = part.get_payload(0).as_bytes(policy=policy.SMTP)
+    if data is None or len(data) > MAX_BYTES:
+        raise Denied("Unsupported attachment.")
+    return data
+
+
 def get_part(msg, number):
     parts = attachments(msg)
     if not 1 <= number <= min(50, len(parts)):
@@ -433,9 +446,7 @@ def register_mail(host, cfg):
         ) -> dict[str, object]:
             """Return a binary attachment as base64. Never execute the content."""
             part = get_part(load(folder, message_id), number)
-            data = part.get_payload(decode=True)
-            if data is None or len(data) > MAX_BYTES:
-                raise Denied("Unsupported attachment.")
+            data = attachment_bytes(part)
             return {
                 "name": clean(part.get_filename() or "", 150),
                 "type": part.get_content_type(),
@@ -450,9 +461,7 @@ def register_mail(host, cfg):
             ) -> dict[str, object]:
                 """Copy an attachment straight into a new Drive file without returning its bytes."""
                 part = get_part(load(folder, message_id), number)
-                data = part.get_payload(decode=True)
-                if data is None:
-                    raise Denied("Unsupported attachment.")
+                data = attachment_bytes(part)
                 return DAV("drive", cfg["dav"]["drive"]).put(
                     path, data, "application/octet-stream"
                 )
@@ -501,6 +510,12 @@ def register_mail(host, cfg):
                 if not item.startswith(("Folders/", "Labels/")):
                     raise Denied("Only custom folders and labels can be changed.")
             with connect(cfg) as client:
+                if previous_name:
+                    status, children = client.list(
+                        '""', client._quote(previous_name + "/*")
+                    )
+                    if status != "OK" or any(children):
+                        raise Denied("Rename requires a folder without descendants.")
                 result = (
                     client.rename(client._quote(previous_name), client._quote(name))
                     if previous_name
@@ -565,8 +580,12 @@ def register_mail(host, cfg):
             if len(files) > 10:
                 raise Denied("Too many files.")
             total = 0
-            for path in files:
+            for path, digest in files.items():
                 data, _ = DAV("drive", cfg["dav"]["drive"]).request("GET", path)
+                if not hmac.compare_digest(hashlib.sha256(data).hexdigest(), digest):
+                    raise Denied(
+                        "Attachment changed. Review the current file before retrying."
+                    )
                 total += len(data)
                 if total > MAX_BYTES:
                     raise Denied("Attachments too large.")
@@ -588,20 +607,20 @@ def register_mail(host, cfg):
                 recipients: list[str],
                 subject: str,
                 body: str,
-                files: list[str] | None = None,
+                files: dict[str, str] | None = None,
                 reply_id: str = "",
                 forward_id: str = "",
                 folder: str = "INBOX",
                 invitation: str = "",
             ) -> dict[str, object]:
-                """Append an unsent draft. files contains relative Drive paths. Does not send."""
+                """Append an unsent draft. files maps Drive paths to reviewed SHA-256 digests. Does not send."""
                 check_folder("Drafts", cfg)
                 msg = compose(
                     sender,
                     recipients,
                     subject,
                     body,
-                    files or [],
+                    files or {},
                     reply_id,
                     forward_id,
                     folder,
@@ -623,20 +642,20 @@ def register_mail(host, cfg):
                 recipients: list[str],
                 subject: str,
                 body: str,
-                files: list[str] | None = None,
+                files: dict[str, str] | None = None,
                 reply_id: str = "",
                 forward_id: str = "",
                 folder: str = "INBOX",
                 invitation: str = "",
             ) -> dict[str, object]:
                 """Send immediately via Bridge. Require user approval in the host for exact content,
-                recipients and attachments. Optional reply_id, forward_id or ICS invitation reply."""
+                recipients and attachments. files maps Drive paths to reviewed SHA-256 digests. Optional reply_id, forward_id or ICS invitation reply."""
                 msg = compose(
                     sender,
                     recipients,
                     subject,
                     body,
-                    files or [],
+                    files or {},
                     reply_id,
                     forward_id,
                     folder,
