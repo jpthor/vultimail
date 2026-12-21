@@ -1,0 +1,2 @@
+#!/bin/sh
+exec /opt/vultimail/venv/bin/python -I -B /opt/vultimail/owner.py "$@"

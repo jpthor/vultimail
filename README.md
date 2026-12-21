@@ -1,5 +1,7 @@
 # VultiMail private mail setup
 
+For Mail, Calendar, Contacts and Drive through one MCP connection, use the [full suite installer and owner wizard](SUITE.md#full-suite-installation).
+
 For the bot integration on Ubuntu, Debian or a Grok Bot computer, see the [VultiMail connector installation and verification guide](CONNECTOR.md).
 
 For calendar, contacts, files, mail actions and email verification alerts, see [suite setup](SUITE.md).

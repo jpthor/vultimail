@@ -34,7 +34,9 @@ WARNING = (
 ACCESS = (
     "Use only local VultiMail tools. Never open a Proton login page, use browser "
     "cookies or ask for credentials or login codes. If access fails, stop and "
-    "ask the owner to check the service and sign in privately via the Bridge CLI if needed."
+    "ask the owner to check the service and sign in privately via the Bridge CLI for mail. "
+    "Use capabilities(check_services=true) for Calendar, Contacts and Drive. "
+    "If unavailable, stop and refer the owner to vultimail-setup."
 )
 server = FastMCP("VultiMail", instructions=f"{ACCESS} {WARNING}", log_level="ERROR")
 SAFE = ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False)
@@ -397,14 +399,29 @@ def register_mail(host, cfg):
         return host.tool(annotations=WRITE)(guarded(fn))
 
     @extra
-    def capabilities() -> dict[str, object]:
-        """Show configured capabilities and allowed mail folders. No credentials."""
-        return {
+    def capabilities(check_services: bool = False) -> dict[str, object]:
+        """Show permissions. Optionally check local DAV collections without reading items."""
+        result = {
             "folders": cfg["folders"],
             "mail_actions": cfg.get("mail_actions", []),
             "services": list(cfg.get("dav", {})),
             "from_addresses": cfg.get("smtp", {}).get("from", []),
         }
+
+        if check_services:
+            status = {}
+            for name in ("calendar", "contacts", "drive"):
+                if name not in cfg.get("dav", {}):
+                    status[name] = "disabled"
+                    continue
+                try:
+                    DAV(name, cfg["dav"][name]).probe()
+                except Exception:
+                    status[name] = "unavailable"
+                else:
+                    status[name] = "connected"
+            result["status"] = status
+        return result
 
     @extra
     def list_folders() -> dict[str, object]:

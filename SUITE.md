@@ -2,6 +2,25 @@
 
 Start with [the connector installer](CONNECTOR.md). VultiMail implements MCP operations only. Your bot decides when to call them. There is no model, scheduler, vault integration or persistent index here.
 
+## Full suite installation
+
+Use a trusted Ubuntu or Debian host (amd64 or arm64), a separate bot account and a regular owner account with sudo. Review [Carbonate](https://github.com/develonrails/carbonate/tree/dd9dcbe6912cada27848577a76ce3f97d8f870d3) and [rclone Proton Drive](https://rclone.org/protondrive/) before connecting. Carbonate is experimental and the Drive backend is beta. Both depend on Proton APIs that can change. The full installer downloads checksum-pinned rclone 1.73.2, Carbonate source and a temporary Go toolchain. It needs internet access and space for the Go build.
+
+1. Follow the [Bridge prerequisites](CONNECTOR.md#before-installing). Replace `box` with your bot user. Install the full suite from the extracted archive. Omit the last argument if Bridge is already installed.
+
+       sudo ./install.sh box --full /absolute/path/to/verified-protonmail-bridge.deb
+
+2. As the owner, [start Bridge privately](CONNECTOR.md#connect-bridge) with `vultimail-login` and keep it running. Have the public certificate and local Bridge settings ready. The wizard calls the existing mail configuration step if needed. Keep the bot out of this terminal.
+3. In a second private owner terminal, run `vultimail-setup` without sudo. Only the owner performs Carbonate authentication with `/opt/vultimail/carbonate auth` in a private terminal as prompted. It requires separate owner authorization. Enter only Carbonate's local bridge password in the wizard. In rclone's own configuration, create a remote named `proton` of type `protondrive`. Use a config that can start unattended. Choose an existing restricted Drive folder, then select one discovered calendar. Contacts use the default address book.
+4. The wizard starts both adapters, checks all three collections and replaces their VultiMail settings with read-only access. Existing mail settings are preserved. Rerunning setup rotates the Drive adapter password and restarts the adapters. An interrupted setup may leave local adapters changed. Complete setup again before reconnecting. Close old MCP sessions so cached permissions expire.
+5. Refresh the bot's group membership and perform the [connector check](CONNECTOR.md#check-and-connect-the-bot). As the bot user run `vultimail-status` for a combined check. It prints no mail or filenames and exits nonzero unless all four services respond. It tests local DAV access, which does not guarantee upstream synchronization.
+
+**One agent entry point.** Keep [the same MCP configuration](mcp.example.json) for all four services. Agents call `capabilities` with `{"check_services":true}` over that connection to see each optional service as connected, disabled or unavailable. If the requested adapter is unavailable, stop and ask the owner to check it. Agents never need to locate binaries, run setup or handle authentication.
+
+**Startup and storage.** User systemd units `vultimail-carbonate` and `vultimail-drive` start at owner login and restart on failure. Use `systemctl --user disable --now vultimail-carbonate vultimail-drive` to stop and disable them. Without a user systemd manager, setup starts dedicated tmux sessions. After reboot run `vultimail-setup --start` as the owner. Stop those sessions with `tmux -L vultimail kill-server` if that socket is used only for VultiMail. Bridge and the connector have their own [startup requirements](CONNECTOR.md#connect-bridge).
+
+Protect the owner's home, particularly Carbonate's session and `~/.config/vultimail/` (rclone configuration, local passwords and folder selection). The connector receives local adapter credentials in root-only configuration. Reserve loopback ports 8080 and 8686 on a trusted machine. Other local users could impersonate a stopped adapter. Drive runs read-only at both layers. For custom adapters or permissions, use the manual configuration below.
+
 ## Email verification alerts
 
 The default install includes `wait_for_verification_email`. No vault setup is needed. Have the client do the following for a login you initiated.
@@ -99,7 +118,7 @@ Large folders are processed in batches of 250. A timeout or error can leave a pa
 
 ## Calendar, contacts and files
 
-Proton Mail Bridge supplies IMAP and SMTP only. Each DAV service requires an already authenticated local adapter. The installer does not sign into Proton services or install third-party bridges. Consider the trust you place in each adapter before connecting your account.
+Proton Mail Bridge supplies IMAP and SMTP only. Each DAV service requires an already authenticated local adapter. The mail-only installer leaves adapter installation to the owner. The full installer includes adapter software. Sign-in always stays with the owner. Consider the trust you place in each adapter before connecting your account.
 
 - Calendar and contacts use one CalDAV calendar and one CardDAV address book. [Carbonate](https://github.com/develonrails/carbonate/blob/main/docs/SETUP.md) is an experimental third-party Proton option. Its sample paths above must be checked against your installation. Use a DAV client's discovery view or a Depth 1 PROPFIND on the calendar home to find the exact collection path. Do not use the discovery URL as the collection. A standalone DAV server also works but does not synchronize with Proton automatically.
 - Drive uses WebDAV. For example, the [rclone Proton Drive backend](https://rclone.org/protondrive/) is beta. Use a dedicated account and test folder before enabling writes. Configure a remote with rclone config under a trusted user and create a private htpasswd file. Serve only the intended folder with [rclone serve webdav](https://rclone.org/commands/rclone_serve_webdav/). For example, `rclone serve webdav proton:Bot --addr 127.0.0.1:8686 --htpasswd /path/to/private/htpasswd --read-only`. Both rclone and the connector must permit writes to upload. There is no public sharing link or provider ACL tool.
