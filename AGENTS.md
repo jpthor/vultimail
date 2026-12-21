@@ -4,7 +4,7 @@ Use only the local command `/usr/local/bin/vultimail-mcp` over MCP stdio for mai
 
 Never open a Proton sign-in page, reuse browser cookies, or request passwords, recovery material or login codes. If access fails, stop and report the failure. Ask the owner to check the connector and, if necessary, sign in privately through the Proton Mail Bridge CLI using `vultimail-login`. Leave interactive prompts and `vultimail-configure` to the owner. Never capture the terminal or Bridge's `info` output. Do not switch users or elevate privileges to access mail.
 
-Optional services require owner-configured local adapters. If an adapter is unavailable, report it and stop. Never fall back to a web session.
+Use the same MCP connection for Calendar, Contacts and Drive. Call capabilities with {"check_services":true} before using an optional service. Leave vultimail-setup and all adapter commands to the owner. If an adapter is unavailable, report it and stop. Never fall back to a web session.
 
 For mail cleanup, use the source folder and message ID together. Delete moves to Trash. Never infer permission to empty Trash or Spam from a request to delete or move messages. Preview the requested folder, report the eligible count and obtain explicit owner approval before submitting the matching confirmation. If the preview changes, ask again. After a failure inspect the folder before retrying.
 

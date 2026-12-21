@@ -1,7 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
+full=no
+args=()
+for arg in "$@"; do
+  if [[ $arg == --full ]]; then full=yes; else args+=("$arg"); fi
+done
+set -- "${args[@]}"
 if [[ $# -lt 1 || $# -gt 2 || $1 == --help ]]; then
-  echo 'Usage: sudo ./install.sh BOT_LINUX_USER [verified-protonmail-bridge.deb]'
+  echo 'Usage: sudo ./install.sh BOT_LINUX_USER [--full] [verified-protonmail-bridge.deb]'
   exit 0
 fi
 [[ $EUID == 0 ]] || { echo 'Run with sudo.' >&2; exit 1; }
@@ -23,6 +29,13 @@ if [[ $# == 2 ]]; then
     { echo 'Expected official protonmail-bridge package.' >&2; exit 1; }
   packages+=("$deb" pass gnupg)
 fi
+if [[ $full == yes ]]; then
+  if [[ $# == 1 ]] && ! command -v protonmail-bridge >/dev/null; then
+    echo 'Install Bridge first or include its verified .deb after --full.' >&2
+    exit 1
+  fi
+  packages+=(curl unzip apache2-utils tmux sudo util-linux)
+fi
 cd -- "$root"
 umask 022
 apt-get update
@@ -30,11 +43,18 @@ apt-get install -y --no-install-recommends "${packages[@]}"
 base=/opt/vultimail
 install -d -o root -g root -m 0755 "$base"
 install -d -o root -g root -m 0700 /etc/vultimail
+if [[ $full == yes ]]; then
+  bash deploy/install-adapters.sh
+  install -m 0644 deploy/owner.py "$base/"
+  install -m 0755 deploy/vultimail-{setup,adapters} /usr/local/bin/
+  install -d /etc/systemd/user
+  install -m 0644 deploy/vultimail-*.service /etc/systemd/user/
+fi
 getent group vultimail-clients >/dev/null || groupadd --system vultimail-clients
 python3 -m venv "$base/venv"
 "$base/venv/bin/python" -Im pip --isolated install --only-binary=:all: --require-hashes -r requirements.txt
 install -m 0644 vultimail.py suite.py management.py configure.py deploy/check.py "$base/"
-install -m 0755 deploy/vultimail-{mcp,configure,ctl,login} /usr/local/bin/
+install -m 0755 deploy/vultimail-{mcp,configure,ctl,login,status} /usr/local/bin/
 "$base/venv/bin/python" -I -B "$base/vultimail.py" </dev/null
 if [[ $mode == systemd ]]; then
   if [[ -x /usr/local/bin/vultimail-ctl ]]; then
@@ -65,9 +85,14 @@ usermod -aG vultimail-clients "$bot"
 echo "Restart the bot's login or service to pick up its new group."
 echo 'Agents use only local MCP. Never open a Proton login page or request credentials.'
 echo 'For initial setup the owner runs /usr/local/bin/vultimail-login in a separate trusted user terminal.'
-echo 'Keep Bridge running. The owner then runs sudo /usr/local/bin/vultimail-configure in another terminal.'
+if [[ $full == no ]]; then
+  echo 'Keep Bridge running. The owner then runs sudo /usr/local/bin/vultimail-configure in another terminal.'
+fi
 echo 'Set your MCP client command to /usr/local/bin/vultimail-mcp (no arguments).'
 if [[ $mode == standalone ]]; then
   echo 'No systemd is running. Manage the socket listener with sudo vultimail-ctl start|stop|status.'
   echo 'After a reboot, start the listener again with sudo vultimail-ctl start.'
+fi
+if [[ $full == yes ]]; then
+  echo 'With Bridge running, run vultimail-setup privately as the trusted owner without sudo.'
 fi

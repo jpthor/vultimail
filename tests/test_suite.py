@@ -45,7 +45,7 @@ class Handler(BaseHTTPRequestHandler):
                     for i in range(101)
                 )
                 extra += "<response><href>/drive/sub/</href><propstat><prop><resourcetype><collection/></resourcetype><getetag>abc</getetag></prop><status>HTTP/1.1 200 OK</status></propstat></response>"
-            response = f"""<multistatus xmlns="DAV:"><response><href>{self.path}</href></response>
+            response = f"""<multistatus xmlns="DAV:"><response><href>{self.path}</href><propstat><prop><resourcetype><collection/></resourcetype></prop><status>HTTP/1.1 200 OK</status></propstat></response>
 {extra}<response><href>{self.path}{name}</href><propstat><prop><resourcetype/><getetag>abc</getetag></prop>
 <status>HTTP/1.1 200 OK</status></propstat></response>
 <response><href>http://other.example/files/private</href></response></multistatus>""".encode()
@@ -106,6 +106,19 @@ class Suite(unittest.TestCase):
 
     def call(self, tool, **kw):
         return asyncio.run(self.server.call_tool(tool, kw))[1]
+
+    def test_status_is_opt_in_and_isolates_adapter_failures(self):
+        self.assertNotIn("status", self.call("capabilities"))
+        self.assertEqual(self.http.calls, [])
+        del self.cfg["dav"]["contacts"]
+        self.cfg["dav"]["drive"]["password"] = "wrong-secret"
+        result = self.call("capabilities", check_services=True)
+        self.assertEqual(result["status"], {
+            "calendar": "connected", "contacts": "disabled", "drive": "unavailable"
+        })
+        self.assertNotIn("wrong-secret", str(result))
+        self.assertEqual([("PROPFIND", "0")] * 2,
+                         [(op, h["Depth"]) for op, _, h, _ in self.http.calls])
 
     def test_dav(self):
         listing = self.call(
