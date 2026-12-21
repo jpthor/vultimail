@@ -120,9 +120,55 @@ Large folders are processed in batches of 250. A timeout or error can leave a pa
 
 Proton Mail Bridge supplies IMAP and SMTP only. Each DAV service requires an already authenticated local adapter. The mail-only installer leaves adapter installation to the owner. The full installer includes adapter software. Sign-in always stays with the owner. Consider the trust you place in each adapter before connecting your account.
 
-- Calendar and contacts use one CalDAV calendar and one CardDAV address book. [Carbonate](https://github.com/develonrails/carbonate/blob/main/docs/SETUP.md) is an experimental third-party Proton option. Its sample paths above must be checked against your installation. Use a DAV client's discovery view or a Depth 1 PROPFIND on the calendar home to find the exact collection path. Do not use the discovery URL as the collection. A standalone DAV server also works but does not synchronize with Proton automatically.
+- Calendar and contacts use a default CalDAV calendar, optional additional calendars and one CardDAV address book. [Carbonate](https://github.com/develonrails/carbonate/blob/main/docs/SETUP.md) is an experimental third-party Proton option. Its sample paths above must be checked against your installation. Use a DAV client's discovery view or a Depth 1 PROPFIND on the calendar home to find the exact collection path. Do not use the discovery URL as the collection. A standalone DAV server also works but does not synchronize with Proton automatically.
 - Drive uses WebDAV. For example, the [rclone Proton Drive backend](https://rclone.org/protondrive/) is beta. Use a dedicated account and test folder before enabling writes. Configure a remote with rclone config under a trusted user and create a private htpasswd file. Serve only the intended folder with [rclone serve webdav](https://rclone.org/commands/rclone_serve_webdav/). For example, `rclone serve webdav proton:Bot --addr 127.0.0.1:8686 --htpasswd /path/to/private/htpasswd --read-only`. Both rclone and the connector must permit writes to upload. There is no public sharing link or provider ACL tool.
 - The DAV client accepts only local HTTP on 127.0.0.1 with an explicit port and Basic auth. It skips proxies and redirects. Only use on a trusted host where other processes cannot impersonate a stopped adapter. Configure dedicated random local passwords. DAV is plaintext on loopback. Keep the adapters running separately.
 - list_events optionally uses UTC time bounds. read_event returns iCalendar. list_contacts, search_contacts and read_contact use vCards. Filter support depends on the server. save_event and save_contact accept complete resources with UIDs. Preserve recurrence, attendees, alarms and fields when updating. Calendar writes can send invitations.
-- list_files searches filenames in one folder. download_file returns base64. upload_file accepts base64. create_directory and move_file operate within the configured root. Moving or deleting requires a confirmed non-folder resource with a strong ETag. No tool takes a host filesystem path. File and message processing is limited to 5 MiB, and the client may have a smaller response limit.
+- list_files searches filenames in one folder. download_file returns base64. upload_file accepts base64. create_directory and move_file operate within the configured root. File moves and deletes require a confirmed file with a strong ETag. Directory operations are described below. No tool takes a host filesystem path. File and message processing is limited to 5 MiB, and the client may have a smaller response limit.
 - Each DAV service independently needs `"write": true` for changes. Updates require the original strong quoted ETag. Without one, PUT requests create-only semantics. Confirm the adapter honors conditional requests before enabling writes. Both `"write": true` and `"delete": true` are required for delete_resource, which checks a listed file and ETag first. Deletion can be permanent. Lists paginate locally over responses up to 5 MiB.
+
+### Additional tools
+
+Upgrade with the [installer](CONNECTOR.md), keep the existing credentials and merge only the desired keys into the corresponding entries under `dav`. This example shows additional settings. Keep the original service URLs, usernames, passwords and permission flags. Reconnect after applying the configuration. `capabilities` shows configured service permissions. MCP tool discovery reflects configuration, while individual requests can still fail if the adapter lacks a feature.
+
+```json
+{
+  "calendar": {
+    "calendars": {"work": "http://127.0.0.1:8080/caldav/principal/calendars/work/"},
+    "attendees": ["me@example.org"]
+  },
+  "drive": {
+    "versions_folder": "History",
+    "trash_folder": "Recovery",
+    "delete_directories": false,
+    "shares": {
+      "team": {
+        "url": "http://127.0.0.1:8687/",
+        "username": "publish",
+        "password": "REPLACE",
+        "write": true,
+        "delete": false
+      }
+    }
+  }
+}
+```
+
+#### Calendar
+
+- Use `list_calendars` to see configured aliases. Pass `calendar` to list, read, save, search, RSVP, check availability or delete an event. The existing URL is `default`. Aliases must use the same loopback origin and inherit the same credentials and permissions.
+- `search_events` uses a CalDAV SUMMARY filter. `check_availability` requests a VFREEBUSY report per calendar with UTC start and end such as `20261201T090000Z` and `20261201T170000Z`. Check every relevant calendar. If a report fails, availability remains unknown.
+- With writes enabled, `rsvp_event` accepts a resource path, current ETag, configured attendee email and response of `accepted`, `tentative` or `declined`. It updates the master event, preserving exceptions. Scheduling depends on the adapter. Verify delivery before sending a separate email. The attendee list applies to this helper only. Granting general calendar writes also allows full calendar resource edits.
+
+#### Contacts
+
+- `find_duplicate_contacts` returns candidate pairs or sets by email or phone within the requested page. Use up to 100 cards per page. Cross-page matches can be missed. Check identities and original cards before merging.
+- `merge_contacts` takes target, source and their respective target_etag and source_etag. It appends distinct ungrouped EMAIL, TEL, ADR and URL lines from the same vCard version. Review other fields manually. The source is retained. Removing it requires a separate approved `delete_resource` call.
+- `list_contact_groups` scans a page for vCard 4 groups. `save_contact_group` creates a group from a filename, name and member email addresses. Supplying an existing group ETag replaces the group, retaining its UID. This rewrites custom group fields. Confirm your adapter supports group cards before use. Provider-specific contact labels may differ.
+
+#### Drive
+
+- `search_files` scans names recursively across up to 50 folders and returns at most 100 results. Narrow the folder or query if truncated. `copy_file`, `copy_directory` and `move_directory` require the listed strong ETag, use server-side COPY or MOVE, and refuse overwrite. Directory operations affect entire trees and require an adapter with folder ETags.
+- Create the dedicated History and Recovery folders inside the configured root before use. `snapshot_file` saves a copy on demand. `list_file_versions` uses the original path. `restore_file_version` copies the snapshot to an unused destination. `trash_drive_item` moves to Recovery. Remember the source path. `list_drive_trash` and `restore_drive_item` list and move items back. Supply `directory: true` for folders. These are ordinary files in scope of Drive permissions, separate from Proton's native versions and trash. They are not protected backups.
+- `delete_directory` requires write, delete and delete_directories flags, a current ETag and the exact directory path repeated as confirm_path. Require explicit approval in the host. A folder ETag might not reflect changes to its children. Deletion can permanently remove all descendants, including new arrivals.
+- Sharing requires a separate, dedicated, already-shared DAV destination per audience. Configure recipients and their access through the storage provider in advance. Keep the destination outside the normal Drive root. Use `list_share_destinations` and `list_shared_files` to inspect aliases and files. With both sides writable, `share_file` publishes an approved copy of up to 5 MiB under an unused filename. Everyone with access to that destination may see it. With deletion enabled on both sides, `unshare_file` deletes a named file at the destination using its current ETag. This can remove any file there. Previously downloaded copies remain. These tools cannot change Proton ACLs or generate public links.

@@ -405,6 +405,13 @@ def register_mail(host, cfg):
             "folders": cfg["folders"],
             "mail_actions": cfg.get("mail_actions", []),
             "services": list(cfg.get("dav", {})),
+            "service_permissions": {
+                name: {
+                    "write": service.get("write") is True,
+                    "delete": service.get("write") is True and service.get("delete") is True,
+                }
+                for name, service in cfg.get("dav", {}).items()
+            },
             "from_addresses": cfg.get("smtp", {}).get("from", []),
         }
 
