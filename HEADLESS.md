@@ -54,4 +54,4 @@ After approval, Grok runs this once as `box`, without sudo or arguments.
 
 On success follow the [connector check](CONNECTOR.md#check-and-connect-the-bot). On refusal or failure stop. The owner should review the profile and Vulti approval status privately. An expired or failed activation needs fresh approval. Never forward credentials to chat.
 
-If Proton requires a CAPTCHA, leave the connection running and follow the [private owner verification steps](ENROLLMENT.md#if-proton-requests-a-captcha). This is the only time the CAPTCHA link is shown. The bot cannot complete it.
+If Proton requires a CAPTCHA, leave the connection running and follow the [private owner verification steps](ENROLLMENT.md#if-proton-requests-a-captcha). Repeat the private command for each new challenge, up to two per login. The bot cannot complete it.

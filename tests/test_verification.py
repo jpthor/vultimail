@@ -15,11 +15,11 @@ from deploy import enrollment as e, verification as v
 SDK = """
 import sys, time
 from types import SimpleNamespace
-__version__ = '0.4.0+jpthor.6'
+__version__ = '0.4.0+jpthor.7'
 class ProtonMail:
     @staticmethod
     def login(user, password, **kwargs):
-        assert kwargs["verification_rounds"] == 1
+        assert kwargs["verification_rounds"] == 2
         assert kwargs["verification_method"] == "captcha"
         assert password == b"synthetic-password"
         print("synthetic-library-warning", file=sys.stderr)
@@ -30,7 +30,12 @@ class ProtonMail:
             web_url="https://verify.proton.me/?methods=captcha&token=private-fixture",
             expires_at=time.time() + (-1 if user == "expired" else 60))
         assert kwargs["verification_prompt"](challenge) == "session-token"
-        assert kwargs["totp_prompt"]() == "123456"
+        if user != "double":
+            assert kwargs["totp_prompt"]() == "123456"
+        if user in ("double", "after"):
+            challenge.token = "fresh-token"
+            challenge.web_url += "-second"
+            assert kwargs["verification_prompt"](challenge) == "fresh-token"
         if user == "salts":
             class APIError(Exception):
                 status = 400
@@ -63,6 +68,7 @@ class Verification(unittest.TestCase):
 
     def attempt(self, user, answer="y"):
         calls = []
+        notices = []
 
         async def credential(kind, helper):
             calls.append(kind)
@@ -72,7 +78,11 @@ class Verification(unittest.TestCase):
 
         def notify(line):
             self.assertEqual(line, b"captcha\n")
-            self.assertEqual(calls, ["proton-password"])
+            notices.append(line)
+            expected = ["proton-password"]
+            if user == "after" and len(notices) == 2:
+                expected.append("proton-totp")
+            self.assertEqual(calls, expected)
             self.assertEqual(
                 (self.root / "verification.sock").stat().st_mode & 0o777, 0o600
             )
@@ -88,6 +98,7 @@ class Verification(unittest.TestCase):
                     with self.assertRaises(SystemExit):
                         v.confirm(self.root)
                 self.assertIn("token=private-fixture", terminal.getvalue())
+                self.assertEqual("-second" in terminal.getvalue(), len(notices) == 2)
 
         cfg = dict(username=user, calendars=[], totp=True)
         with (
@@ -100,8 +111,14 @@ class Verification(unittest.TestCase):
                 )
             finally:
                 self.assertFalse((self.root / "verification.sock").exists())
-                if user not in ("ok", "salts") or answer != "y":
+                if user in ("double", "after"):
+                    self.assertEqual(len(notices), 2)
+                if user not in ("ok", "salts", "after") or answer != "y":
                     self.assertNotIn("proton-totp", calls)
+
+    def test_second_captcha_with_and_without_totp(self):
+        for user in ("double", "after"):
+            self.assertEqual(self.attempt(user), {"ok": True})
 
     def test_owner_completion_then_totp(self):
         self.assertEqual(self.attempt("ok"), {"ok": True})
@@ -159,7 +176,8 @@ class Verification(unittest.TestCase):
     def test_bot_notice_and_resume(self):
         with patch("sys.stderr", new_callable=io.StringIO) as output:
             self.assertEqual(
-                e.read_status(io.BytesIO(b"captcha\nproton-totp\n")), b"proton-totp\n"
+                e.read_status(io.BytesIO(b"captcha\ncaptcha\nproton-totp\n")),
+                b"proton-totp\n",
             )
-            self.assertIn("--verify", output.getvalue())
+            self.assertEqual(output.getvalue().count("--verify"), 2)
             self.assertNotIn("https://", output.getvalue())
