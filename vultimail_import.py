@@ -20,7 +20,7 @@ from radicale.item import Item
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from vultimail_dav import checked, contact_inventory
+from vultimail_dav import ContactWriteFailure, checked, contact_inventory
 
 
 def android_fields(raw):
@@ -70,6 +70,42 @@ def upgrade(line):
     return ";".join([name, *options]) + ":" + text
 
 
+def v4_properties(props):
+    """Convert after fingerprinting so existing Android import UIDs stay stable."""
+    emails = [
+        i
+        for i, prop in enumerate(props)
+        if prop.split(";", 1)[0].split(":", 1)[0] == "EMAIL"
+    ]
+    emails.sort(key=lambda i: "TYPE=PREF" not in props[i].partition(":")[0].split(";"))
+    preference = {index: rank for rank, index in enumerate(emails, 1)}
+    email = 0
+    for index, prop in enumerate(props):
+        head, _, value = prop.partition(":")
+        name, *params = head.split(";")
+        if name == "PRODID":
+            continue
+        if name == "PHOTO" and "ENCODING=b" in params:
+            media = next(
+                (p[5:].lower() for p in params if p.startswith("TYPE=")), "jpeg"
+            )
+            if media == "jpg":
+                media = "jpeg"
+            yield f"PHOTO:data:image/{media};base64,{value}"
+            continue
+        types = [p[5:] for p in params if p.startswith("TYPE=") and p != "TYPE=PREF"]
+        if name == "EMAIL":
+            email += 1
+            head = f"item{email}.EMAIL;PREF={preference[index]}"
+        else:
+            head = name
+            if "TYPE=PREF" in params:
+                head += ";PREF=1"
+        if types:
+            head += ";TYPE=" + ",".join(types)
+        yield head + ":" + value
+
+
 def prepare(data):
     cards = {}
     repeats = Counter()
@@ -94,7 +130,15 @@ def prepare(data):
                 )
             )
             card = "\r\n".join(
-                ["BEGIN:VCARD", "VERSION:3.0", "UID:" + uid, *props, "END:VCARD", ""]
+                [
+                    "BEGIN:VCARD",
+                    "VERSION:4.0",
+                    "PRODID:-//protonlite//EN",
+                    *v4_properties(props),
+                    "UID:" + uid,
+                    "END:VCARD",
+                    "",
+                ]
             )
             if Item(collection_path="contacts", text=card).uid != uid:
                 raise ValueError("Unreadable card")
@@ -197,7 +241,8 @@ def main():
         if len(cards) != args.expected:
             parser.error("Unexpected card count")
         no_email = sum(
-            not re.search(r"(?m)^EMAIL[;:]", card) for card in cards.values()
+            not re.search(r"(?im)^(?:item[0-9]+\.)?EMAIL[;:]", card)
+            for card in cards.values()
         )
         print(f"Validated {len(cards)} contacts, {no_email} without email.", flush=True)
     except Exception:  # noqa: BLE001 - parsing errors may include personal data
@@ -207,6 +252,10 @@ def main():
     if not args.offline:
         try:
             asyncio.run(run(args, cards))
+        except ContactWriteFailure as exc:
+            raise SystemExit(
+                f"Stopped. {exc} Inspect the last change and run preview before resuming."
+            ) from None
         except Exception:  # noqa: BLE001 - never echo contact or provider data
             raise SystemExit(
                 "Stopped. Check account, grants and private ProtonLite setup. Inspect the last change and run preview before resuming."

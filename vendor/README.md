@@ -1,6 +1,6 @@
 # Bundled ProtonLite wheel
 
-The native backend uses [jpthor/protonlite](https://github.com/jpthor/protonlite) at commit `54b8744fcce9e6c2ac57215e5e6527a177b2db1e`, version `0.4.0+jpthor.8`. Its SHA-256 is `41c3de677111bd7d35d7eb1edb834f60ecf5ba03f692205f0d2ef9e64d61f873`. See the [license and notices](../deploy/PROTONLITE-NOTICES.md).
+The native backend uses [jpthor/protonlite](https://github.com/jpthor/protonlite) at commit `018fba7ffe394a5f7732d2a0226d6fa346150fad`, version `0.4.0+jpthor.9`. Its SHA-256 is `eaa515e8af0b19899c76e4ba9158026ebeddaafd90262b1eee5e21c68e1bdb56`. See the [license and notices](../deploy/PROTONLITE-NOTICES.md).
 
 From that checkout, with VultiMail's absolute path in V, build with
 

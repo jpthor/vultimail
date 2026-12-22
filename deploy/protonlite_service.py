@@ -20,7 +20,7 @@ POLICY = Path("protonlite.json")
 def session_path():
     from protonlite import __version__
 
-    if __version__ != "0.4.0+jpthor.8":
+    if __version__ != "0.4.0+jpthor.9":
         raise PermissionError(
             "Installed ProtonLite version does not match the service."
         )
@@ -100,7 +100,22 @@ class Handler(socketserver.StreamRequestHandler):
                 if name == "contacts" and args.pop("records", False) is True:
                     result = contact_records(reader, **args)
                 else:
-                    result = reader.dispatch(name, args)
+                    try:
+                        result = reader.dispatch(name, args)
+                    except Exception as exc:
+                        if name != "save_contact":
+                            raise
+                        # Only allow known exception categories and bounded numeric codes.
+                        kind = type(exc).__name__
+                        if kind not in lite.providers.CONTACT_ERRORS:
+                            kind = "Unknown"
+                        status = getattr(exc, "status", None)
+                        code = getattr(exc, "code", None)
+                        result = {"contact_error": kind}
+                        if type(status) is int and 100 <= status <= 599:
+                            result["http"] = status
+                        if type(code) is int and 0 <= code <= 999999:
+                            result["code"] = code
             finally:
                 if self.server.timed:
                     signal.alarm(0)

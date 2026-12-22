@@ -621,6 +621,10 @@ def application(call, db, calendars, devices, allow_delete=False):
     return gateway
 
 
+class ContactWriteFailure(RuntimeError):
+    """Only a fixed error category and optional numeric codes may be displayed."""
+
+
 async def checked(session, allow_delete=False, contacts_only=False, *, account=None):
     allowed = TOOLS | (DELETES if allow_delete else set())
     required = GRANTS
@@ -640,6 +644,16 @@ async def checked(session, allow_delete=False, contacts_only=False, *, account=N
         if name not in allowed | {"capabilities"}:
             raise PermissionError()
         response = await session.call_tool(name, args)
+        if response.isError and name == "save_contact":
+            for block in response.content:
+                match = re.search(
+                    r"Contact write unconfirmed \((?:ContactCreateError|APIError|ProtonError|"
+                    r"ValueError|KeyError|ReadTimeout|ConnectionError|Unknown)"
+                    r"(?:, HTTP [1-5][0-9]{2})?(?:, Proton code [0-9]{1,6})?\)\.",
+                    getattr(block, "text", ""),
+                )
+                if match:
+                    raise ContactWriteFailure(match.group())
         if response.isError or not isinstance(response.structuredContent, dict):
             raise RuntimeError("Connector operation failed")
         return response.structuredContent

@@ -429,6 +429,9 @@ class Access(unittest.IsolatedAsyncioTestCase):
                 if name == "probe":
                     return {"ok": True}
                 if name == "save_contact":
+                    if args["vcard"] == "reject":
+                        return {"contact_error": "ContactCreateError", "code": 2001,
+                                "message": "private provider message"}
                     return {"path": "card1"}
                 if name == "read_contact":
                     return {"content": CARD, "path": args["path"], "etag": "snap"}
@@ -445,6 +448,10 @@ class Access(unittest.IsolatedAsyncioTestCase):
             result = await call("save_contact", {"vcard": CARD})
             response = await call("read_contact", {"path": result["path"]})
             self.assertEqual(response["content"], CARD)
+            with self.assertRaises(dav.ContactWriteFailure) as failure:
+                await call("save_contact", {"vcard": "reject"})
+            self.assertEqual(str(failure.exception),
+                             "Contact write unconfirmed (ContactCreateError, Proton code 2001).")
 
 
 class AndroidMigration(unittest.TestCase):
@@ -456,9 +463,11 @@ class AndroidMigration(unittest.TestCase):
         self.assertEqual(len(cards), 2)
         self.assertEqual(cards, prepare(data * 2))
         for card in cards.values():
+            self.assertIn("VERSION:4.0", card)
+            self.assertIn("PRODID:-//protonlite//EN", card)
             self.assertIn("FN:Joë", card)
             self.assertIn("TEL;TYPE=CELL:+61412345678", card)
-            self.assertIn("PHOTO;ENCODING=b;TYPE=JPEG:YWJjZGVm", card)
+            self.assertIn("PHOTO:data:image/jpeg;base64,YWJjZGVm", card)
             self.assertNotIn("EMAIL", card)
         db = {}
 
@@ -488,6 +497,22 @@ class AndroidMigration(unittest.TestCase):
         with self.assertRaises(ValueError):
             migrate(call, cards, True, delay=0)
         self.assertEqual(len(db), 2)
+
+    def test_v4_email_grouping_and_stable_uid(self):
+        from vultimail_import import prepare
+        import hashlib
+        import uuid
+
+        source = b"BEGIN:VCARD\nVERSION:2.1\nFN:Test\nEMAIL;HOME;INTERNET:test@example.org\nEND:VCARD\n"
+        digest = hashlib.sha256(b"FN:Test\r\nEMAIL;TYPE=HOME;TYPE=INTERNET:test@example.org").hexdigest()
+        uid = str(uuid.uuid5(uuid.NAMESPACE_URL, f"vultimail:android:{digest}:1"))
+        card = prepare(source)[uid]
+        self.assertIn("item1.EMAIL;PREF=1;TYPE=HOME,INTERNET:test@example.org", card)
+        self.assertEqual(card.count("UID:" + uid), 1)
+        second = source.replace(b"END:VCARD", b"EMAIL;PREF:second@example.org\nEND:VCARD")
+        grouped = next(iter(prepare(second).values()))
+        self.assertIn("item2.EMAIL;PREF=1:second@example.org", grouped)
+        self.assertIn("item1.EMAIL;PREF=2;", grouped)
 
     def test_stop_on_unverified_write(self):
         from vultimail_import import migrate
