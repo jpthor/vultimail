@@ -2,6 +2,8 @@
 
 An owner can authorize a bot to complete first-time sign-in with one command. The bot never answers wizard prompts. No particular password manager is required. Interactive login remains available.
 
+For Vulti running under the bot account, see [headless setup](HEADLESS.md). This optional mode has a different trust boundary.
+
 ## Bot instructions
 
 After the owner arms enrollment, run this once as the approved bot without sudo, inputs or credentials.

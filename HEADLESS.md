@@ -1,0 +1,53 @@
+# Headless setup with Vulti MCP
+
+This optional source works with the [Vulti v0.1.22 MCP interface](https://github.com/vultisig/vulti/blob/v0.1.22/desktop/src/main/kotlin/com/vulti/desktop/agent/AgentMcp.kt). The generic [owner-side credential helper](ENROLLMENT.md) remains available.
+
+## What runs where
+
+- The bot account (`box`) runs its own paired `vulti-agent mcp` process. VultiMail selects exact shared entries. Ask-first and second-factor approvals still happen on the owner's devices. No interactive shell is required.
+- The login owner (`protonbridge`) runs the Proton SDK, stores the encrypted session and enforces the approved scope. It needs no executable or file access under `/home/box`.
+- The administrator approves one profile for a 15-minute activation window. After activation, access persists for **all members of vultimail-clients**. The profile hashes and Linux peer UIDs must match before the connector starts Vulti.
+- Use this mode only if you trust the bot account with these credentials. The local credential process under `box` receives plaintext values from Vulti and sends them over the connected Unix socket to the owner process. The command reports status only. This does not protect secrets against other software controlling either account or unrestricted sudo. Use an independent owner-side source when the bot account must never receive secrets.
+
+## Prepare the profile
+
+Install the updated package as an administrator with `sudo ./install.sh box --owner protonbridge`. The bot must have a paired Vulti agent and Java available. Close any other Vulti MCP process using that pairing during setup. The owner must approve the exact login and services. Do not paste credentials or one-time codes into the profile.
+
+As `box`, save the following as `~/.config/vultimail/agent.json` with mode 0600 inside a private 0700 directory. Adjust the executable path and use the exact shared record ID, site and username. For Ask-first records the owner can find IDs using Vulti's filtered shared list. The example enables metadata only.
+
+```json
+{
+  "bot": "box",
+  "username": "owner@example.org",
+  "access": "metadata",
+  "senders": [],
+  "calendars": [],
+  "contacts": false,
+  "drive": "",
+  "totp": true,
+  "vulti": {
+    "command": "/home/box/vulti-agent/bin/vulti-agent",
+    "proton": {
+      "id": "EXACT_SHARED_RECORD_ID",
+      "site": "proton.me",
+      "username": "owner@example.org"
+    }
+  }
+}
+```
+
+See [service choices](ENROLLMENT.md#owner-preparation) before opting into read-write access, which includes sending and permanent deletion. To enable SimpleLogin, also specify the top-level `simplelogin` permissions array and a distinct `vulti.simplelogin` record with the same three fields as `vulti.proton`. That record's password field must hold a **SimpleLogin API key**. Omit both settings to disable aliases.
+
+## Authorize and connect
+
+The administrator reviews the profile, including permissions, before running the next command. Approve only a trusted copy of the exact profile. The bot must not self-approve. Profile JSON is supplied on standard input. There is no new sudoers grant for this command.
+
+    sudo /usr/local/bin/vultimail-arm --approve --service-key < /home/box/.config/vultimail/agent.json
+
+On a fresh account, `--service-key` creates a dedicated GPG key **without a passphrase**. Anyone who obtains the private key and encrypted session can decrypt the session. Protect the owner directory and backups. No existing key is replaced or unlocked. Use `--unlocked-key` instead to require a previously configured, already unlocked key. Both paths test encryption and decryption before arming. A conflicting owner profile, existing session or locked key stops setup.
+
+After approval, Grok runs this once as `box`, without sudo or arguments.
+
+    /usr/local/bin/vultimail-connect
+
+On success follow the [connector check](CONNECTOR.md#check-and-connect-the-bot). On refusal or failure stop. The owner should review the profile and Vulti approval status privately. An expired or failed activation needs fresh approval. Never forward credentials to chat.
