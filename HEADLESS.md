@@ -1,6 +1,6 @@
 # Headless setup with Vulti MCP
 
-This optional source works with the [Vulti v0.1.22 MCP interface](https://github.com/vultisig/vulti/blob/v0.1.22/desktop/src/main/kotlin/com/vulti/desktop/agent/AgentMcp.kt). The generic [owner-side credential helper](ENROLLMENT.md) remains available.
+This optional source supports [Vulti v0.1.25 secret keys](https://github.com/vultisig/vulti/blob/v0.1.25/desktop/src/main/kotlin/com/vulti/desktop/agent/AgentMcp.kt) and login entries from the [Vulti v0.1.22 MCP interface](https://github.com/vultisig/vulti/blob/v0.1.22/desktop/src/main/kotlin/com/vulti/desktop/agent/AgentMcp.kt). The generic [owner-side credential helper](ENROLLMENT.md) remains available.
 
 ## What runs where
 
@@ -14,8 +14,8 @@ This optional source works with the [Vulti v0.1.22 MCP interface](https://github
 Use this when ProtonLite already has read-write grants and the bot has a paired Vulti agent. This operation uses only the SimpleLogin record. It keeps the existing Proton login, GPG key, service grants and owner enrollment profile. It refuses metadata-only accounts and existing SimpleLogin credentials. For credential replacement use the owner's interactive `vultimail-setup --simplelogin` instead.
 
 1. Update the installed commands from the updated checkout as administrator with `sudo ./install.sh box --owner protonbridge`. Substitute the current bot and login owner. Skip this step if the updated commands and delegation are already installed. The installer restarts the connector.
-2. Store the **SimpleLogin API key** in the password field of its own shared Vulti entry. Keep credentials out of JSON, chat and shell arguments. Close any other Vulti MCP process using this pairing. The same bot-side trust requirements above apply.
-3. As the bot, save this profile as `~/.config/vultimail/simplelogin-agent.json` with mode 0600 in a 0700 directory. Use the exact shared record ID, site and username. Use `[]` for alias reads only. The example enables alias creation and toggling. Add `"forwarding"` or `"delete"` only with separate authorization.
+2. Share a separate Vulti secret key of type **API key** for SimpleLogin. Keep credentials out of JSON, chat and shell arguments. Close any other Vulti MCP process using this pairing. The same bot-side trust requirements above apply.
+3. As the bot, save this profile as `~/.config/vultimail/simplelogin-agent.json` with mode 0600 in a 0700 directory. Use the exact shared record ID and title. The `key` field below is the **title** displayed by Vulti. Never put the API key value in this profile. Use `[]` for alias reads only. The example enables alias creation and toggling. Add `"forwarding"` or `"delete"` only with separate authorization.
 
 ```json
 {
@@ -25,8 +25,8 @@ Use this when ProtonLite already has read-write grants and the bot has a paired 
     "command": "/home/box/vulti-agent/bin/vulti-agent",
     "simplelogin": {
       "id": "SIMPLELOGIN_RECORD_ID",
-      "site": "simplelogin.io",
-      "username": "owner@example.org"
+      "key": "simplelogin",
+      "type": "API key"
     }
   }
 }
@@ -77,7 +77,7 @@ As `box`, save the following as `~/.config/vultimail/agent.json` with mode 0600 
 
 For all current calendars and the entire Drive tree, set `"access": "read-write"`, supply approved sending addresses in `senders`, and set `"calendars": ["*"]` and `"drive": "/"`. The first returned calendar becomes the default. Calendars added later are excluded.
 
-See [service choices](ENROLLMENT.md#owner-preparation) before opting into read-write access, which includes sending and permanent deletion. To enable SimpleLogin, also specify the top-level `simplelogin` permissions array and a distinct `vulti.simplelogin` record with the same three fields as `vulti.proton`. That record's password field must hold a **SimpleLogin API key**. Omit both settings to disable aliases.
+See [service choices](ENROLLMENT.md#owner-preparation) before opting into read-write access, which includes sending and permanent deletion. To enable SimpleLogin, also specify the top-level `simplelogin` permissions array and a distinct `vulti.simplelogin` record as shown below. Both setup modes also accept legacy login records with exactly `id`, `site` and `username` when the API key is stored in the password field. Omit both settings to disable aliases.
 
 ## One-shot setup with SimpleLogin
 
@@ -85,7 +85,7 @@ Choose this profile **before administrator approval**. It replaces the metadata 
 
 **This grants Proton read-write access, including sending and permanent mail cleanup.** Metadata mode rejects SimpleLogin. This example leaves Calendar, Contacts and Drive off and enables alias creation, enable/disable and reverse aliases. For alias reads only, use `"simplelogin": []`. Forwarding changes and permanent alias deletion require separate `"forwarding"` and `"delete"` permissions.
 
-The owner prepares a separate shared Vulti entry with the SimpleLogin API key in its password field. Replace both record IDs, sites, usernames, sender and command path with the approved values. Keep secrets out of the JSON. Set `totp` according to the Proton account.
+Use a separate shared Vulti secret key of type **API key**. Replace both IDs, the SimpleLogin key title, Proton site and username, sender and command path with the approved values. Keep secrets out of the JSON. Set `totp` according to the Proton account.
 
 ```json
 {
@@ -107,8 +107,8 @@ The owner prepares a separate shared Vulti entry with the SimpleLogin API key in
     },
     "simplelogin": {
       "id": "SIMPLELOGIN_RECORD_ID",
-      "site": "simplelogin.io",
-      "username": "owner@example.org"
+      "key": "simplelogin",
+      "type": "API key"
     }
   }
 }
