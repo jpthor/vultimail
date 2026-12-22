@@ -36,6 +36,8 @@ As `box`, save the following as `~/.config/vultimail/agent.json` with mode 0600 
 }
 ```
 
+For all current calendars and the entire Drive tree, set `"access": "read-write"`, supply approved sending addresses in `senders`, and set `"calendars": ["*"]` and `"drive": "/"`. The first returned calendar becomes the default. Calendars added later are excluded.
+
 See [service choices](ENROLLMENT.md#owner-preparation) before opting into read-write access, which includes sending and permanent deletion. To enable SimpleLogin, also specify the top-level `simplelogin` permissions array and a distinct `vulti.simplelogin` record with the same three fields as `vulti.proton`. That record's password field must hold a **SimpleLogin API key**. Omit both settings to disable aliases.
 
 ## Authorize and connect

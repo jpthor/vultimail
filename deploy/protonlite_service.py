@@ -21,7 +21,7 @@ POLICY = Path("protonlite.json")
 def session_path():
     from protonlite import __version__
 
-    if __version__ != "0.4.0+jpthor.4":
+    if __version__ != "0.4.0+jpthor.5":
         raise PermissionError()
     return Path(lite.session_name(Path("protonlite-recipient").read_text()))
 

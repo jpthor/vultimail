@@ -34,7 +34,8 @@ As the trusted owner, create `~/.config/vultimail` with mode 0700. Prepare two f
 ```
 
 - Read-write enables all six system folders, top-level folders and labels, sending and reviewed permanent cleanup. It allows changes and deletion in the selected services. MCP access applies to **every member of vultimail-clients**. Only the named bot can trigger setup.
-- Calendar names must match uniquely. The first is the default. Use `[]` for none. Contacts covers the whole account when enabled. Drive uses a relative folder path with descendants, or `""` to disable it. Agent setup grants no publication destinations.
+- Use `"calendars": ["*"]` with read-write access to select all calendars returned at enrollment. The first becomes the default. The saved IDs exclude calendars added later. Alternatively, list unique exact names in default-first order or use `[]` for none. Contacts covers the whole account when enabled.
+- Set `"drive": "/"` for the account’s Drive root, specify a relative folder for narrower access, or use `""` to disable Drive. Read-write includes descendants. Item paths must still be relative. Agent setup grants no publication destinations.
 - For metadata only, set `access` to `metadata`, use empty senders and select at most one calendar. Mail is limited to INBOX headers and Drive to direct listings.
 - Omit `simplelogin` to disable it. For read-write accounts, add `"simplelogin": []` for alias reads or explicitly include any of `"write"`, `"forwarding"`, `"delete"` in that array. SimpleLogin requires its own API key. Its adapter persists that key in the owner's private configuration for future requests.
 - The profile accepts no inline credentials, commands or executable paths.

@@ -12,6 +12,7 @@ import unittest
 from unittest.mock import patch
 
 from deploy import enrollment as e
+from suite import Denied
 
 
 class Enrollment(unittest.TestCase):
@@ -72,6 +73,25 @@ esac
             )
         with self.assertRaises(PermissionError):
             e.scope(cfg, dict(self.details, senders=[]), [])
+
+    def test_all_calendars_and_drive_root(self):
+        cfg = e.validate_profile(dict(self.cfg, calendars=["*"], drive="/"))
+        rows = [dict(name="Work", id="a"), dict(name="Work", id="b")]
+        local, policy = e.scope(cfg, dict(self.details, calendars=rows), [])
+        self.assertEqual(policy["calendar_id"], "a")
+        self.assertEqual(policy["calendars"], {"calendar-2": "b"})
+        self.assertEqual(policy["drive_root"], "/")
+        self.assertIn("tree", local["grants"])
+        self.assertNotIn("shares", local["grants"])
+        for invalid in ([], rows[:1] * 2):
+            with self.assertRaises(ValueError):
+                e.scope(cfg, dict(self.details, calendars=invalid), [])
+        for update in (dict(calendars=["*", "Work"]), dict(access="metadata", senders=[])):
+            with self.assertRaises(ValueError):
+                e.validate_profile(dict(cfg, **update))
+        for path in ("//", "/Team", "Team/../Other"):
+            with self.assertRaises(Denied):
+                e.validate_profile(dict(cfg, drive=path))
 
     def test_profile_permissions_and_no_inline_secrets(self):
         e.PROFILE.chmod(0o644)
