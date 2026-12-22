@@ -396,7 +396,9 @@ class Access(unittest.IsolatedAsyncioTestCase):
         )
         with self.assertRaises(PermissionError):
             await call("send_email", {})
-        session.list_tools.return_value.tools.append(SimpleNamespace(name="check_contact_account"))
+        session.list_tools.return_value.tools.extend(
+            SimpleNamespace(name=n) for n in ("check_contact_account", "create_contacts")
+        )
         caps["from_addresses"] = ["different@example.org"]
 
         async def respond(name, args):
@@ -474,28 +476,31 @@ class AndroidMigration(unittest.TestCase):
         def call(name, **args):
             if name == "list_contact_records":
                 return {
-                    "items": [{"contact_id": i} for i in db],
+                    "items": [{"contact_id": i, "content": db[i]} for i in db],
                     "total": len(db),
                     "more": False,
                 }
             if name == "read_contact":
                 return {"path": args["path"], "etag": "t", "content": db[args["path"]]}
-            self.assertEqual(name, "save_contact")
-            self.assertEqual(set(args), {"vcard"})
-            handle = str(len(db) + 1)
-            db[handle] = args["vcard"]
-            return {"path": handle}
+            self.assertEqual(name, "create_contacts")
+            self.assertEqual(set(args), {"vcards"})
+            paths = []
+            for vcard in args["vcards"]:
+                handle = str(len(db) + 1)
+                db[handle] = vcard
+                paths.append(handle)
+            return {"paths": paths}
 
         migrate(call, cards)
         self.assertFalse(db)
-        migrate(call, cards, True, limit=1, delay=0)
+        migrate(call, cards, True, limit=1)
         self.assertEqual(len(db), 1)
-        migrate(call, cards, True, delay=0)
-        migrate(call, cards, True, delay=0)
+        migrate(call, cards, True)
+        migrate(call, cards, True)
         self.assertEqual(len(db), 2)
         db["1"] = db["1"].replace("Joë", "Changed")
         with self.assertRaises(ValueError):
-            migrate(call, cards, True, delay=0)
+            migrate(call, cards, True)
         self.assertEqual(len(db), 2)
 
     def test_v4_email_grouping_and_stable_uid(self):
@@ -514,24 +519,56 @@ class AndroidMigration(unittest.TestCase):
         self.assertIn("item2.EMAIL;PREF=1:second@example.org", grouped)
         self.assertIn("item1.EMAIL;PREF=2;", grouped)
 
-    def test_stop_on_unverified_write(self):
+    def test_fast_inventory_and_resume(self):
         from vultimail_import import migrate
+        from contextlib import redirect_stdout
+        from io import StringIO
 
-        calls = []
+        cards = {str(i): CARD.replace("UID:c1", f"UID:{i}") for i in range(2941)}
+        db = {}
+        sizes = []
 
         def call(name, **args):
-            calls.append(name)
             if name == "list_contact_records":
-                return {"items": [], "total": 0, "more": False}
-            if name == "save_contact":
-                return {"path": "a"}
-            return {"path": "a", "content": "wrong", "etag": "t"}
+                export = args.get("export", False)
+                size = 50 if export else 500
+                start = size * args["page"]
+                keys = list(db)[start:start + size]
+                items = [{"contact_id": k, "content": db[k]} for k in keys]
+                return {"total": len(db), "items": items, "more": start + size < len(db)}
+            self.assertEqual(name, "create_contacts")
+            sizes.append(len(args["vcards"]))
+            handles = []
+            for card in args["vcards"]:
+                handle = str(len(db))
+                db[handle] = card
+                handles.append(handle)
+            return {"paths": handles[::-1]}
 
-        with self.assertRaises(RuntimeError):
-            migrate(call, {"1": CARD, "2": CARD}, True, delay=0)
-        self.assertEqual(
-            calls, ["list_contact_records", "save_contact", "read_contact"]
-        )
+        with redirect_stdout(StringIO()):
+            migrate(call, cards, True)
+            migrate(call, cards, True)
+        self.assertEqual(sizes, [100] * 29 + [41])
+        self.assertEqual(db, cards)
+
+    def test_stop_on_unverified_write(self):
+        from vultimail_import import migrate, batches
+
+        cards = {str(i): CARD.replace("UID:c1", f"UID:{i}") for i in range(4)}
+        for result, limit in ((["a"], 4), (["a", "a"], 4), (["a", "b"], 2)):
+            calls = []
+
+            def call(name, **args):
+                calls.append(name)
+                if name == "list_contact_records":
+                    return {"items": [], "total": 0, "more": False}
+                return {"paths": result}
+
+            with self.assertRaises(RuntimeError):
+                migrate(call, cards, True, limit=limit, batch_size=2)
+            self.assertEqual(calls.count("create_contacts"), 1)
+        large = {"a": "X" * 1100000, "b": "X" * 1100000}
+        self.assertEqual(list(batches(large, list(large), 100)), [["a"], ["b"]])
 
     def test_invalid_export(self):
         from vultimail_import import prepare

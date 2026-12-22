@@ -441,6 +441,17 @@ class Pilot(unittest.TestCase):
         self.assertNotIn("private", str(caught.exception))
         self.client.save_vcard.assert_called_once()
 
+    def test_create_contacts_requires_all_import_grants(self):
+        self.expanded()
+        self.client.create_vcards.return_value = ["first", "second"]
+        result = self.call("create_contacts", vcards=["a", "b"])
+        self.assertEqual(result["paths"], [self.reader.handle("contacts", i) for i in ("first", "second")])
+        for grant in ("contact_edit", "contact_create", "contact_details"):
+            with patch.dict(self.policy, grants=[g for g in self.policy["grants"] if g != grant]):
+                with self.assertRaises(ToolError):
+                    self.call("create_contacts", vcards=["a"])
+        self.client.create_vcards.assert_called_once_with(["a", "b"])
+
     def test_complete_contact_index(self):
         with self.assertRaises(PermissionError):
             service.contact_records(self.reader)
@@ -459,8 +470,9 @@ class Pilot(unittest.TestCase):
         self.assertEqual(handles, [self.reader.handle("contacts", k) for k in ("one", "two")])
         self.client.list_contact_emails.assert_not_called()
         self.client.api.get.return_value = {"Contacts": [{"ID": "two"}]}
-        with patch.object(service, "exported_vcard", return_value="phone-only"):
-            rows = self.call("list_contact_records", export=True)["items"]
+        self.client.export_vcards.return_value = ["phone-only"]
+        rows = self.call("list_contact_records", export=True)["items"]
+        self.client.export_vcards.assert_called_once_with([{"ID": "two"}])
         self.assertEqual(rows, [{"contact_id": handles[1], "content": "phone-only"}])
         self.client.api.get.return_value = {"Contacts": [], "Total": 2}
         with self.assertRaises(ToolError):

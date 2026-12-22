@@ -50,13 +50,20 @@ def validate(cfg):
         address(sender)
 
 
+def operation_timeout(operation, args):
+    # Allow two 30s HTTP attempts, a bounded throttle wait and local card crypto.
+    if operation == "create_contacts" or (operation == "contacts" and args.get("export")):
+        return 120
+    return 40
+
+
 def call(cfg, operation, **args):
     validate(cfg)
     data = json.dumps([cfg["token"], operation, args]).encode()
     if len(data) > REQUEST:
         raise ValueError()
     with socket.socket(socket.AF_UNIX) as conn:
-        conn.settimeout(45)
+        conn.settimeout(operation_timeout(operation, args) + 5)
         conn.connect(str(SOCKET))
         if hasattr(socket, "SO_PEERCRED"):
             _, uid, _ = struct.unpack(

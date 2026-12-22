@@ -4,11 +4,11 @@ import argparse
 import asyncio
 import base64
 import hashlib
+import json
 import logging
 import quopri
 import re
 import sys
-import time
 import uuid
 from collections import Counter
 from pathlib import Path
@@ -156,21 +156,46 @@ def signature(card):
     return Counter(re.sub(r"\r?\n[ \t]", "", card).strip().splitlines())
 
 
-def plan(call, cards):
+def plan(call, cards, created=None):
     existing = set()
-    for _, content in contact_inventory(call):
+    confirmed = set()
+    for handle, content in contact_inventory(call, bulk=True):
         ids = re.findall(r"(?im)^UID:([^\r\n]+)", re.sub(r"\r?\n[ \t]", "", content))
         if len(ids) != 1:
             raise ValueError("Unidentifiable contact")
         uid = ids[0]
+        if created and handle in created:
+            if uid not in created[handle]:
+                raise ValueError("Unexpected UID for a created contact")
+            confirmed.add(handle)
         if uid in cards:
             if uid in existing or signature(content) != signature(cards[uid]):
                 raise ValueError("Conflicting imported UID")
             existing.add(uid)
+    if created and len(confirmed) != len(created):
+        raise RuntimeError("Created contacts missing from inventory")
     return [uid for uid in cards if uid not in existing]
 
 
-def migrate(call, cards, apply=False, limit=None, delay=0.5):
+def batches(cards, pending, batch_size):
+    if not 1 <= batch_size <= 100:
+        raise ValueError("Expected a batch size between 1 and 100")
+    group = []
+    size = 0
+    for uid in pending:
+        # Bound escaped IPC size as well as card count, especially for photos.
+        cost = len(json.dumps(cards[uid])) + 2
+        if group and (len(group) >= batch_size or size + cost > 2 * 1024 * 1024):
+            yield group
+            group = []
+            size = 0
+        group.append(uid)
+        size += cost
+    if group:
+        yield group
+
+
+def migrate(call, cards, apply=False, limit=None, batch_size=100):
     pending = plan(call, cards)
     print(
         f"Already verified {len(cards) - len(pending)}, remaining {len(pending)}",
@@ -179,22 +204,28 @@ def migrate(call, cards, apply=False, limit=None, delay=0.5):
     if not apply:
         return
     batch = pending[:limit]
-    for count, uid in enumerate(batch, 1):
-        result = call("save_contact", vcard=cards[uid])
-        handle = result["path"]
-        if not handle:
-            raise RuntimeError("No contact handle")
-        saved = call("read_contact", path=handle)
+    if not batch:
+        return
+    created = {}
+    for group in batches(cards, batch, batch_size):
+        vcards = [cards[uid] for uid in group]
+        if len(group) == 1 and len(vcards[0].encode()) > 2 * 1024 * 1024:
+            paths = [call("save_contact", vcard=vcards[0])["path"]]
+        else:
+            paths = call("create_contacts", vcards=vcards)["paths"]
         if (
-            saved["path"] != handle
-            or not saved["etag"]
-            or signature(saved["content"]) != signature(cards[uid])
+            not isinstance(paths, list)
+            or len(paths) != len(group)
+            or any(not isinstance(path, str) or not path for path in paths)
+            or len(set(paths)) != len(paths)
+            or created.keys() & set(paths)
         ):
-            raise RuntimeError("Readback differs")
-        if count % 25 == 0:
-            print(f"Created and verified {count}", flush=True)
-        time.sleep(delay)
-    remaining = plan(call, cards)
+            raise RuntimeError("Unconfirmed contact batch")
+        # Proton can return batch entries in a different order.
+        expected = frozenset(group)
+        created.update(dict.fromkeys(paths, expected))
+        print(f"Accepted {len(created)} of {len(batch)}, readback pending", flush=True)
+    remaining = plan(call, cards, created)
     if remaining != pending[len(batch) :]:
         raise RuntimeError("Inventory verification failed")
     print(
@@ -210,13 +241,20 @@ async def run(args, cards):
         loop = asyncio.get_running_loop()
 
         def call(name, **kwargs):
-            if name not in {"list_contact_records", "read_contact", "save_contact"}:
+            if name not in {
+                "list_contact_records",
+                "read_contact",
+                "save_contact",
+                "create_contacts",
+            }:
                 raise PermissionError()
             return asyncio.run_coroutine_threadsafe(invoke(name, kwargs), loop).result(
-                timeout=60
+                timeout=140 if name == "create_contacts" or kwargs.get("export") else 60
             )
 
-        await asyncio.to_thread(migrate, call, cards, args.apply, args.limit)
+        await asyncio.to_thread(
+            migrate, call, cards, args.apply, args.limit, args.batch_size
+        )
 
 
 def main():
@@ -226,6 +264,14 @@ def main():
     parser.add_argument("--sha256", required=True)
     parser.add_argument("--account", required=True)
     parser.add_argument("--limit", type=int)
+    parser.add_argument(
+        "--batch-size",
+        type=int,
+        choices=range(1, 101),
+        default=100,
+        metavar="1-100",
+        help="Contacts per MCP call (default 100)",
+    )
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--offline", action="store_true")
     mode.add_argument("--apply", action="store_true")
