@@ -22,21 +22,13 @@ async def check():
         folder = caps.structuredContent["folders"][0]
         result = await session.call_tool("list_unread_emails", {"folder": folder, "limit": 1})
         if suite:
-            pilot = caps.structuredContent.get("backend") == "protonlite"
-            if pilot or caps.structuredContent.get("backend") == "hybrid":
-                print("Backend", caps.structuredContent["backend"])
+            print("Backend", caps.structuredContent["backend"])
             print("Mail", "unavailable" if result.isError else "connected")
             status = caps.structuredContent["status"]
             for name in ("calendar", "contacts", "drive"):
                 print(name.title(), status[name])
             print("SimpleLogin", status["simplelogin"])
-            for name, state in status.items():
-                if name.startswith("protonlite_"):
-                    print(name, state)
-            return not result.isError and all(
-                v == "connected" or ((pilot or k == "simplelogin") and v == "disabled")
-                for k, v in status.items()
-            )
+            return not result.isError and all(v in ("connected", "disabled") for v in status.values())
         if result.isError:
             raise RuntimeError()
 

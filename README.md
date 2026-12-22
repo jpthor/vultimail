@@ -9,16 +9,15 @@ Use a trusted owner account with sudo and a separate unprivileged bot account on
     sudo ./install.sh
     vultimail-login
 
-Enter the bot's Linux username when prompted. The owner privately sets up encrypted storage, signs in and chooses services. **The default wizard grants read-write access, including sending and deletion.** Use a dedicated test account. For metadata only, use `vultimail-setup --protonlite` in place of the login command.
+Enter the bot's Linux username when prompted. The owner privately sets up encrypted storage, signs in and chooses services. **The default wizard grants read-write access, including sending and deletion.** Use a dedicated test account. For metadata only, use `vultimail-setup --read-only` in place of the login command.
 
 Restart the bot to pick up group membership. Run `vultimail-status` as the bot, then configure its MCP command as `/usr/local/bin/vultimail-mcp` without arguments or credentials.
 
 - [Grok Bot upgrade with a separate login owner](CONNECTOR.md#grok-bot-upgrade-with-a-separate-login-owner)
 - [Install and check the connector](CONNECTOR.md)
 - [Native operations, limitations and recovery](PROTONLITE.md)
-- [Existing Bridge and DAV installations](SUITE.md)
 
-The [provider interface](PROVIDERS.md) connects VultiMail to the bundled ProtonLite fork, which uses unofficial APIs. Existing configurations stay active on upgrade until the owner switches them. Native operation requires the local owner service to be running.
+The [provider interface](PROVIDERS.md) connects VultiMail to the bundled ProtonLite fork, which uses unofficial APIs. **Upgrading from Bridge requires a new private sign-in.** The installer archives the old configuration and access pauses until native login succeeds. Native operation requires the local owner service to be running.
 
 ## Optional custom domain
 

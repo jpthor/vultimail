@@ -3,20 +3,10 @@ set -eu
 umask 077
 cd "$HOME/.config/vultimail"
 case "${1:-}" in
-  carbonate)
-    CARBONATE_BRIDGE_PASSWORD=$(cat carbonate.secret)
-    : "${CARBONATE_BRIDGE_PASSWORD:?Missing local secret}"
-    export CARBONATE_BRIDGE_PASSWORD
-    exec /opt/vultimail/carbonate serve -addr 127.0.0.1:8080 ;;
   protonlite)
     ulimit -c 0
     exec /opt/vultimail/lite-venv/bin/python -I -B /opt/vultimail/protonlite_service.py ;;
   simplelogin)
     exec /opt/vultimail/venv/bin/python -I -B /opt/vultimail/simplelogin.py ;;
-  drive)
-    folder=$(cat folder)
-    [[ -n $folder && $folder != /* && -s htpasswd && -s rclone.conf ]] || exit 1
-    exec /opt/vultimail/rclone serve webdav "proton:$folder" --config "$PWD/rclone.conf" \
-      --addr 127.0.0.1:8686 --htpasswd "$PWD/htpasswd" --read-only ;;
   *) exit 2 ;;
 esac

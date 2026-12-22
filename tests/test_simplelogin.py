@@ -9,7 +9,6 @@ import unittest
 from unittest.mock import patch
 
 import httpx
-from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
 
 import simplelogin as sl
@@ -50,9 +49,11 @@ class SimpleLoginTests(unittest.TestCase):
         return httpx.Response(200, json=self.responses.pop(0))
 
     def host(self):
-        host = FastMCP("test")
-        vultimail.register_mail(host, {"folders": ["INBOX"], "simplelogin": self.local})
-        return host
+        return vultimail.configured_server({
+            "backend":"protonlite",
+            "protonlite":{"token":"a"*64,"uid":123,"services":[],"grants":["content"]},
+            "simplelogin":self.local,
+        })
 
     def call(self, name, **args):
         return asyncio.run(self.host().call_tool(name, args))[1]
@@ -123,33 +124,17 @@ class SimpleLoginTests(unittest.TestCase):
 
     def test_owner_merge_excludes_api_key_and_preserves_mail(self):
         path = self.path / "config.json"
-        path.write_text('{"folders":["INBOX"],"dav":{"calendar":{}}}')
-        owner.save_simplelogin(path, self.local)
+        cfg = {"backend":"protonlite", "protonlite":{"uid":123, "grants":["content"]}}
+        path.write_text(json.dumps(cfg))
+        owner.save_simplelogin(path, self.local, 123)
         with self.assertRaises(ValueError):
-            owner.save_simplelogin(path, self.server.config)
+            owner.save_simplelogin(path, self.server.config, 123)
         data = json.loads(path.read_text())
-        self.assertEqual(data["simplelogin"], self.local)
-        self.assertEqual(data["folders"], ["INBOX"])
-        self.assertIn("calendar", data["dav"])
+        self.assertEqual(data, dict(cfg, simplelogin=self.local))
         self.assertEqual(path.stat().st_mode & 0o777, 0o600)
 
-    @patch.object(owner, "configure_simplelogin")
-    @patch.object(owner, "setup_dav")
-    @patch.object(owner, "run")
-    @patch("subprocess.run")
-    @patch("builtins.input", return_value="")
-    def test_one_owner_flow(self, prompt, process, run, dav, simple):
-        process.return_value.returncode = 1
-        with patch.object(owner, "STATE", self.path):
-            owner.setup()
-        self.assertIn("/usr/local/bin/vultimail-login", run.call_args_list[1].args)
-        run.assert_any_call("sudo", "/usr/local/bin/vultimail-configure")
-        dav.assert_called_once()
-        simple.assert_called_once()
-
     def test_resume_saved_services_without_authentication(self):
-        for name in ("managed-bridge", "carbonate.secret", "htpasswd", "simplelogin.json"):
-            (self.path / name).touch()
+        (self.path / "protonlite.json").write_text('{"simplelogin":true}')
         with (patch.object(owner, "STATE", self.path),
               patch.object(owner.sys, "argv", ["vultimail-setup", "--start"]),
               patch.object(owner.os, "umask"),
@@ -163,9 +148,8 @@ class SimpleLoginTests(unittest.TestCase):
             group.return_value.gr_gid = -1
             process.return_value.returncode = 1
             owner.main()
-            run.assert_called_once_with("tmux", "-L", "vultimail", "new-session", "-d",
-                                        "-s", "bridge", "/usr/local/bin/vultimail-login", "--bridge")
-            start.assert_called_once_with(names=["carbonate", "drive", "simplelogin"])
+            run.assert_not_called()
+            start.assert_called_once_with(names=["protonlite", "simplelogin"])
 
     def test_saved_simplelogin_setup_keeps_key_out_of_worker(self):
         owner.save(self.path / "simplelogin.json", json.dumps(self.server.config))

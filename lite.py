@@ -6,7 +6,7 @@ import re
 import socket
 import struct
 import providers
-from providers import GRANTS, SERVICES, address, permissions as permissions
+from providers import GRANTS, SERVICES, address
 from pathlib import Path
 
 SOCKET = Path("/var/lib/vultimail-protonlite/adapter.sock")
@@ -19,21 +19,6 @@ def session_name(fingerprint):
     if not re.fullmatch(r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})", fingerprint):
         raise ValueError("Use a full GPG fingerprint.")
     return f"protonlite-session.{fingerprint}.gpg"
-
-
-def health(cfg):
-    status = {}
-    for name in ["mail", *cfg["services"]]:
-        try:
-            if name == "mail":
-                call(cfg, "mail", folder="INBOX", limit=1, unread=True)
-            else:
-                call(cfg, "probe", service=name)
-            state = "connected"
-        except (OSError, ValueError, TypeError):
-            state = "unavailable"
-        status["protonlite_" + name] = state
-    return status
 
 
 LOCAL_KEYS = {"uid", "token", "services", "grants", "senders", "folders"}
