@@ -1,4 +1,4 @@
-# Private CardDAV and CalDAV for VultiMail
+# CardDAV and CalDAV for VultiMail
 
 This optional Linux user service connects one ProtonLite account to iPhone and DAVx⁵. It is experimental. Only offline tests have run. Start with a test account or disposable records, keep backups, and leave your existing phone defaults in place until both directions work on both phones.
 
@@ -10,7 +10,43 @@ This optional Linux user service connects one ProtonLite account to iPhone and D
 - Phone writes go through the running connector. Edits require the last DAV ETag and use a provider snapshot. The provider cannot guarantee an atomic comparison and write. On a conflict, refresh the record and reconcile edits manually. On connector failure the gateway pauses. Verify the last change in Proton before restarting. Never blindly repeat an uncertain write.
 - Removal in Proton propagates to the phones. Phone-initiated deletion is disabled by default. The optional `--allow-delete` server flag authorizes paired devices to permanently delete individual contacts and eligible single events with an exact ETag. A client may issue many individual requests. Leave this off unless you accept that risk. Collection deletion is always blocked.
 
-## Install on the VultiMail host
+## Managed contacts-only setup
+
+Use a private administrator terminal. These commands install a separate DAV environment and start one contacts-only gateway. Phones can read, create and edit contacts. Calendar sync and phone-initiated deletion stay disabled.
+
+- **New installations** — Run `sudo ./install.sh box` with your bot username and complete [interactive](README.md#interactive-quick-start) or [headless](HEADLESS.md) enrollment with read-write Contacts enabled. The normal installer includes the DAV commands and leaves them inactive.
+- **Already enrolled** — If the DAV commands are missing, run `sudo ./install.sh box --dav-only` from this release with your existing bot username. This installs the DAV tools without restarting the mail listener, changing grants or touching Proton and SimpleLogin sessions. Stop any earlier manual DAV worker before switching. Managed pairing state is separate and requires fresh pairing.
+
+Choose one of these commands, replacing the example username with your DAV login label. The default label for the first device is `pixel`. Add `--no-pair` to defer the QR.
+
+```sh
+sudo vultimail-setup --dav --funnel --username user@example.org
+# Alternatively, with an existing private HTTPS reverse proxy
+sudo vultimail-setup --dav --private --url https://dav.example.org --username user@example.org
+```
+
+**Funnel publishes the authenticated endpoint on the public internet.** The phone needs only DAVx⁵ and HTTPS. The host needs a Tailscale account, MagicDNS, HTTPS and permission to use Funnel. Setup installs Tailscale from its signed stable apt repository if needed. Follow the private Tailscale login and approval prompts. Use a dedicated node with no conflicting Serve or Funnel routes and a current Tailscale release supporting Unix sockets. The hostname appears in public certificate records. Setup uses the node's native HTTPS hostname without changing your DNS. The proxy targets a protected Unix socket so an unrelated process on port 5232 cannot be published.
+
+**Private mode** uses your existing VPN and proxy to `127.0.0.1:5232` as described [below](#connect-privately). The host must resolve the HTTPS address and trust its certificate. Preserve the X-VultiMail-DAV response header for readiness checks. Both modes verify a matching gateway and 401 responses on the origin and both discovery paths before pairing. A failed check removes a newly created Funnel route when ownership can be confirmed. Check `sudo tailscale funnel status` after a failed or interrupted setup.
+
+Keep the QR private. Open DAVx⁵ → + → QR code / connection profile, scan within five minutes, complete login within another five minutes and select **Proton Contacts** only. Never send the QR through chat. Use a unique device label per phone. Revoke a stale or expired label before reusing it.
+
+```sh
+sudo vultimail-dav --status
+sudo vultimail-dav --pair pixel
+sudo vultimail-dav --revoke pixel
+sudo vultimail-dav --stop
+```
+
+The administrator supervises the listener. The enrolled bot runs the DAV worker and pairing operations. Systemd hosts start automatically after reboot. On standalone hosts, add `sudo vultimail-dav --start` to your host startup hook after the connector and owner service are ready. An exited worker restarts automatically. A paused worker after an uncertain write requires manual review before restarting. Use `--stop` to disable managed startup and remove the managed Funnel route. This leaves Tailscale installed and preserves pairings for the same enrollment, mode, origin and username. Revoke unwanted devices before stopping. Run setup again after stopping, or after changing enrollment.
+
+A burst of 60 failed authentication or ticket attempts within a minute can temporarily throttle all devices. The gateway suppresses request logs. The proxy sees decrypted data. Use private mode if you cannot accept exposure to public requests.
+
+## Manual gateway setup
+
+The following steps cover the original private user service, including optional Calendar support. Do not run both services for the same deployment.
+
+
 
 Use the existing unprivileged enrolled bot account. Do not run as root. Follow the [connector check](CONNECTOR.md#check-and-connect-the-bot) first. If it fails, stop and have the owner check the [private ProtonLite setup](PROTONLITE.md). Use `--contacts-only` for CardDAV alone. This requires connected Contacts with contact_details, contact_create and contact_edit. The default also requires Calendar with event_create and event_edit. It checks the actual MCP tool list and services before listening. It never needs the Proton password.
 

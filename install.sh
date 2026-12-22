@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 args=()
+dav_only=no
 owner=
 while (( $# )); do
   arg=$1
   shift
   case "$arg" in
+    --dav-only) dav_only=yes ;;
     --owner)
       [[ -z $owner && -n ${1:-} ]] || { echo 'Specify --owner OWNER_LINUX_USER once.' >&2; exit 1; }
       owner=$1
@@ -18,6 +20,7 @@ done
 set -- "${args[@]}"
 if [[ $# -gt 1 || ${1:-} == --help ]]; then
   echo 'Usage: sudo ./install.sh [BOT_LINUX_USER] [--owner OWNER_LINUX_USER]'
+  echo 'Existing connector: sudo ./install.sh BOT_LINUX_USER --dav-only'
   echo 'Use --owner to delegate native setup and reset to a separate trusted login account.'
   [[ $# -le 1 ]] || exit 1
   exit 0
@@ -31,6 +34,21 @@ if [[ $# == 0 ]]; then
   read -r -p 'Existing unprivileged bot Linux username: ' bot
 else
   bot=$1
+fi
+install_dav_tools() {
+  install -m 0644 vultimail_dav.py requirements-dav.txt deploy/{dav_setup.py,install-tailscale.sh,vultimail-dav-managed.service} "$base/"
+  install -m 0755 deploy/vultimail-{dav,setup} /usr/local/bin/
+  id -u "$bot" > "$base/dav-bot"
+  echo 'After Contacts enrollment: sudo vultimail-setup --dav --funnel (public) or --dav --private --url https://YOUR_HOST'
+}
+if [[ $dav_only == yes ]]; then
+  base=/opt/vultimail
+  [[ -z $owner && -x /usr/local/bin/vultimail-mcp && -f $base/owner.py ]] &&
+    vultimail_bot_user_ok "$bot" && [[ " $(id -Gn "$bot") " == *" vultimail-clients "* ]] ||
+    { echo 'Specify an existing VultiMail bot without --owner.' >&2; exit 1; }
+  cd -- "$root"
+  install_dav_tools
+  exit 0
 fi
 vultimail_check_roles "$bot" "$owner" || exit 1
 base=/opt/vultimail
@@ -125,6 +143,7 @@ if [[ -n $owner ]]; then
   echo "Once armed, $bot runs vultimail-connect with no arguments or sudo."
 fi
 usermod -aG vultimail-clients "$bot"
+install_dav_tools
 echo "Restart the bot's login or service to pick up its new group."
 echo 'Agents use only local MCP. Never open a Proton login page or request credentials.'
 echo 'For manual setup, run vultimail-login privately as the owner without sudo. Reconnect MCP after setup.'
