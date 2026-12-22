@@ -21,8 +21,11 @@ for line in sys.stdin:
     else:
         assert request["method"] == "tools/call"
         assert request["params"]["name"] == "vulti_get"
-        assert request["params"]["arguments"] == {"id": "fixture"}
-        Path("/home/box/vulti-called").touch()
+        if request["params"]["arguments"] == {"id": "alias-fixture"}:
+            Path("/home/box/alias-called").touch()
+        else:
+            assert request["params"]["arguments"] == {"id": "fixture"}
+            Path("/home/box/vulti-called").touch()
         result = dict(
             isError=True, content=[dict(type="text", text="synthetic-private-error")]
         )

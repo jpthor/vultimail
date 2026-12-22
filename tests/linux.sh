@@ -53,6 +53,37 @@ PROFILE
   if runuser -u box -- vultimail-connect; then exit 1; fi
   [[ $(cat /home/protonbridge/.config/vultimail/calls) == invoked ]]
   test ! -e /etc/vultimail/config.json
+  # Approve an alias-only request against a synthetic active read-write account.
+  # No GPG session or Proton credentials exist. The fake Vulti agent declines.
+  owner_state=/home/protonbridge/.config/vultimail
+  python3 - <<'PYTEST' | delegated --activate-lite
+import json, pwd
+from pathlib import Path
+user = pwd.getpwnam("protonbridge")
+local = dict(uid=user.pw_uid, token="b"*64, services=[], grants=["content"])
+policy = Path(user.pw_dir)/".config/vultimail/protonlite.json"
+policy.write_text(json.dumps(dict(local, simplelogin=False, user_id="fixture")))
+policy.chmod(0o600)
+import os
+os.chown(policy,user.pw_uid,user.pw_gid)
+print(json.dumps([local, ["@example.invalid"]]))
+PYTEST
+  alias_profile=/home/box/.config/vultimail/simplelogin-agent.json
+  cat > "$alias_profile" <<'PROFILE'
+{"bot":"box","simplelogin":["write"],"vulti":{"command":"/home/box/vulti-agent",
+"simplelogin":{"id":"alias-fixture","site":"simplelogin.io","username":"fixture@example.invalid"}}}
+PROFILE
+  chmod 600 "$alias_profile"
+  chown box "$alias_profile"
+  before=$(sha256sum /etc/vultimail/config.json "$owner_state/protonlite.json" "$owner_state/agent.json")
+  vultimail-arm --approve --simplelogin < "$alias_profile"
+  if result=$(runuser -u box -- vultimail-connect --simplelogin 2>&1); then exit 1; fi
+  [[ $result == *"Enrollment did not complete"* && $result != *synthetic-private* ]]
+  test -f /home/box/alias-called
+  test ! -e "$owner_state/simplelogin.json"
+  if runuser -u box -- vultimail-connect --simplelogin; then exit 1; fi
+  [[ $before == "$(sha256sum /etc/vultimail/config.json "$owner_state/protonlite.json" "$owner_state/agent.json")" ]]
+  delegated --reset-lite
 fi
 python=/opt/vultimail/venv/bin/python
 # Use a copy accessible to the unprivileged test account on both runners.

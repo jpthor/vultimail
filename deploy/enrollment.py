@@ -31,7 +31,7 @@ MARKER = owner.BASE / "delegated-owner"
 WINDOW = 900
 
 
-def profile(path):
+def profile(path, *, aliases_only=False):
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)) as f:
         info = os.fstat(f.fileno())
         if (
@@ -43,7 +43,36 @@ def profile(path):
         if info.st_size > 16384:
             raise ValueError()
         cfg = json.load(f)
-    return validate_profile(cfg)
+    return alias_profile(cfg) if aliases_only else validate_profile(cfg)
+
+
+def alias_profile(cfg):
+    """Bind a separate, explicitly approved operation with no Proton selectors."""
+    import vulti_source
+
+    if "access" in cfg:
+        validate_profile(cfg)
+        if "simplelogin" not in cfg or "vulti" not in cfg:
+            raise ValueError()
+        cfg = {
+            "bot": cfg["bot"],
+            "simplelogin": cfg["simplelogin"],
+            "vulti": {k: cfg["vulti"][k] for k in ("command", "simplelogin")},
+        }
+    if (
+        set(cfg) != {"bot", "simplelogin", "vulti"}
+        or not isinstance(cfg["bot"], str)
+        or not cfg["bot"]
+    ):
+        raise ValueError()
+    validate_alias_permissions(cfg["simplelogin"])
+    vulti_source.validate(cfg["vulti"], cfg, aliases_only=True)
+    return dict(cfg, mode="attach-simplelogin")
+
+
+def validate_alias_permissions(perms):
+    if not isinstance(perms, list) or set(perms) - {"write", "delete", "forwarding"}:
+        raise ValueError()
 
 
 def validate_profile(cfg):
@@ -93,13 +122,7 @@ def validate_profile(cfg):
     if not isinstance(cfg["username"], str) or not cfg["username"].strip():
         raise ValueError()
     if "simplelogin" in cfg:
-        perms = cfg["simplelogin"]
-        if not isinstance(perms, list) or set(perms) - {
-            "write",
-            "delete",
-            "forwarding",
-        }:
-            raise ValueError()
+        validate_alias_permissions(cfg["simplelogin"])
     if "vulti" in cfg:
         import vulti_source
 
@@ -362,12 +385,7 @@ def enrollment(cfg, fingerprint, blocked, helper, notify=None):
         try:
             aliases = None
             if key:
-                perms = cfg["simplelogin"]
-                adapter = dict(
-                    key=key,
-                    token=secrets.token_urlsafe(32),
-                    **{k: k in perms for k in ("write", "forwarding", "delete")},
-                )
+                adapter = alias_adapter(cfg, key)
                 aliases = owner.activate_aliases(adapter, attach=False)
             owner.activate_account(local, policy, blocked, aliases)
         except BaseException:
@@ -378,13 +396,77 @@ def enrollment(cfg, fingerprint, blocked, helper, notify=None):
             raise
 
 
+def alias_adapter(cfg, key):
+    return dict(
+        key=key,
+        token=secrets.token_urlsafe(32),
+        **{k: k in cfg["simplelogin"] for k in ("write", "forwarding", "delete")},
+    )
+
+
+def attachment_request(policy, aliases=None):
+    local = {k: policy[k] for k in lite.LOCAL_KEYS if k in policy}
+    owner.run(
+        "sudo",
+        "-n",
+        "/usr/local/bin/vultimail-setup",
+        "--save-simplelogin",
+        input=json.dumps({"expected": local, "attach": aliases}),
+        text=True,
+    )
+
+
+def attachment_policy():
+    path = owner.STATE / "protonlite.json"
+    if not path.is_file():
+        raise SystemExit(
+            "SimpleLogin attachment requires an enrolled ProtonLite account."
+        )
+    policy = json.loads(path.read_text())
+    if policy.get("uid") != os.getuid() or not policy.get("grants"):
+        raise SystemExit("SimpleLogin requires the configured read-write owner.")
+    if policy.get("simplelogin") or os.path.lexists(owner.STATE / "simplelogin.json"):
+        raise SystemExit(
+            "SimpleLogin already configured. Use private setup to change it."
+        )
+    attachment_request(policy)
+    return policy
+
+
+def attach_simplelogin(cfg, approved, source):
+    # Recheck the owner and active worker before asking Vulti for anything.
+    policy = attachment_policy()
+    if binding(policy).decode() != approved:
+        raise PermissionError()
+    key = asyncio.run(credential("simplelogin-api-key", source))
+    path = owner.STATE / "protonlite.json"
+    alias_path = owner.STATE / "simplelogin.json"
+    previous = path.read_text()
+    if json.loads(previous) != policy or os.path.lexists(alias_path):
+        raise PermissionError()
+    try:
+        aliases = owner.activate_aliases(alias_adapter(cfg, key), attach=False)
+        owner.save(path, json.dumps(dict(policy, simplelogin=True)))
+        attachment_request(policy, aliases)
+    except BaseException:
+        try:
+            if alias_path.exists():
+                owner.stop_service("simplelogin")
+        finally:
+            alias_path.unlink(missing_ok=True)
+            owner.save(path, previous)
+        raise
+
+
 def peer(conn):
     return struct.unpack(
         "3i", conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
     )[1]
 
 
-def serve(listener, cfg, fingerprint, blocked, uid, deadline, helper, inode):
+def serve(
+    listener, cfg, fingerprint, blocked, uid, deadline, helper, inode, approved=None
+):
 
     while time.monotonic() < deadline:
         listener.settimeout(max(0.01, deadline - time.monotonic()))
@@ -412,12 +494,18 @@ def serve(listener, cfg, fingerprint, blocked, uid, deadline, helper, inode):
                 return
             try:
                 with owner.setup_lock():
-                    if SOCKET.stat().st_ino != inode or profile(PROFILE) != cfg:
+                    attaching = cfg.get("mode") == "attach-simplelogin"
+                    if SOCKET.stat().st_ino != inode or (
+                        not attaching and profile(PROFILE) != cfg
+                    ):
                         raise PermissionError()
                     SOCKET.unlink()
                     listener.close()
                     source = RemoteSource(conn) if helper is None else tuple(helper)
-                    enrollment(cfg, fingerprint, blocked, source, conn.sendall)
+                    if attaching:
+                        attach_simplelogin(cfg, approved, source)
+                    else:
+                        enrollment(cfg, fingerprint, blocked, source, conn.sendall)
             except EnrollmentDiagnostic as exc:
                 conn.sendall(b"diagnostic " + json.dumps(str(exc)).encode() + b"\n")
                 return
@@ -484,6 +572,12 @@ def arm(*, headless=None):
         raw = sys.stdin.buffer.read(16385)
         if len(raw) > 16384:
             raise ValueError()
+        if headless == "--simplelogin":
+            cfg = alias_profile(json.loads(raw))
+            uid = bot_uid(cfg)
+            owner.prepare_socket(SOCKET.parent)
+            approved = binding(attachment_policy()).decode()
+            return listen(cfg, None, [], uid, None, approved=approved)
         cfg = validate_profile(json.loads(raw))
     else:
         cfg = profile(PROFILE)
@@ -560,6 +654,10 @@ def arm(*, headless=None):
     owner.save(owner.STATE / "protonlite-recipient", fingerprint)
     if headless and not PROFILE.exists():
         owner.save(PROFILE, json.dumps(cfg))
+    listen(cfg, fingerprint, blocked, uid, helper)
+
+
+def listen(cfg, fingerprint, blocked, uid, helper, *, approved=None):
     with socket.socket(socket.AF_UNIX) as listener:
         listener.bind(str(SOCKET))
         listener.listen(1)
@@ -572,6 +670,7 @@ def arm(*, headless=None):
             time.monotonic() + WINDOW,
             helper,
             SOCKET.stat().st_ino,
+            approved,
         ]
         child = subprocess.Popen(
             [
@@ -591,7 +690,10 @@ def arm(*, headless=None):
         )
         child.stdin.write(json.dumps(data).encode())
         child.stdin.close()
-    print("Armed for one request. The bot can run vultimail-connect now.")
+    command = "vultimail-connect"
+    if cfg.get("mode") == "attach-simplelogin":
+        command += " --simplelogin"
+    print(f"Armed for one request. The bot can run {command} now.")
 
 
 def read_status(stream):
@@ -620,10 +722,15 @@ async def offer(conn, cfg):
     conn.settimeout(1900)
     with conn.makefile("rb") as stream:
         request = await asyncio.to_thread(read_status, stream)
-        if request != b"proton-password\n":
+        selectors = (
+            ["simplelogin-api-key"]
+            if cfg.get("mode") == "attach-simplelogin"
+            else ["proton-password", "proton-totp", "simplelogin-api-key"]
+        )
+        if request != selectors[0].encode() + b"\n":
             raise PermissionError()
         async with vulti_source.open_source(cfg["vulti"]) as get:
-            for selector in ["proton-password", "proton-totp", "simplelogin-api-key"]:
+            for selector in selectors:
                 if selector == "proton-totp" and not cfg["totp"]:
                     continue
                 if selector == "simplelogin-api-key" and "simplelogin" not in cfg:
@@ -639,7 +746,7 @@ async def offer(conn, cfg):
                 raise PermissionError()
 
 
-def trigger():
+def trigger(*, aliases_only=False):
     if os.getuid() == 0:
         raise PermissionError()
     uid = int(MARKER.read_text())
@@ -650,7 +757,14 @@ def trigger():
         conn.connect(str(SOCKET))
         if peer(conn) != uid:
             raise PermissionError()
-        cfg = profile(PROFILE) if PROFILE.exists() else {}
+        if aliases_only:
+            alias_path = PROFILE.with_name("simplelogin-agent.json")
+            cfg = profile(
+                alias_path if os.path.lexists(alias_path) else PROFILE,
+                aliases_only=True,
+            )
+        else:
+            cfg = profile(PROFILE) if PROFILE.exists() else {}
         if "vulti" in cfg:
             try:
                 asyncio.run(offer(conn, cfg))
@@ -675,12 +789,12 @@ if __name__ == "__main__":
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     logging.disable(logging.CRITICAL)
     try:
-        if sys.argv[1:] == ["--trigger"]:
-            trigger()
+        if sys.argv[1:] in (["--trigger"], ["--trigger", "--simplelogin"]):
+            trigger(aliases_only=len(sys.argv) == 3)
         elif len(sys.argv) == 3 and sys.argv[1] == "--listen":
             with socket.socket(fileno=int(sys.argv[2])) as listener:
                 data = json.load(sys.stdin)
-                inode = data[-1]
+                inode = data[-2]
                 try:
                     serve(listener, *data)
                 finally:

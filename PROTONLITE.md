@@ -1,5 +1,7 @@
 # Native ProtonLite setup
 
+**Already enrolled?** [Connect SimpleLogin from Vulti](HEADLESS.md#add-simplelogin-to-an-existing-installation) without entering the API key in a terminal or signing in to Proton again.
+
 [The bundled fork](vendor/README.md) is the only bundled provider. It runs as the trusted owner in a separate Python environment. Bridge, Carbonate and rclone are unnecessary for this path.
 
 ## Install
