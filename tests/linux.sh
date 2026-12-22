@@ -4,16 +4,16 @@ set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
 useradd --create-home box
 if [[ $1 == systemd ]]; then
-  ./install-ubuntu.sh box --protonlite
+  ./install-ubuntu.sh box
   systemctl is-active vultimail.socket
 else
-  ./install.sh box --protonlite
+  ./install.sh box
   vultimail-ctl status
 fi
 python=/opt/vultimail/venv/bin/python
 # Use a copy accessible to the unprivileged test account on both runners.
 work=$(mktemp -d)
-cp -R tests deploy install.sh install-ubuntu.sh vultimail.py lite.py suite.py simplelogin.py management.py configure.py "$work/"
+cp -R tests deploy install.sh install-ubuntu.sh vultimail.py lite.py native.py suite.py simplelogin.py management.py configure.py "$work/"
 chmod 755 "$work"
 cd "$work"
 "$python" -I -c 'import importlib.util; assert importlib.util.find_spec("protonlite") is None'
@@ -34,6 +34,31 @@ async def smoke():
         assert "Bridge CLI" in hello.instructions
         assert "Never open a Proton login page" in hello.instructions
         assert len((await session.list_tools()).tools) == 7
+
+asyncio.run(asyncio.wait_for(smoke(), 30))
+PY
+# Discover native grants through the same relay, without contacting the owner service.
+"$python" -I - <<'PY' >/etc/vultimail/config.json
+import json
+print(json.dumps({"backend": "protonlite", "protonlite": {
+    "uid": 1234, "token": "d" * 64, "services": ["calendar"],
+    "folders": ["INBOX", "Trash", "Spam"], "senders": ["bot@example.invalid"],
+    "grants": ["content", "empty_trash", "empty_spam", "event_edit", "rsvp"],
+}}))
+PY
+vultimail-ctl restart
+runuser -u box -- "$python" -I - <<'PY'
+import asyncio
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
+
+async def smoke():
+    params = StdioServerParameters(command="/usr/local/bin/vultimail-mcp")
+    async with stdio_client(params) as streams, ClientSession(*streams) as session:
+        await session.initialize()
+        names = {tool.name for tool in (await session.list_tools()).tools}
+        assert {"empty_trash", "empty_spam", "rsvp_event"} <= names
+        assert "send_email" not in names
 
 asyncio.run(asyncio.wait_for(smoke(), 30))
 PY

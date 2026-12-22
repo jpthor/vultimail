@@ -2,11 +2,15 @@
 # Owner-only interactive launcher. Keep secrets out of arguments and bot logs.
 set -eu
 die() { echo "$1" >&2; exit 1; }
-[[ $# == 0 ]] || die 'Usage: vultimail-login (no arguments)'
-(( EUID != 0 )) || die 'Run as the trusted Bridge user without sudo.'
+[[ $# == 0 || ( $# == 1 && $1 == --bridge ) ]] || die 'Usage: vultimail-login [--bridge]'
+(( EUID != 0 )) || die 'Run as the trusted owner without sudo.'
 groups=$(id -Gn "$(id -un)") || die 'Cannot verify group membership.'
 [[ " $groups " != *" vultimail-clients "* ]] || die 'Use a separate account from the bot.'
-[[ -t 0 && -t 1 && -t 2 ]] || die 'Open a private interactive terminal for Bridge login.'
+[[ -t 0 && -t 1 && -t 2 ]] || die 'Open a private interactive terminal for login.'
+export GPG_TTY="$(tty)"
+if [[ $# == 0 ]]; then
+  exec /usr/local/bin/vultimail-setup --login
+fi
 command -v protonmail-bridge >/dev/null || die 'Install Proton Mail Bridge first.'
 echo 'Use login if signed out. Keep the CLI running and keep info output private.'
 exec protonmail-bridge -c

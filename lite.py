@@ -1,16 +1,19 @@
-"""Local protocol for the optional ProtonLite backend. No SDK in the MCP worker."""
+"""Local protocol for the native ProtonLite backend. No SDK in the MCP worker."""
 
 import json
 import os
 import re
 import socket
 import struct
+import time
+from functools import wraps
+import native
 from pathlib import Path
 
 SOCKET = Path("/var/lib/vultimail-protonlite/adapter.sock")
 SERVICES = ("calendar", "contacts", "drive")
 LIMIT = 8 * 1024 * 1024
-REQUEST = 256 * 1024
+REQUEST = LIMIT
 LABELS = {
     "INBOX": "0",
     "Archive": "6",
@@ -20,6 +23,17 @@ LABELS = {
     "Drafts": "8",
 }
 GRANTS = {
+    "groups": ("contacts", "manage contact groups"),
+    "tree_write": ("drive", "manage directories, recovery and snapshots"),
+    "shares": ("drive", "publish copies to approved destinations"),
+    "empty_trash": ("mail", "empty reviewed Trash messages"),
+    "empty_spam": ("mail", "empty reviewed Spam messages"),
+    "folders": ("mail", "manage custom labels and folders"),
+    "rsvp": (
+        "calendar",
+        "respond to invitations and check approved addresses' availability",
+    ),
+    "tree": ("drive", "access descendants of the selected folder"),
     "content": ("mail", "read message bodies and attachment names"),
     "attachments": ("mail", "download attachments"),
     "organize": (
@@ -38,6 +52,13 @@ GRANTS = {
     "upload": ("drive", "create files and folders directly inside the selected folder"),
 }
 WRITES = {
+    "groups",
+    "tree_write",
+    "shares",
+    "empty_trash",
+    "empty_spam",
+    "folders",
+    "rsvp",
     "contact_edit",
     "event_edit",
     "file_edit",
@@ -49,6 +70,11 @@ WRITES = {
     "upload",
 }
 TOOLS = {
+    "search_files": "tree",
+    "copy_file": "upload",
+    "search_events": "event_edit",
+    "list_calendars": "event_edit",
+    "find_duplicate_contacts": "contact_details",
     "get_event": "event_edit",
     "update_event": "event_edit",
     "delete_event": "event_edit",
@@ -76,6 +102,9 @@ TOOLS = {
 }
 
 
+TOOLS.update({name: grant for name, (grant, _) in native.TOOLS.items()})
+
+
 def session_name(fingerprint):
     if not re.fullmatch(r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})", fingerprint):
         raise ValueError("Use a full GPG fingerprint.")
@@ -92,9 +121,20 @@ def enabled(cfg, name):
     grant = TOOLS[name]
     service = GRANTS[grant][0]
     grants = cfg.get("grants", [])
+    if grant in ("tree_write", "shares") and not {
+        "tree",
+        "file_edit",
+        "upload",
+        "download",
+    }.issubset(grants):
+        return False
+    if name == "copy_file" and "download" not in grants:
+        return False
     if name == "save_attachment" and "attachments" not in grants:
         return False
     destination = {
+        "empty_trash": "Trash",
+        "empty_spam": "Spam",
         "delete_email": "Trash",
         "archive_email": "Archive",
         "move_to_spam": "Spam",
@@ -141,9 +181,12 @@ def health(cfg):
     return status
 
 
+LOCAL_KEYS = {"uid", "token", "services", "grants", "senders", "folders"}
+
+
 def validate(cfg):
     if (
-        set(cfg) - {"uid", "token", "services", "grants", "senders", "folders"}
+        set(cfg) - LOCAL_KEYS
         or not {"uid", "token", "services"} <= set(cfg)
         or not isinstance(cfg.get("grants", []), list)
         or not set(cfg.get("grants", [])).issubset(GRANTS)
@@ -254,17 +297,75 @@ def register(host, config, prefix=""):
 
     @tool
     def search_emails(
-        query: str = "", folder: str = "INBOX", limit: int = 10
+        query: str = "",
+        folder: str = "INBOX",
+        limit: int = 10,
+        after_id: str = "",
+        page: int = 0,
+        offset: int = 0,
+        full_text: bool = False,
     ) -> dict[str, object]:
-        """Filter the latest 100 folder headers by sender or subject locally."""
-        return request("mail", folder=folder, limit=limit, unread=False, query=query)
+        """Search sender or subject, optionally decrypted bodies in batches of ten. Use next_offset within the same page before advancing page.
+        Poll with a returned cursor as after_id and no query, offset or page."""
+
+        return request(
+            "mail",
+            folder=folder,
+            limit=limit,
+            unread=False,
+            query=query,
+            after_id=after_id,
+            page=page,
+            offset=offset,
+            full_text=full_text,
+        )
+
+    if "content" in cfg.get("grants", []):
+
+        @tool
+        def wait_for_verification_email(
+            sender: str, after_id: str = "", timeout: int = 20, folder: str = "INBOX"
+        ) -> dict[str, object]:
+            """Report arrival from an exact sender without returning mail or codes. Sender is not proof of identity."""
+            if not 1 <= timeout <= 45:
+                raise Denied("Timeout must be 1 to 45 seconds.")
+            expected = address(sender).casefold()
+            deadline = time.monotonic() + timeout
+            cursor = after_id
+            while True:
+                result = request(
+                    "mail", folder=folder, limit=50, unread=False, after_id=cursor
+                )
+                if cursor:
+                    for row in result["messages"]:
+                        if row["From"].casefold() == expected:
+                            return {"arrived": True, "cursor": row["message_id"]}
+                cursor = result["cursor"]
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    return {"arrived": False, "cursor": cursor}
+                if not result.get("more_new"):
+                    time.sleep(min(2, left))
 
     if "calendar" in services:
 
         @tool
-        def list_events(start: str, end: str, limit: int = 50) -> dict[str, object]:
+        def list_events(
+            start: str,
+            end: str,
+            limit: int = 50,
+            calendar: str = "default",
+            offset: int = 0,
+        ) -> dict[str, object]:
             """Selected calendar summaries. UTC YYYYMMDDTHHMMSSZ, up to 31 days. Not a free/busy check."""
-            return request("calendar", start=start, end=end, limit=limit)
+            return request(
+                "calendar",
+                start=start,
+                end=end,
+                limit=limit,
+                calendar=calendar,
+                offset=offset,
+            )
 
     if "contacts" in services:
 
@@ -286,24 +387,42 @@ def register(host, config, prefix=""):
         def list_files(
             folder: str = "", offset: int = 0, limit: int = 50, query: str = ""
         ) -> dict[str, object]:
-            """List direct children of the configured Drive folder. Leave folder empty."""
+            """List a relative folder within Drive. Nested paths require the tree grant."""
             return request(
                 "drive", folder=folder, query=query, offset=offset, limit=limit
             )
 
-    def native(fn):
+    def register_native(name, read):
+        @wraps(getattr(native.Native(None), name))
+        def proxy(**kwargs):
+            return request(name, **kwargs)
+
+        host.tool(name=prefix + name, annotations=READ if read else WRITE)(
+            guarded(proxy)
+        )
+
+    for name, (_, read) in native.TOOLS.items():
+        if enabled(cfg, name):
+            register_native(name, read)
+
+    def expose(fn):
         name = fn.__name__
         if not enabled(cfg, name):
             return fn
-        annotations = WRITE if TOOLS[name] in WRITES and name != "get_event" else READ
+        annotations = (
+            WRITE
+            if TOOLS[name] in WRITES
+            and name not in {"get_event", "search_events", "list_calendars"}
+            else READ
+        )
         return host.tool(name=prefix + name, annotations=annotations)(guarded(fn))
 
-    @native
+    @expose
     def list_folders() -> dict[str, object]:
         """List enabled system folders and message counts, including filtered senders."""
         return request("list_folders")
 
-    @native
+    @expose
     def read_attachment(
         message_id: str, number: int, folder: str = "INBOX"
     ) -> dict[str, object]:
@@ -312,12 +431,12 @@ def register(host, config, prefix=""):
             "read_attachment", message_id=message_id, number=number, folder=folder
         )
 
-    @native
+    @expose
     def read_email(message_id: str, folder: str = "INBOX") -> dict[str, object]:
         """Read bounded plain text using a recent ProtonLite handle and source folder."""
         return request("read_email", message_id=message_id, folder=folder)
 
-    @native
+    @expose
     def download_attachment(
         message_id: str, number: int, folder: str = "INBOX"
     ) -> dict[str, object]:
@@ -326,11 +445,11 @@ def register(host, config, prefix=""):
             "download_attachment", message_id=message_id, number=number, folder=folder
         )
 
-    @native
+    @expose
     def organize_email(
         message_id: str, action: str, folder: str = "INBOX", destination: str = ""
     ) -> dict[str, object]:
-        """Mark read/unread, flag/unflag or move to an enabled destination."""
+        """Mark read/unread, flag/unflag, move to a folder or copy by adding a Labels/name label."""
         return request(
             "organize_email",
             message_id=message_id,
@@ -339,22 +458,22 @@ def register(host, config, prefix=""):
             destination=destination,
         )
 
-    @native
+    @expose
     def archive_email(message_id: str, folder: str = "INBOX") -> dict[str, object]:
         """Move a message to Archive."""
         return request("archive_email", message_id=message_id, folder=folder)
 
-    @native
+    @expose
     def delete_email(message_id: str, folder: str = "INBOX") -> dict[str, object]:
         """Move a message to Trash. Never permanently delete."""
         return request("delete_email", message_id=message_id, folder=folder)
 
-    @native
+    @expose
     def move_to_spam(message_id: str, folder: str = "INBOX") -> dict[str, object]:
         """Move a message to Spam."""
         return request("move_to_spam", message_id=message_id, folder=folder)
 
-    @native
+    @expose
     def save_draft(
         sender: str,
         recipients: list[str],
@@ -362,9 +481,12 @@ def register(host, config, prefix=""):
         body: str,
         files: dict[str, str] | None = None,
         reply_id: str = "",
+        forward_id: str = "",
+        invitation: str = "",
+        forward_as_message: bool = False,
         folder: str = "INBOX",
     ) -> dict[str, object]:
-        """Save an unsent draft. Map Drive filenames to reviewed SHA-256 digests."""
+        """Save an unsent draft. Map Drive paths to reviewed SHA-256 digests. Forward as text or set forward_as_message for a reconstructed EML including approved attachments."""
         return request(
             "save_draft",
             sender=sender,
@@ -373,10 +495,13 @@ def register(host, config, prefix=""):
             body=body,
             files=files,
             reply_id=reply_id,
+            forward_id=forward_id,
+            invitation=invitation,
+            forward_as_message=forward_as_message,
             folder=folder,
         )
 
-    @native
+    @expose
     def send_email(
         sender: str,
         recipients: list[str],
@@ -384,9 +509,12 @@ def register(host, config, prefix=""):
         body: str,
         files: dict[str, str] | None = None,
         reply_id: str = "",
+        forward_id: str = "",
+        invitation: str = "",
+        forward_as_message: bool = False,
         folder: str = "INBOX",
     ) -> dict[str, object]:
-        """Send after user approval of exact recipients, content and files. Map filenames to reviewed SHA-256 digests."""
+        """Send after user approval of exact recipients, content and files. Map paths to reviewed SHA-256 digests. Forward as text or set forward_as_message for a reconstructed EML including approved attachments."""
         return request(
             "send_email",
             sender=sender,
@@ -395,26 +523,35 @@ def register(host, config, prefix=""):
             body=body,
             files=files,
             reply_id=reply_id,
+            forward_id=forward_id,
+            invitation=invitation,
+            forward_as_message=forward_as_message,
             folder=folder,
         )
 
-    @native
+    @expose
     def get_contact(contact_id: str) -> dict[str, object]:
         """Read a contact using its ProtonLite index handle."""
         return request("get_contact", contact_id=contact_id)
 
-    @native
+    @expose
     def create_contact(name: str, email: str) -> dict[str, object]:
         """Create a contact with one email address."""
         return request("create_contact", name=name, email=email)
 
-    @native
+    @expose
     def create_event(
-        title: str, start: str, end: str, location: str = "", description: str = ""
+        title: str,
+        start: str,
+        end: str,
+        location: str = "",
+        description: str = "",
+        calendar: str = "default",
     ) -> dict[str, object]:
         """Create an event without attendees on the selected calendar. UTC YYYYMMDDTHHMMSSZ."""
         return request(
             "create_event",
+            calendar=calendar,
             title=title,
             start=start,
             end=end,
@@ -422,22 +559,33 @@ def register(host, config, prefix=""):
             description=description,
         )
 
-    @native
+    @expose
     def download_file(path: str) -> dict[str, object]:
-        """Download a direct child by filename, returning base64 and SHA-256."""
+        """Download by relative path, returning base64 and SHA-256."""
         return request("download_file", path=path)
 
-    @native
-    def upload_file(path: str, content: str) -> dict[str, object]:
-        """Create a new UTF-8 text file in the selected folder. Request limit 256 KiB."""
-        return request("upload_file", path=path, content=content)
+    @expose
+    def upload_file(
+        path: str,
+        content: str | None = None,
+        content_base64: str | None = None,
+        etag: str = "",
+    ) -> dict[str, object]:
+        """Upload text or base64. With a reviewed file_id as etag, move the previous link into Versions before installing a new file."""
+        return request(
+            "upload_file",
+            path=path,
+            content=content,
+            content_base64=content_base64,
+            etag=etag,
+        )
 
-    @native
+    @expose
     def create_folder(name: str) -> dict[str, object]:
         """Create a direct subfolder inside the selected folder."""
         return request("create_folder", name=name)
 
-    @native
+    @expose
     def save_attachment(
         message_id: str, number: int, path: str, folder: str = "INBOX"
     ) -> dict[str, object]:
@@ -450,7 +598,7 @@ def register(host, config, prefix=""):
             folder=folder,
         )
 
-    @native
+    @expose
     def update_contact(
         contact_id: str,
         snapshot: str,
@@ -474,17 +622,17 @@ def register(host, config, prefix=""):
             note=note,
         )
 
-    @native
+    @expose
     def delete_contact(contact_id: str, snapshot: str) -> dict[str, object]:
         """Permanently delete one reviewed contact. Get explicit user approval first."""
         return request("delete_contact", contact_id=contact_id, snapshot=snapshot)
 
-    @native
+    @expose
     def get_event(event_id: str) -> dict[str, object]:
         """Read a stored calendar record. A recurring handle identifies the series."""
         return request("get_event", event_id=event_id)
 
-    @native
+    @expose
     def update_event(
         event_id: str,
         snapshot: str,
@@ -506,17 +654,55 @@ def register(host, config, prefix=""):
             description=description,
         )
 
-    @native
+    @expose
     def delete_event(event_id: str, snapshot: str) -> dict[str, object]:
         """Delete one reviewed non-recurring event without attendees. Get explicit approval first."""
         return request("delete_event", event_id=event_id, snapshot=snapshot)
 
-    @native
+    @expose
     def rename_file(path: str, file_id: str, new_name: str) -> dict[str, object]:
         """Rename a reviewed file inside the selected Drive folder using the handle from list_files."""
         return request("rename_file", path=path, file_id=file_id, new_name=new_name)
 
-    @native
+    @expose
     def trash_file(path: str, file_id: str) -> dict[str, object]:
         """Move one reviewed file to Drive Trash using the handle from list_files."""
         return request("trash_file", path=path, file_id=file_id)
+
+    @expose
+    def search_files(
+        query: str, folder: str = "", max_folders: int = 10
+    ) -> dict[str, object]:
+        """Search file and directory names under the selected root. Check truncated."""
+        return request(
+            "search_files", query=query, folder=folder, max_folders=max_folders
+        )
+
+    @expose
+    def copy_file(source: str, path: str, sha256: str) -> dict[str, object]:
+        """Copy a reviewed Drive file to a new relative path. Use the digest from download_file."""
+        return request("copy_file", source=source, path=path, sha256=sha256)
+
+    @expose
+    def list_calendars() -> dict[str, object]:
+        """Check the owner-selected calendar and show its local alias."""
+        return request("list_calendars")
+
+    @expose
+    def search_events(
+        query: str, start: str, end: str, calendar: str = "default", offset: int = 0
+    ) -> dict[str, object]:
+        """Search 50 event titles per page in a UTC window of at most 31 days. Check more."""
+        return request(
+            "search_events",
+            query=query,
+            start=start,
+            end=end,
+            calendar=calendar,
+            offset=offset,
+        )
+
+    @expose
+    def find_duplicate_contacts() -> dict[str, object]:
+        """Group contacts with identical email addresses. Verify identities before making changes."""
+        return request("find_duplicate_contacts")

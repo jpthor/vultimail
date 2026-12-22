@@ -48,6 +48,7 @@ class Pilot(unittest.TestCase):
             calendar_id="selected",
         )
         self.client = Mock()
+        self.client.list_labels.return_value = []
         self.client.list_messages.return_value = [message("allowed@example.org")]
         self.client.list_contact_emails.return_value = [
             {"name": "Ana", "email": "ana@example.org", "contact_id": "private-id"}
@@ -141,7 +142,16 @@ class Pilot(unittest.TestCase):
         _, original = registry(old)
         self.host, after = registry(combined)
         self.assertEqual(len(original), 67)
-        self.assertEqual(len(after), 98)
+        standalone = vm.configured_server(
+            dict(
+                backend="protonlite",
+                protonlite=self.cfg,
+                simplelogin=old["simplelogin"],
+            )
+        )
+        native_names = {t.name for t in asyncio.run(standalone.list_tools())}
+        self.assertFalse(original.keys() - native_names)
+        self.assertEqual(len(after), 104 + len(lite.native.TOOLS))
         self.assertEqual(
             original,
             {k: v for k, v in after.items() if not k.startswith("protonlite_")},
@@ -151,7 +161,7 @@ class Pilot(unittest.TestCase):
             <= original.keys()
         )
         self.assertTrue({"protonlite_" + name for name in lite.TOOLS} <= after.keys())
-        self.assertNotIn("protonlite_empty_trash", after)
+        self.assertIn("protonlite_empty_trash", after)
         self.assertEqual(self.call("capabilities")["backend"], "hybrid")
         self.assertNotIn("b" * 64, str(self.call("protonlite_capabilities")))
         with patch.object(vm, "connect") as bridge:
@@ -159,6 +169,292 @@ class Pilot(unittest.TestCase):
             bridge.assert_not_called()
         owner.restore_lite(path, self.cfg["uid"])
         self.assertEqual(json.loads(path.read_text()), old)
+
+    def test_native_poll_and_forward(self):
+        self.expanded()
+        cursor = self.call("search_emails")["cursor"]
+        newer = message("first@example.org")
+        newer.id = "first"
+        latest = message("second@example.org")
+        latest.id = "second"
+        self.client.list_messages.return_value[:0] = [latest, newer]
+        head = self.call("search_emails", limit=1)
+        tail = self.call("search_emails", offset=head["next_offset"])
+        self.assertEqual(tail["messages"][0]["From"], "first@example.org")
+        first = self.call("search_emails", after_id=cursor, limit=1)
+        self.assertTrue(first["more_new"])
+        self.assertEqual(first["messages"][0]["From"], "first@example.org")
+        wake = self.call(
+            "wait_for_verification_email",
+            sender="second@example.org",
+            after_id=first["cursor"],
+        )
+        self.assertTrue(wake["arrived"])
+        self.assertNotIn("Subject", wake)
+        with self.assertRaises(ToolError):
+            self.call("search_emails", after_id=cursor, folder="Trash")
+        self.client.list_messages.return_value = [latest]
+        with self.assertRaises(ToolError):
+            self.call("search_emails", after_id=cursor)
+        latest.text = "reviewed"
+        self.client.read_message.return_value = latest
+        self.call(
+            "save_draft",
+            sender="owner@example.org",
+            recipients=["test@example.org"],
+            subject="Fwd",
+            body="Hello",
+            forward_id=wake["cursor"],
+        )
+        self.assertIn("reviewed", self.client.save_draft.call_args.kwargs["body"])
+        self.assertEqual(self.client.save_draft.call_args.kwargs["attachments"], [])
+
+    def test_body_search_and_calendar_scopes(self):
+        self.expanded()
+        row = self.client.list_messages.return_value[0]
+        row.text = "body-only match"
+        row.to = []
+        row.cc = []
+        row.attachments = []
+        self.client.read_message.return_value = row
+        found = self.call("search_emails", query="body-only", full_text=True)[
+            "messages"
+        ]
+        self.assertEqual(len(found), 1)
+        self.call(
+            "save_draft",
+            sender="owner@example.org",
+            recipients=["test@example.org"],
+            subject="Fwd",
+            body="FYI",
+            forward_id=found[0]["message_id"],
+            forward_as_message=True,
+        )
+        attachment = self.client.save_draft.call_args.kwargs["attachments"][0]
+        self.assertEqual(attachment["mime"], "message/rfc822")
+        self.assertIn(b"body-only", attachment["data"])
+        self.policy["calendars"] = {"calendar-2": "second"}
+        self.client.list_calendars.return_value.append({"ID": "second"})
+        self.client.list_events.return_value[0].id = "event"
+        window = dict(start="20260101T000000Z", end="20260101T010000Z")
+        key = self.call("list_events", calendar="calendar-2", **window)["items"][0][
+            "event_id"
+        ]
+        self.assertEqual(self.reader.event_ref(key), ("second", "event"))
+        with self.assertRaises(ToolError):
+            self.call("list_events", calendar="other", **window)
+        del self.policy["calendars"]["calendar-2"]
+        with self.assertRaises(ToolError):
+            self.call("get_event", event_id=key)
+
+    def test_nested_drive_and_copy(self):
+        self.expanded()
+        drive = self.client.drive.return_value
+        drive.list_folder.side_effect = lambda path: {
+            "Approved": [dict(type="folder", size=0, name="one")],
+            "Approved/one": [
+                dict(type="file", size=1, name="test", link_id="file", revision_id="r")
+            ],
+        }[path]
+        drive.download.return_value = ("test", "text/plain", b"x")
+        row = self.call("search_files", query="test")["items"][0]
+        self.assertEqual(row["path"], "one/test")
+        self.assertEqual(
+            self.call("list_files", folder="one")["items"][0]["file_id"], row["file_id"]
+        )
+        digest = self.call("download_file", path="one/test")["sha256"]
+        self.call("copy_file", source="one/test", path="one/copy", sha256=digest)
+        drive.upload.assert_called_once_with(
+            "Approved/one", "copy", b"x", "application/octet-stream"
+        )
+        with self.assertRaises(ToolError):
+            self.call("copy_file", source="one/test", path="outside", sha256="bad")
+        self.policy["grants"] = ["download"]
+        with self.assertRaises(ToolError):
+            self.call("download_file", path="one/test")
+        with self.assertRaises(ToolError):
+            self.call("list_files", folder="one")
+
+    def test_index_search(self):
+        self.expanded()
+        self.client.list_contact_emails.return_value.append(
+            dict(contact_id="different", name="Ana", email="ANA@example.org")
+        )
+        groups = self.call("find_duplicate_contacts")["items"]
+        self.assertEqual(groups[0]["count"], 2)
+        self.assertNotIn("private-id", str(groups))
+        self.client.list_events.return_value[0].id = "calendar-row"
+        result = self.call(
+            "search_events",
+            start="20260101T000000Z",
+            end="20260102T000000Z",
+            query="tes",
+        )
+        self.assertEqual(result["items"][0]["title"], "Test")
+        self.assertEqual(self.call("list_calendars")["calendars"], ["default"])
+
+    def test_cleanup_exact_once_and_partial_failures(self):
+        self.expanded()
+        keep = message("blocked@example.org", ["3"])
+        keep.id = "excluded"
+        trash = message("user@example.org", ["3"])
+        spam = message("user@example.org", ["4"])
+        folders = {"3": [trash, keep], "4": [spam]}
+        self.client.cleanup_rows.side_effect = lambda label: list(folders[label])
+
+        def remove(label, ids):
+            folders[label] = [r for r in folders[label] if r.id not in ids]
+
+        self.client.delete_reviewed.side_effect = remove
+        preview = self.call("empty_trash")
+        self.assertEqual(preview["eligible"], 1)
+        self.assertNotIn("private-id", str(preview))
+        with self.assertRaises(ToolError):
+            self.call("empty_spam", confirmation=preview["preview"])
+        other = message("second@example.org", ["3"])
+        other.id = "other"
+        folders["3"].append(other)
+        with self.assertRaises(ToolError):
+            self.call("empty_trash", confirmation=preview["preview"])
+        self.client.delete_reviewed.assert_not_called()
+        fresh = self.call("empty_trash")
+        done = self.call("empty_trash", confirmation=fresh["preview"])
+        self.assertEqual(done["removed"], 2)
+        self.assertEqual(folders["3"], [keep])
+        self.assertEqual(folders["4"], [spam])
+        self.client.delete_reviewed.assert_called_once_with(
+            "3", ["other", "private-id"]
+        )
+        preview = self.call("empty_spam")
+        self.client.delete_reviewed.side_effect = RuntimeError("ambiguous write")
+        with self.assertRaises(ToolError):
+            self.call("empty_spam", confirmation=preview["preview"])
+        with self.assertRaises(ToolError):
+            self.call("empty_spam", confirmation=preview["preview"])
+        self.assertEqual(self.client.delete_reviewed.call_count, 2)
+        self.assertFalse(self.client.empty_folder.called)
+
+    def test_rsvp_and_busy(self):
+        self.expanded()
+        event = self.client.list_events.return_value[0]
+        event.id = "event"
+        bounds = dict(start="20260101T000000Z", end="20260101T010000Z")
+        token = self.call("list_events", **bounds)["items"][0]["event_id"]
+        self.client.rsvp_event.return_value = "ACCEPTED"
+        args = dict(event_id=token, snapshot="tag", response="accepted")
+        with self.assertRaises(ToolError):
+            self.call("rsvp_event", attendee="other@example.org", **args)
+        self.client.rsvp_event.assert_not_called()
+        result = self.call("rsvp_event", attendee="owner@example.org", **args)
+        self.assertEqual(result["response"], "ACCEPTED")
+        self.client.rsvp_event.assert_called_once_with(
+            "selected", "event", "owner@example.org", "accepted", "tag"
+        )
+        self.client.send.assert_not_called()
+        self.client.busy_slots.return_value = [(1767225600, 1767227200)]
+        self.assertFalse(self.call("check_availability", **bounds)["available"])
+        self.client.busy_slots.side_effect = RuntimeError()
+        with self.assertRaises(ToolError):
+            self.call("check_availability", **bounds)
+
+    def test_native_drive_management(self):
+        self.expanded()
+        self.policy["shares"] = {"team": "Published"}
+        drive = self.client.drive.return_value
+        tree = {"Approved": [], "Published": []}
+
+        def add(folder, name, data=None):
+            row = dict(
+                name=name,
+                type="folder" if data is None else "file",
+                size=len(data or b""),
+                link_id=f"id{len(tree)}x{len(tree[folder])}",
+                revision_id="r",
+            )
+            tree[folder].append(row)
+            if data is None:
+                tree[folder + "/" + name] = []
+
+        def move(path, destination, **kw):
+            parent, leaf = path.rsplit("/", 1)
+            row = next(r for r in tree[parent] if r["name"] == leaf)
+            self.assertEqual(row["link_id"], kw["expected_link"])
+            tree[parent].remove(row)
+            row["name"] = kw["new_name"]
+            tree[destination].append(row)
+
+        drive.move.side_effect = move
+        drive.list_folder.side_effect = lambda path: tree[path]
+        drive.create_folder.side_effect = add
+        drive.upload.side_effect = lambda folder, name, data, mime: add(
+            folder, name, data
+        )
+        drive.download.return_value = ("a", "text/plain", b"x")
+        self.call("upload_file", path="a", content_base64="eA==")
+        tag = self.call("list_files")["items"][0]["etag"]
+        self.call("share_file", path="a", etag=tag, alias="team", filename="published")
+        shared = self.call("list_shared_files", alias="team")["items"][0]
+        self.call(
+            "unshare_file", alias="team", filename="published", etag=shared["etag"]
+        )
+        drive.trash.assert_called_once()
+        self.call("snapshot_file", path="a", etag=tag)
+        snapshot = self.call("list_file_versions", path="a")["items"][0]
+        self.call(
+            "restore_file_version",
+            snapshot=snapshot["path"],
+            destination="new",
+            etag=snapshot["etag"],
+        )
+        self.call("trash_drive_item", path="a", etag=tag)
+        recovery = self.call("list_drive_trash")["items"][0]
+        self.call(
+            "restore_drive_item",
+            path=recovery["path"],
+            destination="a",
+            etag=recovery["etag"],
+        )
+        self.call("create_directory", path="dir")
+        directory = self.call("list_files", query="dir")["items"][0]
+        self.call(
+            "copy_directory", path="dir", destination="other", etag=directory["etag"]
+        )
+        self.assertIn("Approved/other", tree)
+        with self.assertRaises(ToolError):
+            self.call(
+                "delete_directory",
+                path="dir",
+                etag=directory["etag"],
+                confirm_path="different",
+            )
+        drive.delete_child.assert_not_called()
+        self.call(
+            "delete_directory", path="dir", etag=directory["etag"], confirm_path="dir"
+        )
+        drive.delete_child.assert_called_once()
+
+    def test_folders_and_group_operations(self):
+        self.expanded()
+        label = {"Name": "Team", "Type": 1, "ID": "label"}
+        self.client.list_labels.side_effect = [[], [label]]
+        self.call("save_folder", name="Labels/Team")
+        self.client.create_label.assert_called_once_with("Team", folder=False)
+        group = dict(
+            id="g", name="People", members={"a": "a@example.org"}, snapshot="reviewed"
+        )
+        self.client.contact_groups.return_value = ({"g": group}, {})
+        self.client.save_contact_group.return_value = group
+        token = self.call("list_contact_groups")["groups"][0]["path"]
+        self.call(
+            "save_contact_group",
+            path=token,
+            name="People",
+            members=["a@example.org"],
+            etag="reviewed",
+        )
+        self.client.save_contact_group.assert_called_once_with(
+            "g", "People", ["a@example.org"], "reviewed"
+        )
 
     def test_handles_and_moves(self):
         self.expanded()
@@ -253,7 +549,7 @@ class Pilot(unittest.TestCase):
         drive.download.assert_called_once_with(
             "Approved/Test", expected_revision="rev", size_limit=service.MAX_BYTES
         )
-        for path in ("Test", "../test", "dir/test", "/foo", "bad\\path"):
+        for path in ("Test", "../test", "dir/../test", "/foo", "bad\\path"):
             with self.assertRaises(ToolError):
                 self.call("upload_file", path=path, content="x")
         drive.upload.assert_not_called()
@@ -613,12 +909,12 @@ class SDKIntegration(unittest.TestCase):
                 "uid": os.getuid(),
                 "token": "d" * 64,
                 "services": [],
-                "grants": ["organize"],
+                "grants": ["organize", "empty_trash"],
                 "folders": ["INBOX", "Trash"],
             }
             owner.save(
                 path / "protonlite.json",
-                json.dumps(dict(local, account="owner", blocked_senders=[])),
+                json.dumps(dict(local, user_id="stable-owner", blocked_senders=[])),
             )
             worker = path / "worker"
             worker.mkdir()
@@ -675,6 +971,7 @@ class SDKIntegration(unittest.TestCase):
                                 "list_unread_emails",
                                 "organize_email",
                                 "delete_email",
+                                "empty_trash",
                             },
                         )
                         result = await client.call_tool("list_unread_emails", {})
@@ -691,6 +988,14 @@ class SDKIntegration(unittest.TestCase):
                         )
                         self.assertFalse(moved.isError)
                         self.assertTrue(moved.structuredContent["accepted"])
+                        preview = await client.call_tool("empty_trash", {})
+                        self.assertEqual(preview.structuredContent["eligible"], 1)
+                        deleted = await client.call_tool(
+                            "empty_trash",
+                            {"confirmation": preview.structuredContent["preview"]},
+                        )
+                        self.assertEqual(deleted.structuredContent["removed"], 1)
+                        self.assertEqual(deleted.structuredContent["remaining"], 0)
 
                 asyncio.run(asyncio.wait_for(smoke(), timeout=30))
                 if shutil.which("gpg"):
@@ -712,13 +1017,99 @@ class SDKIntegration(unittest.TestCase):
 
 
 class PrivateSetup(unittest.TestCase):
+    def test_default_login_and_restart(self):
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(owner, "STATE", Path(tmp)),
+            patch.object(owner, "setup_lite") as setup,
+        ):
+            owner.login()
+            setup.assert_called_once_with("--protonlite-rw")
+            policy = dict(token="b" * 64, uid=123, services=[], user_id="private")
+            owner.save(Path(tmp) / "protonlite.json", json.dumps(policy))
+            with (
+                patch("builtins.input", return_value=""),
+                patch.object(owner, "start"),
+                patch.object(owner, "probe_lite") as probe,
+            ):
+                owner.login()
+                self.assertNotIn("user_id", probe.call_args.args[0])
+                setup.assert_called_once()
+
+    def test_update_alias_service_only_for_active_owner(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.json"
+            local = dict(token="a" * 64, write=True, forwarding=True, delete=False)
+            cfg = dict(
+                backend="protonlite", protonlite=dict(uid=123, grants=["content"])
+            )
+            owner.save(path, json.dumps(cfg))
+            with self.assertRaises(ValueError):
+                owner.save_simplelogin(path, local, uid=456)
+            owner.save_simplelogin(path, local, uid=123)
+            self.assertEqual(json.loads(path.read_text()), dict(cfg, simplelogin=local))
+
+    def test_staged_renewal(self):
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(owner, "STATE", Path(tmp)),
+        ):
+            root = Path(tmp)
+            fpr = "A" * 40
+            owner.save(root / "protonlite-recipient", fpr)
+            session = root / lite.session_name(fpr)
+            owner.save(session, "original")
+            policy = {"user_id": "account"}
+
+            def login(*args):
+                owner.save(Path(args[-2]), "candidate")
+
+            with (
+                patch.object(owner, "run", side_effect=login),
+                patch.object(owner, "stop_lite") as stop,
+                patch.object(owner, "start"),
+                patch.object(owner, "probe_lite") as probe,
+                patch("subprocess.check_output") as details,
+            ):
+                details.return_value = '{"user_id":"other","senders":[]}'
+                with self.assertRaises(SystemExit):
+                    owner.reconnect(policy, {})
+                stop.assert_not_called()
+                self.assertEqual(session.read_text(), "original")
+                details.return_value = '{"user_id":"account","senders":[]}'
+                probe.side_effect = ValueError
+                with self.assertRaises(ValueError):
+                    owner.reconnect(policy, {})
+                self.assertEqual(session.read_text(), "original")
+                probe.side_effect = None
+                owner.reconnect(policy, {})
+                self.assertEqual(session.read_text(), "candidate")
+
+    def test_recipient_creation_and_binding(self):
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(owner, "STATE", Path(tmp)),
+            patch("builtins.input", return_value=""),
+            patch("subprocess.check_output") as gpg,
+        ):
+            gpg.return_value = "[GNUPG:] KEY_CREATED P " + "A" * 40 + "\n"
+            self.assertEqual(owner.recipient(), "A" * 40)
+            self.assertEqual(owner.recipient(), "A" * 40)
+            gpg.assert_called_once()
+        client = Mock()
+        client.api.get.return_value = {"User": {"ID": "owner"}}
+        service.check_account(client, {"user_id": "owner"})
+        with self.assertRaises(PermissionError):
+            service.check_account(client, {"user_id": "wrong"})
+
     def test_read_write_setup(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp)
             (path / "lite-venv/bin").mkdir(parents=True)
             (path / "lite-venv/bin/python").touch()
             details = {
-                "account": "fixture-account",
+                "user_id": "fixture-account",
+                "senders": ["owner@example.org"],
                 "calendars": [{"id": "id", "name": "Test"}],
             }
             with (
@@ -738,7 +1129,8 @@ class PrivateSetup(unittest.TestCase):
                         "1",
                         "y",
                         "Test",
-                        "owner@example.org",
+                        "",
+                        "",
                         "n",
                     ],
                 ),
@@ -762,7 +1154,8 @@ class PrivateSetup(unittest.TestCase):
             (path / "lite-venv/bin/python").touch()
             (path / lite.session_name("A" * 40)).touch()
             details = {
-                "account": "fixture-account",
+                "user_id": "fixture-account",
+                "senders": ["owner@example.org"],
                 "calendars": [{"id": "chosen", "name": "Team"}],
             }
             with (
@@ -786,7 +1179,7 @@ class PrivateSetup(unittest.TestCase):
             policy = json.loads((path / "protonlite.json").read_text())
             self.assertEqual(policy["calendar_id"], "chosen")
             self.assertEqual(policy["drive_root"], "Bot")
-            self.assertEqual(policy["account"], "fixture-account")
+            self.assertEqual(policy["user_id"], "fixture-account")
             self.assertEqual(call.call_count, 4)
             local, blocked = json.loads(run.call_args.kwargs["input"])
             self.assertEqual(blocked, ["@blocked"])
@@ -809,7 +1202,7 @@ class PrivateSetup(unittest.TestCase):
                 patch("socket.socket"),
                 patch("builtins.input", side_effect=["y", "B" * 40, "n", "n", ""]),
                 patch(
-                    "subprocess.check_output", side_effect=["[]", '{"account":"owner"}']
+                    "subprocess.check_output", side_effect=["[]", '{"user_id":"owner"}']
                 ),
                 self.assertRaises(ValueError),
             ):

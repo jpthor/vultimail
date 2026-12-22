@@ -1,52 +1,44 @@
-# ProtonLite read-write testing
+# Native ProtonLite setup
 
-The [jpthor fork](https://github.com/jpthor/protonlite/tree/2bbe43b4b74abc58acee54570136c2401ebe4056) runs in a separate owner process. One ProtonLite sign-in covers Mail, Calendar, Contacts and Drive. SimpleLogin uses a separate API authorization. The bot always uses the same local MCP command.
+[The bundled fork](https://github.com/jpthor/protonlite/tree/3181ff0109436c4c9c063a196fee3ed428f0e08e) is the default for new installations. It runs as the trusted owner in a separate Python environment. Bridge, Carbonate and rclone are unnecessary for this path.
 
-## Choose a mode
+## Install
 
-| Owner command | What the bot gets |
-| --- | --- |
-| `vultimail-setup --protonlite-rw` | Read-write tools for Mail and the selected services. No Bridge, Carbonate or rclone required. |
-| `vultimail-setup --hybrid` | Every tool in the existing configuration plus the read-write ProtonLite tools with a `protonlite_` prefix. Requires a configured Bridge backend. |
-| `vultimail-setup --protonlite` | The original read-only pilot. Recent Inbox headers and optional calendar summaries, contact index and file names. No bodies, handles or writes. Only an existing read-only SimpleLogin configuration is included. |
+Follow the [host prerequisites](CONNECTOR.md#before-installing) and close MCP clients. From the extracted directory run
 
-For a complete regression test, use hybrid mode. The fully enabled offline fixture exposes 67 original tools with unchanged schemas and annotations, plus 31 ProtonLite tools. Actual counts depend on the configured permissions. Hybrid uses the existing providers for unprefixed tools. The two accounts can differ. Never interchange IDs, send the same operation to both providers or switch providers to retry a failure.
+    sudo ./install.sh
+    vultimail-login
 
-## Install on Debian or Ubuntu
+1. Enter the existing unprivileged bot account. Run the login wizard as the separate trusted owner, without sudo. Confirm read-write access. For the earlier metadata-only pilot use `vultimail-setup --protonlite` instead.
+2. Press Enter to create a GnuPG encryption key, or enter an existing trusted key's full fingerprint. Complete Proton sign-in privately. Keep the terminal, keyring, session files and verification codes away from agents.
+3. Select calendar numbers (first is `default`, others are `calendar-N`), the account's contacts, a Drive folder including descendants and sending addresses by number. Enter shared destinations as `alias=path` for existing dedicated shared folders outside that tree. Press Enter to finish. SimpleLogin uses its own API authorization. It can also be configured later with `vultimail-setup --simplelogin`.
+4. The wizard checks the selected services, saves the previous configuration at `/etc/vultimail/before-protonlite.json` and restarts the listener. Follow the [bot check](CONNECTOR.md#check-and-connect-the-bot). Run `vultimail-status` as the bot. Configure `/usr/local/bin/vultimail-mcp` without arguments or credentials. Discover tools and inspect `capabilities(check_services=true)`. These checks do not exercise writes.
 
-1. Follow the [host prerequisites](CONNECTOR.md#before-installing). As the trusted owner, install the optional adapter from the extracted package. Replace `box` with the bot's Linux account.
-
-       sudo ./install.sh box --protonlite
-
-   The installer includes GnuPG, a [pinned fork wheel](vendor/README.md) and an isolated Python environment. It downloads hash-locked dependencies. For hybrid on a new host, include `--full`, install Bridge as described in CONNECTOR.md, and configure the original suite first. The installer alone does not grant access.
-
-2. Close MCP clients. If a pilot is already active, run `vultimail-setup --restore` before switching. Use a private terminal under the separate trusted owner account, without sudo for the wizard. For direct testing run
-
-       vultimail-setup --protonlite-rw
-
-   Use the full fingerprint of a trusted local GPG encryption key. The corresponding private key must be usable by the owner's GPG agent when the service starts. If you need a dedicated test key, create one privately with `gpg --full-generate-key` and find its fingerprint with `gpg --list-secret-keys --fingerprint`. Complete any Proton login prompts privately. Never share terminal output, verification codes or credentials with an agent.
-
-3. Choose a calendar, whether to include the account's contacts, an existing Drive subfolder and the allowed sender addresses. Both read-write modes enable sending and changes across all six supported mail folders. They grant creation, editing and deletion for the selected services. Existing blocked senders carry over. An existing configuration must allow INBOX. Existing SimpleLogin permissions carry over. The wizard offers separate SimpleLogin setup if needed.
-
-4. The wizard probes reads, saves the prior configuration in `/etc/vultimail/before-protonlite.json` with mode 0600, switches the listener and retires existing workers. Reconnect using the [bot check](CONNECTOR.md#check-and-connect-the-bot). Run `vultimail-status` as the bot. Inspect `capabilities(check_services=true)` and, in hybrid mode, `protonlite_capabilities`. A successful check does not exercise writes.
+An existing Bridge configuration must grant INBOX. Its blocked sender filters carry over. An active pilot or earlier read-write installation keeps its existing grants. To adopt new permissions use `vultimail-setup --restore` before running the wizard again. Hybrid mode remains available via `vultimail-setup --hybrid` on configured legacy hosts. It prefixes the native tools with `protonlite_`. Never switch providers on failure or exchange handles between them.
 
 ## Read-write smoke test
 
-Use disposable records and a dedicated test account. Start with drafts and new items. Check provider state before repeating a failed or timed-out write. A timeout may follow a successful submission.
+Use disposable records. The default wizard grants access to all six system folders, top-level mail folders and labels, sending and reviewed permanent cleanup. It enables changes to selected services. A timed-out request may have reached the provider. Inspect current state before retrying.
 
-- **Mail** — Search or list up to 50 of the latest 100 headers in INBOX, Archive, Spam, Trash, Sent or Drafts. Use the returned handle and original folder together. Handles expire on restart or eviction. Read plain text, download an attachment, mark read or unread, star, archive or move a message. Delete moves to Trash. Save an unsent draft and inspect it. Sending requires approval of the exact sender, recipients, content and attachments. A reply uses the original handle. To attach files, map direct Drive filenames to the SHA-256 digests returned by download.
-- **Calendar** — Create a test event without attendees. List events in a UTC window of at most 31 days using values such as `20261221T090000Z`. Get the event by its handle and pass its snapshot to update or delete. A recurring event handle targets the whole series. Timing changes and deletion exclude recurring events and events with attendees. All-day time changes are excluded. Incomplete lists cannot establish availability.
-- **Contacts** — Create a contact with an email, search the email index and call `get_contact`. Use its snapshot to edit a note, then read back the result. Supplied lists replace the corresponding fields. Contact deletion is permanent and requires explicit approval.
-- **Drive** — List direct children of the chosen folder. Create a text file, download it, and use the handle from a fresh listing for rename or trash. You can also create a directory or save an attachment to a new file. The scope follows the selected folder path. Transfers are bounded at 5 MiB, requests at 256 KiB and message text at 12,000 characters.
-- **SimpleLogin** — Existing alias tools retain their own permissions. Use the unprefixed tools in both modes.
+- **Mail** — Filter sender and subject across 100-header pages. Set `full_text=true` to include decrypted bodies in batches of ten. Use `next_offset` before advancing when `more_pages` is true. Use the initial unfiltered cursor as `after_id` in the same folder to poll. If the anchor leaves the latest 100 messages, re-list. Arrival checks report a sender match without returning codes. The original folder and message handle are required together. Handles expire on restart or eviction.
+- **Sending** — Save a draft first. Get approval for the exact sender, recipients, content and attachments before sending. Map Drive paths to reviewed SHA-256 digests. Replies preserve the parent. Forwards default to reviewed text. After approval of all contents, `forward_as_message` builds an EML with message text and attachments. Calendar reply attachments accept METHOD:REPLY.
+- **Cleanup** — Delete moves one message to Trash. To permanently empty Trash or Spam, call the matching tool without confirmation. Report the eligible count. Only after explicit owner approval submit that preview to the same tool. A preview expires in ten minutes and is single use. The owner process rechecks eligible IDs, sends batches of at most 100 with CurrentLabelID and checks the remaining set after each batch. A change or partial failure requires inspection and fresh approval. Blocked senders are excluded. There is no unconditional empty operation.
+- **Calendar** — Use paired UTC bounds such as `20261221T090000Z` and `20261221T100000Z`. Select an event by handle. Read its snapshot and verify the organizer and exact attendee before RSVP. Accepted, tentative and declined apply to a series master. The service reads back attendee status. Scheduling may notify the organizer. The tool sends no separate email. Busy checks use the approved address's provider schedule, not a single event listing. A failed request means unknown availability.
+- **Contacts** — Read a contact with the index handle, edit its vCard or use typed fields and verify the result. Group membership uses indexed email addresses. Merge imports distinct email, telephone, address and URL data and leaves the source intact. Contact deletion is permanent.
+- **Drive** — List, search and use relative paths. Supply the reviewed file_id as etag for management tools. Test snapshots, recovery and restore using new paths. VultiMail Recovery and VultiMail Versions are folders inside the selected tree. Provider Trash is separate. Confirm a directory's entire contents before permanent deletion. Publishing copies requires approval for the exact file and shared destination. Unsharing cannot recall downloaded copies.
+- **SimpleLogin** — Check the authorized alias operations separately. Confirm the exact address and destination before forwarding changes or deletion.
 
-## Remaining differences
+## Compatibility and limits
 
-The SDK uses unofficial APIs. Contact and event snapshots and Drive link/revision checks detect changes visible at the last read. They cannot prevent a race after that read. Use original DAV tools in hybrid mode for conditional writes. Use original tools for IMAP arrival cursors, full searches, copy, forwarding, folder management, reviewed Trash and Spam cleanup, RSVP, availability, contact groups and merges, nested Drive operations, version history, restore and shared destinations. Permanent mail cleanup always requires a current preview and explicit owner approval for the exact eligible set.
+The fully enabled native registry includes every original MCP tool name. Inputs and storage semantics differ. Use the schemas discovered on the active server. The SDK uses unofficial APIs and offline tests do not verify the live provider. Contact and event snapshots, file revisions and source labels narrow write races. Client-side reads cannot guarantee server-side atomicity.
 
-The owner service stores the encrypted session in `~/.config/vultimail/protonlite-session.FINGERPRINT.gpg`. It migrates an earlier 0600 JSON session after checking an encrypted round trip. Protect older backups separately. The service binds the local policy to the session account, checks requests independently of MCP discovery and serializes access. The MCP worker receives a local capability token. It never receives the ProtonLite session. The SDK and its dependencies still handle decryption, including the prerelease PGPy13 dependency. Offline tests do not establish live reliability or cryptographic correctness.
+Mail copy adds a label to the same message. Plain-text forwards reject bodies over 12,000 characters. EML reconstruction does not preserve original transport headers. The iCalendar editor preserves existing series and supports text edits. Use typed operations for timing and RSVP. Complex new components or ambiguous edits may be refused. Directory copies are bounded to 100 descendants. File transfers are limited to 5 MiB each. Replacing a file moves the old link into Versions and uploads a new link. Inspect both locations if the operation fails. The service has a 40-second operation deadline.
+
+The encrypted session is stored under `~/.config/vultimail/protonlite-session.FINGERPRINT.gpg`. A legacy JSON session is removed only after a verified encryption round trip. Protect backups and the owner's GPG keyring. The SDK depends on a prerelease PGPy13 library. The worker receives a local token and grants. The owner process independently checks authorization.
 
 ## Restart and rollback
+
+Run `vultimail-login` again to restart with the saved session or decline reuse for a fresh sign-in. The account and approved senders must match. If probing fails, the previous encrypted file is restored. Older setups without a stable account ID need restoration and fresh setup first.
 
 The systemd user service starts at owner login. On standalone hosts run `vultimail-setup --start` after reboot and start the listener with `sudo vultimail-ctl start` if needed. If the key is locked or a service is unavailable, stop and ask the owner to check setup.
 

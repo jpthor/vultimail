@@ -24,6 +24,9 @@ from requests import Response
 import lite
 
 
+trash = []
+
+
 def simulate(method, url, **kwargs):
     if kwargs["allow_redirects"]:
         raise AssertionError()
@@ -31,6 +34,15 @@ def simulate(method, url, **kwargs):
     response.status_code = 200
     if url.endswith("/auth/v4/refresh") and method == "POST":
         data = {"AccessToken": "new-fixture", "RefreshToken": "new-refresh"}
+    elif url.endswith("/core/v4/users") and method == "GET":
+        data = {"User": {"ID": "stable-owner"}}
+    elif url.endswith("/mail/v4/messages/delete") and method == "PUT":
+        assert kwargs["json"] == {"IDs": ["private"], "CurrentLabelID": "3"}
+        assert trash
+        trash.clear()
+        data = {"Code": 1001, "Responses": [{"Response": {"Code": 1000}}]}
+    elif url.endswith("/mail/v4/messages") and kwargs["params"]["LabelID"] == "3":
+        data = {"Messages": trash, "Total": len(trash)}
     elif url.endswith("/mail/v4/messages") and method == "GET":
         if kwargs["headers"]["Authorization"] == "Bearer expired-fixture":
             response.status_code = 401
@@ -57,6 +69,13 @@ def simulate(method, url, **kwargs):
         }
     elif url.endswith("/mail/v4/messages/label") and method == "PUT":
         assert kwargs["json"] == {"IDs": ["private"], "LabelID": "3"}
+        trash.append(
+            {
+                "ID": "private",
+                "LabelIDs": ["3"],
+                "Sender": {"Address": "a@example.invalid"},
+            }
+        )
         data = {"Code": 1001, "Responses": [{"Response": {"Code": 1000}}]}
     else:
         raise AssertionError()

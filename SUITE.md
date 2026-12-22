@@ -1,6 +1,6 @@
-# Suite tools for Grok
+# Legacy Bridge and DAV suite
 
-For a single owner session across four services, see the optional [read-only ProtonLite pilot](PROTONLITE.md). It exposes selected metadata only.
+For new installations use [native read-write setup](PROTONLITE.md). This guide covers the older adapters retained for regression testing and rollback.
 
 Start with [the connector installer](CONNECTOR.md). VultiMail implements MCP operations only. Your bot decides when to call them. There is no model, scheduler, vault integration or persistent index here.
 
@@ -12,7 +12,7 @@ Use a trusted Ubuntu or Debian host (amd64 or arm64), a separate bot account and
 
        sudo ./install.sh box --full /absolute/path/to/verified-protonmail-bridge.deb
 
-2. Run `vultimail-setup` once in a private terminal as the trusted owner without sudo. The wizard can launch [Bridge CLI](CONNECTOR.md#connect-bridge) in tmux. Complete login, note the local settings privately and detach with Ctrl-B then D. Have the public certificate ready. If Bridge is already running, skip launching it. Existing mail configuration is preserved.
+2. Run `vultimail-setup --legacy` once in a private terminal as the trusted owner without sudo. The wizard can launch [Bridge CLI](CONNECTOR.md#connect-bridge) in tmux. Complete login, note the local settings privately and detach with Ctrl-B then D. Have the public certificate ready. If Bridge is already running, skip launching it. Existing mail configuration is preserved.
 3. Follow the Carbonate authorization prompt for Calendar and Contacts. Enter only its local bridge password into VultiMail. In rclone's private configuration create an unattended remote named `proton` of type `protondrive`. Choose an existing restricted folder and one discovered calendar. Contacts use the default book. This step resets DAV access to read-only and rotates the local Drive password. Skip it to keep existing settings.
 4. Connect SimpleLogin with its API key when prompted. Read-only access is the default. Each provider handles its own authorization. The wizard reuses stored sessions until they expire or are revoked. Never enter a Proton account password into VultiMail or share terminal output with an agent.
 5. Close old MCP sessions, refresh the bot's group membership and perform the [connector check](CONNECTOR.md#check-and-connect-the-bot). Run `vultimail-status` as the bot. It checks mail, all three DAV collections and SimpleLogin statistics when enabled. Missing DAV services or failed checks return a nonzero exit code. Local DAV access does not guarantee upstream synchronization.

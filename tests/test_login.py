@@ -17,6 +17,11 @@ class LoginTest(unittest.TestCase):
 
             stub("protonmail-bridge", 'echo "$# $*" > "$RESULT"')
             stub("id", 'echo owner')
+            stub("vultimail-setup", 'echo "$# $*" > "$RESULT"')
+            local = Path(tmp) / "login"
+            local.write_text(launcher.read_text().replace("/usr/local/bin/vultimail-setup",str(Path(tmp)/"vultimail-setup")))
+            local.chmod(0o755)
+            launcher = local
             result = Path(tmp) / "args"
             env = dict(os.environ, PATH=tmp + ":/usr/bin:/bin", RESULT=str(result))
             master, terminal = pty.openpty()
@@ -31,6 +36,9 @@ class LoginTest(unittest.TestCase):
             self.assertNotEqual(launch(fd=subprocess.DEVNULL), 0)
             self.assertFalse(result.exists())
             self.assertEqual(launch(), 0)
+            self.assertEqual(result.read_text(), "1 --login\n")
+            result.unlink()
+            self.assertEqual(launch("--bridge"), 0)
             self.assertEqual(result.read_text(), "1 -c\n")
             result.unlink()
             stub("id", 'echo "box vultimail-clients"')

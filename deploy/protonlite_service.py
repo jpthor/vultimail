@@ -18,6 +18,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import lite
+import native
 
 SESSION = Path("protonlite-session.json")
 POLICY = Path("protonlite.json")
@@ -89,6 +90,7 @@ class Reader:
         self.policy = policy
         self.handles = OrderedDict()
         self.lookup = {}
+        self.operations = native.Native(self)
 
     def handle(self, scope, ident):
         if not re.fullmatch("[A-Za-z0-9_=-]{1,512}", ident):
@@ -110,12 +112,24 @@ class Reader:
             raise PermissionError()
         return ident
 
-    def allowed(self, row, folder):
+    def labels(self):
+        labels = {
+            key: lite.LABELS[key] for key in self.policy.get("folders", ["INBOX"])
+        }
+        if "folders" in self.policy.get("grants", []):
+            labels.update(self.operations.labels())
+        return labels
+
+    def label(self, folder):
+        if folder in self.policy.get("folders", ["INBOX"]):
+            return lite.LABELS[folder]
+        return self.labels()[folder]
+
+    def allowed(self, row, folder, label=None):
         sender = row.sender.address.casefold()
         blocked = {value.casefold() for value in self.policy["blocked_senders"]}
         return (
-            folder in self.policy.get("folders", ["INBOX"])
-            and lite.LABELS[folder] in row.labels
+            (label or self.label(folder)) in row.labels
             and re.fullmatch(r"[^\s@<>,;]+@[^\s@<>,;]+", sender)
             and sender not in blocked
             and "@" + sender.rsplit("@", 1)[1] not in blocked
@@ -140,7 +154,7 @@ class Reader:
         return self.client.get_attachment(
             row.id,
             attachment_id=ident,
-            required_label=lite.LABELS[folder],
+            required_label=self.label(folder),
             size_limit=MAX_BYTES,
         )
 
@@ -153,15 +167,17 @@ class Reader:
             "archive_email": "Archive",
         }
         action = "move" if name in moves else args["action"]
-        if action == "move":
+        if action in ("move", "copy"):
             dest = moves.get(name, args.get("destination"))
             if (
                 dest == folder
-                or dest not in self.policy.get("folders", ["INBOX"])
+                or not isinstance(dest, str)
+                or (action == "copy" and not dest.startswith("Labels/"))
+                or (action == "move" and dest.startswith("Labels/"))
                 or dest in ("Drafts", "Sent")
             ):
                 raise ValueError()
-            count = self.client.apply_label(lite.LABELS[dest], ids)
+            count = self.client.apply_label(self.label(dest), ids)
         elif action in ("flag", "unflag"):
             apply = (
                 self.client.apply_label
@@ -180,12 +196,27 @@ class Reader:
             raise ValueError()
         return {"accepted": True}
 
+    def drive_folder(self, folder):
+        root = safe_root(self.policy["drive_root"])
+        if folder == "":
+            return root
+        if "tree" not in self.policy.get("grants", []):
+            raise PermissionError()
+        return safe_root(root + "/" + safe_root(folder))
+
+    def split_path(self, path):
+        folder, _, name = safe_root(path).rpartition("/")
+        self.drive_folder(folder)
+        return folder, filename(name)
+
     def download(self, path):
         if not lite.enabled(self.policy, "download_file"):
             raise PermissionError()
-        path = filename(path)
+        folder, name = self.split_path(path)
         matches = [
-            r for r in self.drive_entries() if r["name"] == path and r["type"] == "file"
+            r
+            for r in self.drive_entries(folder)
+            if r["name"] == name and r["type"] == "file"
         ]
         if len(matches) != 1 or not matches[0].get("revision_id"):
             raise ValueError()
@@ -195,6 +226,43 @@ class Reader:
             size_limit=MAX_BYTES,
             expected_revision=revision,
         )
+
+    def forwarded_message(self, folder, token):
+        from email.message import EmailMessage
+        from email.policy import SMTP
+
+        if not lite.enabled(self.policy, "read_email"):
+            raise PermissionError()
+        row = self.message(folder, token, decrypt=True)
+        eml = EmailMessage(policy=SMTP)
+        eml["From"] = lite.address(row.sender.address)
+        eml["Subject"] = field(row.subject or "(no subject)")
+        eml["Date"] = dt.datetime.fromtimestamp(row.time, dt.timezone.utc)
+        for header, addresses in (("To", row.to), ("Cc", row.cc)):
+            if addresses:
+                eml[header] = ", ".join(lite.address(r.address) for r in addresses)
+        eml.set_content(row.text)
+        if row.attachments and (
+            len(row.attachments) > 10
+            or not lite.enabled(self.policy, "download_attachment")
+        ):
+            raise PermissionError()
+        for item in row.attachments:
+            name, _, data = self.client.get_attachment(
+                row.id,
+                attachment_id=native.ident(item["ID"]),
+                required_label=self.label(folder),
+                size_limit=MAX_BYTES,
+            )
+            eml.add_attachment(
+                data,
+                maintype="application",
+                subtype="octet-stream",
+                filename=filename(name),
+            )
+            if len(eml.as_bytes()) > MAX_BYTES:
+                raise ValueError()
+        return eml.as_bytes()
 
     def compose(self, name, args):
         sender = lite.address(args["sender"])
@@ -211,20 +279,68 @@ class Reader:
         if not isinstance(body, str) or "\x00" in body or len(body.encode()) > 100000:
             raise ValueError()
         reply = args.get("reply_id")
+        forward = args.get("forward_id")
+        attached = args.get("forward_as_message", False)
+        if type(attached) is not bool or (attached and (not forward or reply)):
+            raise ValueError()
+        if forward and not attached:
+            if reply or not lite.enabled(self.policy, "read_email"):
+                raise ValueError()
+            source = self.message(args["folder"], forward, decrypt=True)
+            if len(source.text) > 12000:
+                raise ValueError()
+            body += (
+                "\n\n---------- Forwarded message ----------\n"
+                f"From: {text(source.sender.address)}\nSubject: {text(source.subject)}\n\n{source.text}"
+            )
+            if len(body.encode()) > 100000 or "\x00" in body:
+                raise ValueError()
         parent = self.message(args["folder"], reply).id if reply else ""
         files = args.get("files") or {}
         if not isinstance(files, dict) or len(files) > 10:
             raise ValueError()
         attachments = []
         total = len(body.encode())
+        if attached:
+            data = self.forwarded_message(args["folder"], forward)
+            total += 4 * ((len(data) + 2) // 3)
+            attachments.append(
+                {"name": "forwarded.eml", "mime": "message/rfc822", "data": data}
+            )
+        invitation = args.get("invitation")
+        if invitation:
+            lines = invitation.splitlines()
+            if (
+                lines[0] != "BEGIN:VCALENDAR"
+                or lines[-1] != "END:VCALENDAR"
+                or [l for l in lines if l.upper().startswith("METHOD:")]
+                != ["METHOD:REPLY"]
+                or len(invitation.encode()) > 100000
+            ):
+                raise ValueError()
+            data = invitation.encode()
+            total += 4 * ((len(data) + 2) // 3)
+            attachments.append(
+                {
+                    "name": "reply.ics",
+                    "mime": "text/calendar; method=REPLY",
+                    "data": data,
+                }
+            )
         for path, digest in files.items():
             _, _, data = self.download(path)
             total += 4 * ((len(data) + 2) // 3)
             if total > MAX_BYTES or hashlib.sha256(data).hexdigest() != digest:
                 raise ValueError()
             attachments.append(
-                {"name": path, "mime": "application/octet-stream", "data": data}
+                {
+                    "name": filename(path.split("/")[-1]),
+                    "mime": "application/octet-stream",
+                    "data": data,
+                }
             )
+        if total > MAX_BYTES:
+            raise ValueError()
         draft = name == "save_draft"
         submit = self.client.save_draft if draft else self.client.send
         submit(
@@ -277,8 +393,7 @@ class Reader:
         return {"updated": True}
 
     def event(self, name, args):
-        calendar = self.calendar_id()
-        ident = self.resolve("calendar", args["event_id"])
+        calendar, ident = self.event_ref(args["event_id"])
         row, snapshot = self.client.review_event(calendar, ident)
         if row.id != ident or not snapshot:
             raise ValueError()
@@ -293,6 +408,7 @@ class Reader:
                 "all_day": row.full_day,
                 "recurring": recurring,
                 "attendees": row.num_attendees,
+                "organizer": getattr(row, "organizer", ""),
                 "snapshot": snapshot,
             }
         if args["snapshot"] != snapshot:
@@ -323,7 +439,14 @@ class Reader:
         self.client.update_event(calendar, ident, expected_snapshot=snapshot, **changes)
         return {"updated": True}
 
-    def file_handle(self, row):
+    def file_handle(self, row, folder=""):
+        if (
+            row["type"] == "folder"
+            and row.get("link_id")
+            and lite.enabled(self.policy, "move_directory")
+        ):
+            token = self.handle(("directory", folder, row["name"]), row["link_id"])
+            return {"file_id": token, "etag": token}
         if (
             not lite.enabled(self.policy, "rename_file")
             or row["type"] != "file"
@@ -331,20 +454,21 @@ class Reader:
             or not row.get("revision_id")
         ):
             return {}
-        scope = ("drive", row["name"], row["revision_id"])
-        return {"file_id": self.handle(scope, row["link_id"])}
+        scope = ("drive", folder, row["name"], row["revision_id"])
+        token = self.handle(scope, row["link_id"])
+        return {"file_id": token, "etag": token}
 
     def change_file(self, name, args):
-        path = filename(args["path"])
-        rows = self.drive_entries()
+        folder, path = self.split_path(args["path"])
+        rows = self.drive_entries(folder)
         matches = [r for r in rows if r["name"] == path]
         if (
             len(matches) != 1
             or not args["file_id"]
-            or self.file_handle(matches[0]).get("file_id") != args["file_id"]
+            or self.file_handle(matches[0], folder).get("file_id") != args["file_id"]
         ):
             raise ValueError()
-        full = self.policy["drive_root"] + "/" + path
+        full = self.drive_folder(folder) + "/" + path
         guard = dict(
             expected_link=matches[0]["link_id"],
             expected_revision=matches[0]["revision_id"],
@@ -361,6 +485,49 @@ class Reader:
     def native(self, name, args):
         if not lite.enabled(self.policy, name):
             raise PermissionError()
+        if name in native.TOOLS:
+            return getattr(self.operations, name)(**args)
+        if name == "search_files":
+            return self.search_files(**args)
+        if name == "list_calendars":
+            return {
+                "calendars": ["default", *self.policy.get("calendars", {})],
+                "selected_only": True,
+                "connected": bool(self.calendar_id()),
+            }
+        if name == "search_events":
+            query = field(args["query"], 160).casefold()
+            result = self.calendar(
+                args["start"],
+                args["end"],
+                50,
+                args.get("calendar", "default"),
+                args.get("offset", 0),
+            )
+            result["items"] = [
+                r for r in result["items"] if query in r["title"].casefold()
+            ]
+            return result
+        if name == "find_duplicate_contacts":
+            groups = {}
+            for row in self.client.list_contact_emails():
+                email = row["email"].strip().casefold()
+                if email:
+                    groups.setdefault(email, set()).add(row["contact_id"])
+            duplicates = [(email, ids) for email, ids in groups.items() if len(ids) > 1]
+            return {
+                "items": [
+                    {
+                        "email": text(email),
+                        "contacts": [
+                            self.handle("contacts", ident) for ident in sorted(ids)[:50]
+                        ],
+                        "count": len(ids),
+                    }
+                    for email, ids in duplicates[:50]
+                ],
+                "more": len(duplicates) > 50,
+            }
         if name == "list_folders":
             rows = self.client.api.get("/mail/v4/messages/count")["Counts"]
             counts = {
@@ -373,8 +540,8 @@ class Reader:
             }
             return {
                 "folders": [
-                    {"folder": folder, "counts": counts.get(lite.LABELS[folder], {})}
-                    for folder in self.policy.get("folders", ["INBOX"])
+                    {"folder": folder, "counts": counts.get(label, {})}
+                    for folder, label in self.labels().items()
                 ]
             }
         if name == "read_attachment":
@@ -423,7 +590,7 @@ class Reader:
         if name == "create_event":
             start, end = times(args)
             result = self.client.create_event(
-                self.calendar_id(),
+                self.calendar_id(args.get("calendar", "default")),
                 summary=field(args["title"]),
                 start=start,
                 end=end,
@@ -447,31 +614,51 @@ class Reader:
                 "base64": base64.b64encode(data).decode(),
                 "sha256": hashlib.sha256(data).hexdigest(),
             }
-        if name in ("upload_file", "save_attachment", "create_folder"):
-            path = filename(args["name" if name == "create_folder" else "path"])
+        if name == "upload_file":
+            encoded = args.get("content_base64")
+            raw = args.get("content")
+            if (raw is None) == (encoded is None):
+                raise ValueError()
+            data = (
+                base64.b64decode(encoded, validate=True)
+                if encoded is not None
+                else raw.encode()
+            )
+            if not 0 < len(data) <= MAX_BYTES:
+                raise ValueError()
+            mime = "text/plain" if raw is not None else "application/octet-stream"
+            if args.get("etag"):
+                if not lite.enabled(self.policy, "snapshot_file"):
+                    raise PermissionError()
+                return self.operations.replace_file(
+                    args["path"], args["etag"], data, mime
+                )
+            root, leaf = self.operations.destination(args["path"])
+            self.client.drive().upload(root, leaf, data, mime)
+            return {"created": True}
+        if name in ("save_attachment", "create_folder", "copy_file"):
+            folder, path = self.split_path(
+                args["name" if name == "create_folder" else "path"]
+            )
             if any(
-                r["name"].casefold() == path.casefold() for r in self.drive_entries()
+                r["name"].casefold() == path.casefold()
+                for r in self.drive_entries(folder)
             ):
                 raise ValueError()
-            root = self.policy["drive_root"]
+            root = self.drive_folder(folder)
             if name == "create_folder":
                 self.client.drive().create_folder(root, path)
             else:
-                data = (
-                    self.attachment(args)[2]
-                    if name == "save_attachment"
-                    else args["content"].encode()
-                )
+                mime = "application/octet-stream"
+                if name == "save_attachment":
+                    data = self.attachment(args)[2]
+                elif name == "copy_file":
+                    _, _, data = self.download(args["source"])
+                    if hashlib.sha256(data).hexdigest() != args["sha256"]:
+                        raise ValueError()
                 if not 0 < len(data) <= MAX_BYTES:
                     raise ValueError()
-                self.client.drive().upload(
-                    root,
-                    path,
-                    data,
-                    "application/octet-stream"
-                    if name == "save_attachment"
-                    else "text/plain",
-                )
+                self.client.drive().upload(root, path, data, mime)
             return {"created": True}
         raise ValueError()
 
@@ -485,11 +672,14 @@ class Reader:
             if service not in self.policy["services"]:
                 raise ValueError()
             if service == "calendar":
-                self.calendar_id()
+                for alias in ["default", *self.policy.get("calendars", {})]:
+                    self.calendar_id(alias)
             elif service == "contacts":
                 self.client.list_contact_emails()
             elif service == "drive":
                 self.drive_entries()
+                for alias in self.policy.get("shares", {}):
+                    self.operations.shared_rows(alias)
             else:
                 raise ValueError()
             return {"ok": True}
@@ -517,22 +707,77 @@ class Reader:
             raise ValueError()
         return operations[name](**args)
 
-    def mail(self, folder, limit, unread, query=""):
+    def mail(
+        self,
+        folder,
+        limit,
+        unread,
+        query="",
+        after_id="",
+        page=0,
+        offset=0,
+        full_text=False,
+    ):
+        label = self.label(folder)
+        if type(unread) is not bool:
+            raise ValueError()
+        content = lite.enabled(self.policy, "read_email")
+        if type(full_text) is not bool or (
+            full_text and (not content or not query or unread)
+        ):
+            raise ValueError()
         if (
-            folder not in self.policy.get("folders", ["INBOX"])
-            or type(unread) is not bool
+            type(page) is not int
+            or not 0 <= page <= 1000
+            or not 0 <= offset < 100
+            or ((page or after_id or offset) and not content)
+            or (after_id and (query or page or unread or offset))
         ):
             raise ValueError()
         rows = self.client.list_messages(
-            label=folder.lower(), unread_only=unread, limit=100
+            label=folder.lower() if folder in lite.LABELS else label,
+            unread_only=unread,
+            limit=100,
+            page=page,
         )
+        result = {
+            "recent_only": True,
+            "page": page,
+            "more_pages": len(rows) == 100 and content and not after_id,
+        }
+        if content and not query and not page and not unread:
+            # Include filtered arrivals in the scan boundary without exposing their IDs.
+            scope = ("arrival", folder)
+            head = (
+                self.handle(scope, rows[0].id) if rows else self.handle(scope, "EMPTY")
+            )
+            if after_id:
+                actual_scope, anchor = self.lookup[after_id]
+                if actual_scope not in (scope, folder):
+                    raise PermissionError()
+                index = next(
+                    (i for i, row in enumerate(rows) if row.id == anchor), None
+                )
+                if index is None:
+                    if anchor != "EMPTY" or actual_scope != scope or len(rows) == 100:
+                        raise ValueError()
+                    index = len(rows)
+                rows = rows[:index][::-1]
+            result["cursor"] = head
         messages = []
-        for row in rows:
-            if not self.allowed(row, folder) or (unread and not row.unread):
+        for position, row in enumerate(rows[offset:], offset):
+            if full_text and position >= offset + 10:
+                result["next_offset"] = position
+                break
+            if not self.allowed(row, folder, label) or (unread and not row.unread):
                 continue
             sender = row.sender.address.casefold()
             if query.casefold() not in (sender + " " + row.subject).casefold():
-                continue
+                if not full_text:
+                    continue
+                opened = self.message(folder, self.handle(folder, row.id), decrypt=True)
+                if query.casefold() not in opened.text.casefold():
+                    continue
             messages.append(
                 {
                     "From": text(row.sender.address),
@@ -552,24 +797,44 @@ class Reader:
             }:
                 messages[-1]["message_id"] = self.handle(folder, row.id)
             if len(messages) == limit:
+                if not after_id and content and position + 1 < len(rows):
+                    result["next_offset"] = position + 1
+                if after_id and position + 1 < len(rows):
+                    result["cursor"] = messages[-1]["message_id"]
+                    result["more_new"] = True
                 break
-        return {"messages": messages, "recent_only": True}
+        return dict(result, messages=messages)
 
-    def calendar_id(self):
-        selected = self.policy["calendar_id"]
+    def event_ref(self, token):
+        scope, ident = self.lookup[token]
+        if not isinstance(scope, tuple) or len(scope) != 3 or scope[0] != "calendar":
+            raise PermissionError()
+        if self.calendar_id(scope[1]) != scope[2]:
+            raise PermissionError()
+        return scope[2], ident
+
+    def calendar_id(self, alias="default"):
+        selected = (
+            self.policy["calendar_id"]
+            if alias == "default"
+            else self.policy["calendars"][alias]
+        )
         if not re.fullmatch(r"[A-Za-z0-9_=-]{1,512}", selected) or not any(
             row["ID"] == selected for row in self.client.list_calendars()
         ):
             raise ValueError()
         return selected
 
-    def calendar(self, start, end, limit):
+    def calendar(self, start, end, limit, calendar="default", offset=0):
         lo, hi = window(start), window(end)
         if not 0 < hi - lo <= 31 * 86400:
             raise ValueError()
+        if type(offset) is not int or not 0 <= offset <= 10000:
+            raise ValueError()
+        selected = self.calendar_id(calendar)
         rows = self.client.list_events(
-            self.calendar_id(), start=lo, end=hi, limit=limit + 1
-        )
+            selected, start=lo, end=hi, limit=offset + limit + 1
+        )[offset:]
         return {
             "items": [
                 {
@@ -578,7 +843,11 @@ class Reader:
                     "end_epoch": int(e.end),
                     "all_day": bool(e.full_day),
                     **(
-                        {"event_id": self.handle("calendar", e.id)}
+                        {
+                            "event_id": self.handle(
+                                ("calendar", calendar, selected), e.id
+                            )
+                        }
                         if lite.enabled(self.policy, "get_event")
                         else {}
                     ),
@@ -608,21 +877,50 @@ class Reader:
             limit,
         )
 
-    def drive_entries(self):
-        return self.client.drive().list_folder(safe_root(self.policy["drive_root"]))
+    def drive_entries(self, folder=""):
+        path = self.drive_folder(folder)
+        return self.client.drive().list_folder(path)
+
+    def search_files(self, query, folder="", max_folders=10):
+        query = field(query, 160).casefold()
+        if type(max_folders) is not int or not 1 <= max_folders <= 50:
+            raise ValueError()
+        queue, matches = [folder], []
+        truncated = False
+        for i in range(max_folders):
+            if not queue:
+                break
+            current = queue.pop(0)
+            for row in self.drive_entries(current):
+                name = filename(row["name"])
+                path = safe_root(current + "/" + name if current else name)
+                if row["type"] == "folder":
+                    if i + len(queue) + 1 < max_folders:
+                        queue.append(path)
+                    else:
+                        truncated = True
+                if query in name.casefold():
+                    if len(matches) == 100:
+                        return {"items": matches, "truncated": True}
+                    matches.append(
+                        {
+                            "path": path,
+                            "collection": row["type"] == "folder",
+                            **self.file_handle(row, current),
+                        }
+                    )
+        return {"items": matches, "truncated": truncated}
 
     def drive(self, limit, folder="", offset=0, query=""):
-        if folder != "":
-            raise ValueError()
         return page(
             (
                 {
                     "name": text(r["name"]),
                     "collection": r["type"] == "folder",
                     "bytes": int(r["size"]),
-                    **self.file_handle(r),
+                    **self.file_handle(r, folder),
                 }
-                for r in self.drive_entries()
+                for r in self.drive_entries(folder)
                 if query.casefold() in r["name"].casefold()
             ),
             offset,
@@ -637,6 +935,21 @@ def restrict_transport(http, grants=()):
 
     allowed = [("POST", "auth/v4/refresh")]
     ident = "[A-Za-z0-9_=-]{1,512}"
+    if "empty_trash" in grants or "empty_spam" in grants:
+        allowed.append(("PUT", "mail/v4/messages/delete"))
+    if "rsvp" in grants:
+        allowed.append(("PUT", f"calendar/v1/{ident}/events/{ident}/attendees/{ident}"))
+    if "groups" in grants:
+        allowed.append(("PUT", "contacts/v4/contacts/emails/(label|unlabel)"))
+    if "tree_write" in grants:
+        allowed.extend(
+            [
+                ("PUT", f"drive/shares/{ident}/links/{ident}/move"),
+                ("POST", f"drive/shares/{ident}/folders/{ident}/delete_multiple"),
+            ]
+        )
+    if "folders" in grants or "groups" in grants:
+        allowed.extend([("POST", "core/v4/labels"), ("PUT", f"core/v4/labels/{ident}")])
     if "organize" in grants:
         allowed.append(("PUT", "mail/v4/messages/(read|unread|label|unlabel)"))
     if "draft" in grants or "send" in grants:
@@ -675,6 +988,13 @@ def restrict_transport(http, grants=()):
             )
         ):
             raise PermissionError()
+        if url == base + "mail/v4/messages/delete":
+            payload = kwargs.get("json") or {}
+            required = {"3": "empty_trash", "4": "empty_spam"}.get(
+                payload.get("CurrentLabelID")
+            )
+            if method != "PUT" or required not in grants or not payload.get("IDs"):
+                raise PermissionError()
         kwargs["allow_redirects"] = False
         response = original(method, url, **kwargs)
         if 300 <= response.status_code < 400:
@@ -711,7 +1031,7 @@ def open_client(grants=()):
     path = session_path()
     info = path.lstat()
     if (
-        __version__ != "0.4.0+jpthor.2"
+        __version__ != "0.4.0+jpthor.3"
         or not path.is_file()
         or path.is_symlink()
         or info.st_mode & 0o077
@@ -767,11 +1087,30 @@ class Server(socketserver.UnixStreamServer):
         pass  # Never log session, provider errors or private request data.
 
 
+def account_id(client):
+    ident = client.api.get("/core/v4/users")["User"]["ID"]
+    if not isinstance(ident, str) or not ident:
+        raise ValueError()
+    return ident
+
+
+def check_account(client, policy):
+    if "user_id" in policy:
+        if account_id(client) != policy["user_id"]:
+            raise PermissionError()
+    elif client.api.session.uid != policy["account"]:
+        raise PermissionError()
+
+
 def main():
     os.umask(0o077)
     logging.disable(logging.CRITICAL)
     if os.geteuid() == 0 or Path.cwd().stat().st_mode & 0o077:
         raise PermissionError()
+    if sys.argv[1:] == ["--unlock"]:
+        # A read-only decrypt warms the GPG agent. Never refresh the session here.
+        open_client()
+        return
     with open("protonlite.lock", "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if len(sys.argv) == 3 and sys.argv[1] == "--protect":
@@ -783,7 +1122,14 @@ def main():
             print(
                 json.dumps(
                     {
-                        "account": client.api.session.uid,
+                        "user_id": account_id(client),
+                        "senders": [
+                            a["Email"]
+                            for a in client.addresses()
+                            if a.get("Status") == 1
+                            and a.get("Send") == 1
+                            and a.get("Keys")
+                        ],
                         "calendars": [
                             {"id": c["ID"], "name": text(c.get("Name") or c["ID"])}
                             for c in rows
@@ -794,8 +1140,7 @@ def main():
             return
         policy = json.loads(POLICY.read_text())
         client = open_client(policy.get("grants", []))
-        if client.api.session.uid != policy["account"]:
-            raise ValueError()
+        check_account(client, policy)
         lite.SOCKET.unlink(missing_ok=True)
         with Server(str(lite.SOCKET), Handler) as server:
             signal.signal(signal.SIGALRM, expired)

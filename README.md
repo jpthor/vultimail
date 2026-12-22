@@ -1,14 +1,27 @@
-# VultiMail private mail setup
+# VultiMail
 
-Use [ProtonLite read-write mode](PROTONLITE.md) to test Mail, Calendar, Contacts and Drive with one owner session. Hybrid mode keeps all existing tools alongside ProtonLite. SimpleLogin has separate authorization.
+Connect a local agent to Proton Mail, Calendar, Contacts and Drive through one owner session and one MCP command. SimpleLogin has a separate authorization in the same wizard.
 
-For Mail, Calendar, Contacts, Drive and SimpleLogin through one MCP connection, use the [full suite installer and owner wizard](SUITE.md#full-suite-installation).
+## Quick start
 
-For the bot integration on Ubuntu, Debian or a Grok Bot computer, see the [VultiMail connector installation and verification guide](CONNECTOR.md).
+Use a trusted owner account with sudo and a separate unprivileged bot account on Ubuntu 22.04+ or Debian 12+. From the extracted directory run
 
-For calendar, contacts, files, mail actions and email verification alerts, see [suite setup](SUITE.md).
+    sudo ./install.sh
+    vultimail-login
 
-Use one personal Proton mailbox with a custom domain you control. For agent access, use the [local CLI setup](CONNECTOR.md#connect-bridge). Only the owner signs in through the Bridge CLI. Agents must never use a Proton sign-in page. The domain administration steps below are for the owner. No computer at home needs to stay online. Proton controls live mail service. Domain ownership lets you move future delivery elsewhere, but does not give you access to stored mail during an outage.
+Enter the bot's Linux username when prompted. The owner privately sets up encrypted storage, signs in and chooses services. **The default wizard grants read-write access, including sending and deletion.** Use a dedicated test account. For metadata only, use `vultimail-setup --protonlite` in place of the login command.
+
+Restart the bot to pick up group membership. Run `vultimail-status` as the bot, then configure its MCP command as `/usr/local/bin/vultimail-mcp` without arguments or credentials.
+
+- [Install and check the connector](CONNECTOR.md)
+- [Native operations, limitations and recovery](PROTONLITE.md)
+- [Existing Bridge and DAV installations](SUITE.md)
+
+The bundled ProtonLite fork uses unofficial APIs. Existing configurations stay active on upgrade until the owner switches them. Native operation requires the local owner service to be running.
+
+## Optional custom domain
+
+Domain ownership lets you move future delivery between providers. It cannot restore access to stored mail during an outage. The domain administration steps below are for the owner.
 
 ## Before switching
 

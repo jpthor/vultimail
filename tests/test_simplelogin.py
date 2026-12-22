@@ -158,7 +158,7 @@ class SimpleLoginTests(unittest.TestCase):
             process.return_value.returncode = 1
             owner.main()
             run.assert_called_once_with("tmux", "-L", "vultimail", "new-session", "-d",
-                                        "-s", "bridge", "/usr/local/bin/vultimail-login")
+                                        "-s", "bridge", "/usr/local/bin/vultimail-login", "--bridge")
             start.assert_called_once_with(names=["carbonate", "drive", "simplelogin"])
 
     def test_saved_simplelogin_setup_keeps_key_out_of_worker(self):
