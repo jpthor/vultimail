@@ -1,4 +1,4 @@
-"""Single-use owner-approved credential enrollment. The trigger never handles secrets."""
+"""Single-use owner-approved credential enrollment. Optional bot-side sources use a private socket."""
 
 import asyncio
 import grp
@@ -393,6 +393,8 @@ def service_recipient():
     marker = owner.STATE / "protonlite-recipient"
     if marker.exists():
         return marker.read_text()
+    # Batch GnuPG may not create its home on a fresh service account.
+    (Path.home() / ".gnupg").mkdir(mode=0o700, exist_ok=True)
     status = subprocess.check_output(
         [
             "gpg",

@@ -153,3 +153,14 @@ for line in sys.stdin:
             (Path(tmp) / "protonlite-recipient").write_text("C" * 40)
             self.assertEqual(e.service_recipient(), "C" * 40)
             run.assert_not_called()
+
+    def test_new_key_gets_private_gpg_home(self):
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(e.owner, "STATE", Path(tmp)),
+            patch.object(Path, "home", return_value=Path(tmp)),
+            patch.object(e.subprocess, "check_output") as run,
+        ):
+            run.return_value = "[GNUPG:] KEY_CREATED P " + "C" * 40
+            self.assertEqual(e.service_recipient(), "C" * 40)
+            self.assertEqual((Path(tmp) / ".gnupg").stat().st_mode & 0o777, 0o700)
