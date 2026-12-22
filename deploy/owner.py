@@ -337,7 +337,8 @@ def setup_lite(*, read_only=True):
         rows = details["calendars"]
         for index, row in enumerate(rows, 1):
             print(index, ascii(row["name"]))
-        choices = [int(v) for v in input("Calendar numbers separated by spaces (first is default): ").split()]
+        selection = input("Calendar numbers separated by spaces (first is default, * selects all for read-write): ").strip()
+        choices = list(range(1, len(rows)+1)) if selection == "*" and not read_only else [int(v) for v in selection.split()]
         if not choices or any(not 1 <= v <= len(rows) for v in choices) or len(set(choices)) != len(choices):
             raise ValueError()
         if read_only and len(choices)>1:
@@ -348,9 +349,10 @@ def setup_lite(*, read_only=True):
     if input("Include Contacts for the entire account? [y/N] ") == "y":
         local["services"].append("contacts")
     scope = "folder including descendants" if not read_only else "folder for direct listings"
-    folder = input(f"Drive {scope} (blank disables Drive): ").strip()
+    folder = input(f"Drive {scope} (/ for Drive root, blank disables Drive): ").strip()
     if folder:
-        relative(folder)
+        if folder != "/":
+            relative(folder)
         policy["drive_root"] = folder
         local["services"].append("drive")
     aliases = None

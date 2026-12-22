@@ -75,7 +75,9 @@ def validate_profile(cfg):
             raise ValueError()
     if not isinstance(cfg["drive"], str):
         raise ValueError()
-    if cfg["drive"]:
+    if "*" in cfg["calendars"] and (cfg["calendars"] != ["*"] or cfg["access"] != "read-write"):
+        raise ValueError()
+    if cfg["drive"] and cfg["drive"] != "/":
         relative(cfg["drive"])
     for address in cfg["senders"]:
         lite.address(address)
@@ -252,12 +254,16 @@ def scope(cfg, details, blocked):
         simplelogin="simplelogin" in cfg,
     )
     if cfg["calendars"]:
-        ids = []
-        for name in cfg["calendars"]:
-            (selected,) = [
-                row["id"] for row in details["calendars"] if row["name"] == name
-            ]
-            ids.append(selected)
+        rows = details["calendars"]
+        if cfg["calendars"] == ["*"]:
+            ids = [row["id"] for row in rows]
+        else:
+            ids = []
+            for name in cfg["calendars"]:
+                (selected,) = [row["id"] for row in rows if row["name"] == name]
+                ids.append(selected)
+        if not ids or len(set(ids)) != len(ids) or not all(ids):
+            raise ValueError()
         policy.update(
             calendar_id=ids[0],
             calendars={f"calendar-{i}": v for i, v in enumerate(ids[1:], 2)},
