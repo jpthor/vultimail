@@ -265,6 +265,16 @@ class Protocol(unittest.TestCase):
             400,
         )
 
+    def test_recurring_create(self):
+        result = self.client.put(
+            "/vulti/default/weekly.ics",
+            content=EVENT.replace("END:VEVENT", "RRULE:FREQ=WEEKLY\r\nEND:VEVENT"),
+            headers={"Content-Type": "text/calendar"},
+        )
+        self.assertEqual(result.status_code, 201)
+        args = next(a for n, a in self.calls if n == "save_event")
+        self.assertIn("RRULE:FREQ=WEEKLY", args["icalendar"])
+
     def test_phone_only_contact_survives_reload(self):
         r = self.client.put(
             "/vulti/contacts/new.vcf",
@@ -386,7 +396,14 @@ class Access(unittest.IsolatedAsyncioTestCase):
         )
         with self.assertRaises(PermissionError):
             await call("send_email", {})
-        caps["from_addresses"] = ["Owner@example.org"]
+        session.list_tools.return_value.tools.append(SimpleNamespace(name="check_contact_account"))
+        caps["from_addresses"] = ["different@example.org"]
+
+        async def respond(name, args):
+            result = caps if name == "capabilities" else {"matches": args["address"] == "owner@example.org"}
+            return SimpleNamespace(isError=False, structuredContent=result)
+
+        session.call_tool.side_effect = respond
         with self.assertRaises(PermissionError):
             await dav.checked(session, contacts_only=True, account="other@example.org")
         await dav.checked(session, contacts_only=True, account="owner@example.org")

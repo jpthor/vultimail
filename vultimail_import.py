@@ -115,7 +115,7 @@ def signature(card):
 def plan(call, cards):
     existing = set()
     for _, content in contact_inventory(call):
-        ids = re.findall(r"(?im)^UID:([^\r\n]+)", content)
+        ids = re.findall(r"(?im)^UID:([^\r\n]+)", re.sub(r"\r?\n[ \t]", "", content))
         if len(ids) != 1:
             raise ValueError("Unidentifiable contact")
         uid = ids[0]

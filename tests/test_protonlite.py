@@ -488,6 +488,22 @@ class Pilot(unittest.TestCase):
         )
         self.assertEqual(self.client.create_event.call_args.args, ("selected",))
         self.assertNotIn("attendees", self.client.create_event.call_args.kwargs)
+        self.call("create_event", title="Call", start="20261123T180000", end="20261123T190000",
+                  timezone="Australia/Sydney", rrule="FREQ=WEEKLY;BYDAY=MO")
+        args = self.client.create_event.call_args.kwargs
+        self.assertEqual(args["start"].tzinfo.key, "Australia/Sydney")
+        self.assertEqual(args["rrule"], "FREQ=WEEKLY;BYDAY=MO")
+
+    def test_account_alias(self):
+        self.expanded()
+        self.client.api.get.return_value = {"Addresses": [
+            {"Status": 1, "Email": "Alias@example.org", "Send": 0},
+            {"Status": 0, "Email": "disabled@example.org"},
+        ]}
+        for name in ("alias", "disabled", "unrelated"):
+            result = self.call("check_contact_account", address=name + "@example.org")
+            self.assertIs(result["matches"], name == "alias")
+        self.assertEqual(self.cfg["senders"], ["owner@example.org"])
 
     def test_reviewed_files_and_senders(self):
         self.expanded()
@@ -906,6 +922,7 @@ class SDKIntegration(unittest.TestCase):
                                 "search_contacts",
                                 "list_contact_records",
                                 "read_contact",
+                                "check_contact_account",
                                 "get_contact",
                                 "find_duplicate_contacts",
                             },
@@ -939,6 +956,14 @@ class SDKIntegration(unittest.TestCase):
                         self.assertEqual(record["contact_id"], index.structuredContent["items"][0]["contact_id"])
                         self.assertNotIn("private-contact", str(record))
                         self.assertIn("UID:fixture", record["content"])
+                        cards = set()
+                        for entry in index.structuredContent["items"]:
+                            read = await client.call_tool("read_contact", {"path": entry["contact_id"]})
+                            self.assertFalse(read.isError)
+                            self.assertIn("UID:proton-", read.structuredContent["content"])
+                            self.assertNotIn("private-contact", str(read))
+                            cards.add(read.structuredContent["content"])
+                        self.assertEqual(len(cards), 28)
 
                 asyncio.run(asyncio.wait_for(smoke(), timeout=30))
                 if shutil.which("gpg"):

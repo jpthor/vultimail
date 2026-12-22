@@ -81,12 +81,13 @@ def event_changes(item, previous):
         event = card.vevent
         if set(event.contents) & {
             "attendee",
-            "rrule",
             "rdate",
             "exdate",
             "recurrence-id",
         }:
-            raise ValueError("Use Proton for scheduling or recurrence")
+            raise ValueError("Use Proton for scheduling or exceptions")
+        if len(event.contents.get("rrule", [])) > (0 if previous else 1):
+            raise ValueError("Use Proton to edit recurring events")
         if any(
             len(event.contents.get(k, [])) != 1 for k in ("dtstart", "dtend", "uid")
         ):
@@ -628,6 +629,8 @@ async def checked(session, allow_delete=False, contacts_only=False, *, account=N
         allowed = {tool for tool in allowed if "contact" in tool}
         required = {grant for grant in GRANTS if grant.startswith("contact_")}
         services = ("contacts",)
+    if account is not None:
+        allowed = allowed | {"check_contact_account"}
     await session.initialize()
     names = {tool.name for tool in (await session.list_tools()).tools}
     if not {"capabilities", *allowed} <= names:
@@ -649,10 +652,10 @@ async def checked(session, allow_delete=False, contacts_only=False, *, account=N
         or any(caps["status"][s] != "connected" for s in services)
     ):
         raise PermissionError("DAV services unavailable")
-    if account is not None and account.casefold() not in {
-        address.casefold() for address in caps["from_addresses"]
-    }:
-        raise PermissionError("Requested address is not enrolled")
+    if account is not None:
+        result = await call("check_contact_account", {"address": account})
+        if result.get("matches") is not True:
+            raise PermissionError("Address is not active on the connected Proton account")
     return call
 
 
