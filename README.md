@@ -1,5 +1,7 @@
 # VultiMail
 
+**Already enrolled?** [Connect SimpleLogin from Vulti](HEADLESS.md#add-simplelogin-to-an-existing-installation) without entering the API key in a terminal or signing in to Proton again.
+
 Connect a local agent to Proton Mail, Calendar, Contacts and Drive through one owner session and one MCP command. SimpleLogin has a separate authorization in the same wizard.
 
 ## Agent-triggered setup

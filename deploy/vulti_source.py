@@ -10,8 +10,8 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
 
-def validate(source, profile):
-    required = {"command", "proton"}
+def validate(source, profile, *, aliases_only=False):
+    required = {"command"} if aliases_only else {"command", "proton"}
     if "simplelogin" in profile:
         required.add("simplelogin")
     if set(source) != required or not Path(source["command"]).is_absolute():
@@ -22,6 +22,8 @@ def validate(source, profile):
             not isinstance(s, str) or not s or s.strip() != s for s in ref.values()
         ):
             raise ValueError()
+    if aliases_only:
+        return
     if source["proton"]["username"] != profile["username"]:
         raise ValueError()
     if (

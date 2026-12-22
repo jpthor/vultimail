@@ -126,9 +126,21 @@ def validate_simplelogin(local):
         raise ValueError()
 
 
-def save_simplelogin(path, local, uid=None):
-    validate_simplelogin(local)
+def check_attachment(path, expected, uid):
+    """Compare the enrolled account and grants without returning root credentials."""
+    lite.validate(expected)
     cfg = json.loads(path.read_text())
+    if (expected["uid"] != uid or not expected.get("grants")
+            or cfg.get("backend") != "protonlite" or cfg.get("protonlite") != expected
+            or "simplelogin" in cfg):
+        raise ValueError("Expected the same read-write account without SimpleLogin.")
+    return cfg
+
+
+def save_simplelogin(path, local, uid=None, expected=None):
+    validate_simplelogin(local)
+    cfg = (check_attachment(path, expected, uid) if expected is not None
+           else json.loads(path.read_text()))
     if cfg.get("backend") != "protonlite" or cfg["protonlite"]["uid"] != uid or not cfg["protonlite"].get("grants"):
         raise ValueError("Use the configured read-write owner.")
     cfg["simplelogin"] = local
@@ -445,7 +457,13 @@ def main():
         elif action == ["--reset-lite"]:
             switch_config(reset_lite, CONFIG, uid)
         elif action == ["--save-simplelogin"]:
-            switch_config(save_simplelogin, CONFIG, json.load(sys.stdin), uid)
+            data = json.load(sys.stdin)
+            if isinstance(data, dict) and set(data) == {"expected", "attach"}:
+                check_attachment(CONFIG, data["expected"], uid)
+                if data["attach"] is not None:
+                    switch_config(save_simplelogin, CONFIG, data["attach"], uid, data["expected"])
+            else:
+                switch_config(save_simplelogin, CONFIG, data, uid)
         else:
             raise SystemExit("Use vultimail-login privately without sudo.")
         return
@@ -463,7 +481,8 @@ def main():
 
 def owner_action():
     private = all(os.isatty(fd) for fd in (0, 1, 2))
-    if sys.argv[1:] in (["--approve-headless","--service-key"], ["--approve-headless","--unlocked-key"]):
+    if sys.argv[1:] in (["--approve-headless","--service-key"], ["--approve-headless","--unlocked-key"],
+                        ["--approve-headless","--simplelogin"]):
         import enrollment
         enrollment.arm(headless=sys.argv[2])
         return

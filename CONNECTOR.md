@@ -1,5 +1,7 @@
 # VultiMail connector
 
+**Already enrolled?** [Connect SimpleLogin from Vulti](HEADLESS.md#add-simplelogin-to-an-existing-installation) without entering the API key in a terminal or signing in to Proton again.
+
 The bundled ProtonLite fork provides Mail, Calendar, Contacts and Drive through one owner session. The bot connects through a local MCP relay. A worker uses an authenticated Unix socket to reach the owner's service. The encrypted session stays with the owner.
 
 ## Before installing

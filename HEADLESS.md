@@ -9,6 +9,45 @@ This optional source works with the [Vulti v0.1.22 MCP interface](https://github
 - The administrator approves one profile for a 15-minute activation window. After activation, access persists for **all members of vultimail-clients**. The profile hashes and Linux peer UIDs must match before the connector starts Vulti.
 - Use this mode only if you trust the bot account with these credentials. The local credential process under `box` receives plaintext values from Vulti and sends them over the connected Unix socket to the owner process. The command reports status only. This does not protect secrets against other software controlling either account or unrestricted sudo. Use an independent owner-side source when the bot account must never receive secrets.
 
+## Add SimpleLogin to an existing installation
+
+Use this when ProtonLite already has read-write grants and the bot has a paired Vulti agent. This operation uses only the SimpleLogin record. It keeps the existing Proton login, GPG key, service grants and owner enrollment profile. It refuses metadata-only accounts and existing SimpleLogin credentials. For credential replacement use the owner's interactive `vultimail-setup --simplelogin` instead.
+
+1. Update the installed commands from the updated checkout as administrator with `sudo ./install.sh box --owner protonbridge`. Substitute the current bot and login owner. Skip this step if the updated commands and delegation are already installed. The installer restarts the connector.
+2. Store the **SimpleLogin API key** in the password field of its own shared Vulti entry. Keep credentials out of JSON, chat and shell arguments. Close any other Vulti MCP process using this pairing. The same bot-side trust requirements above apply.
+3. As the bot, save this profile as `~/.config/vultimail/simplelogin-agent.json` with mode 0600 in a 0700 directory. Use the exact shared record ID, site and username. Use `[]` for alias reads only. The example enables alias creation and toggling. Add `"forwarding"` or `"delete"` only with separate authorization.
+
+```json
+{
+  "bot": "box",
+  "simplelogin": ["write"],
+  "vulti": {
+    "command": "/home/box/vulti-agent/bin/vulti-agent",
+    "simplelogin": {
+      "id": "SIMPLELOGIN_RECORD_ID",
+      "site": "simplelogin.io",
+      "username": "owner@example.org"
+    }
+  }
+}
+```
+
+If the bot already has a full read-write `agent.json` containing both SimpleLogin settings, you can use that file instead. Leave `simplelogin-agent.json` absent and change the input filename below to `agent.json`. Only the bot name, Vulti command, SimpleLogin record and alias permissions are used for this approval.
+
+4. The administrator reviews the profile and approves one request for the current account. All members of `vultimail-clients` will have the approved alias access. Use a trusted copy of the reviewed profile as input.
+
+    ```sh
+    sudo /usr/local/bin/vultimail-arm --approve --simplelogin < /home/box/.config/vultimail/simplelogin-agent.json
+    ```
+
+5. Within 15 minutes the approved bot runs the following command once, without sudo. The owner handles any Vulti approval on their device.
+
+    ```sh
+    /usr/local/bin/vultimail-connect --simplelogin
+    ```
+
+6. Reconnect MCP clients after the listener restarts. Verify `vultimail-status` reports `SimpleLogin connected` and check `capabilities` with `{"check_services":true}`. On failure stop and have the administrator check the profile and account privately before approving another request. No reset or repeat Proton sign-in is needed to attach aliases.
+
 ## Prepare the profile
 
 Install the updated package as an administrator with `sudo ./install.sh box --owner protonbridge`. The bot must have a paired Vulti agent and Java available. Close any other Vulti MCP process using that pairing during setup. The owner must approve the exact login and services. Do not paste credentials or one-time codes into the profile.

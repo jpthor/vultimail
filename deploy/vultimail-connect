@@ -1,5 +1,8 @@
 #!/bin/sh
 # No TTY, secrets or service selections. One owner-authorized setup request.
 set -eu
-[ "$#" = 0 ] || { echo 'Usage: vultimail-connect' >&2; exit 2; }
-exec /opt/vultimail/venv/bin/python -I -B /opt/vultimail/enrollment.py --trigger </dev/null
+if [ "$#" -gt 0 ] && { [ "$#" != 1 ] || [ "$1" != --simplelogin ]; }; then
+  echo 'Usage: vultimail-connect [--simplelogin]' >&2
+  exit 2
+fi
+exec /opt/vultimail/venv/bin/python -I -B /opt/vultimail/enrollment.py --trigger "$@" </dev/null

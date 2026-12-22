@@ -1,5 +1,7 @@
 # Agent-triggered enrollment
 
+**Already enrolled?** [Connect SimpleLogin from Vulti](HEADLESS.md#add-simplelogin-to-an-existing-installation) without entering the API key in a terminal or signing in to Proton again.
+
 An owner can authorize a bot to complete first-time sign-in with one command. The bot never answers wizard prompts. No particular password manager is required. Interactive login remains available.
 
 For Vulti running under the bot account, see [headless setup](HEADLESS.md). This optional mode has a different trust boundary.

@@ -2,8 +2,8 @@
 # One administrator-approved headless profile on stdin. No sudoers entry for this command.
 set -eu
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
-[[ $EUID == 0 && $# == 2 && $1 == --approve && ( $2 == --service-key || $2 == --unlocked-key ) ]] ||
-  { echo 'Usage: sudo vultimail-arm --approve --service-key|--unlocked-key < profile.json' >&2; exit 2; }
+[[ $EUID == 0 && $# == 2 && $1 == --approve && ( $2 == --service-key || $2 == --unlocked-key || $2 == --simplelogin ) ]] ||
+  { echo 'Usage: sudo vultimail-arm --approve --service-key|--unlocked-key|--simplelogin < profile.json' >&2; exit 2; }
 uid=$(cat /opt/vultimail/delegated-owner)
 [[ $uid =~ ^[1-9][0-9]*$ ]] || exit 1
 account=$(getent passwd "$uid")
