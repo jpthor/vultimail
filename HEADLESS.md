@@ -13,7 +13,7 @@ This optional source works with the [Vulti v0.1.22 MCP interface](https://github
 
 Install the updated package as an administrator with `sudo ./install.sh box --owner protonbridge`. The bot must have a paired Vulti agent and Java available. Close any other Vulti MCP process using that pairing during setup. The owner must approve the exact login and services. Do not paste credentials or one-time codes into the profile.
 
-As `box`, save the following as `~/.config/vultimail/agent.json` with mode 0600 inside a private 0700 directory. Adjust the executable path and use the exact shared record ID, site and username. For Ask-first records the owner can find IDs using Vulti's filtered shared list. The example enables metadata only.
+As `box`, save the following as `~/.config/vultimail/agent.json` with mode 0600 inside a private 0700 directory. Adjust the executable path and use the exact shared record ID, site and username. For Ask-first records the owner can find IDs using Vulti's filtered shared list. The first example enables metadata only. For aliases, use the [SimpleLogin example](#one-shot-setup-with-simplelogin) instead.
 
 ```json
 {
@@ -40,6 +40,43 @@ For all current calendars and the entire Drive tree, set `"access": "read-write"
 
 See [service choices](ENROLLMENT.md#owner-preparation) before opting into read-write access, which includes sending and permanent deletion. To enable SimpleLogin, also specify the top-level `simplelogin` permissions array and a distinct `vulti.simplelogin` record with the same three fields as `vulti.proton`. That record's password field must hold a **SimpleLogin API key**. Omit both settings to disable aliases.
 
+## One-shot setup with SimpleLogin
+
+Choose this profile **before administrator approval**. It replaces the metadata example. The bot runs the same `vultimail-connect` once for both services. There is no interactive SimpleLogin prompt in this flow.
+
+**This grants Proton read-write access, including sending and permanent mail cleanup.** Metadata mode rejects SimpleLogin. This example leaves Calendar, Contacts and Drive off and enables alias creation, enable/disable and reverse aliases. For alias reads only, use `"simplelogin": []`. Forwarding changes and permanent alias deletion require separate `"forwarding"` and `"delete"` permissions.
+
+The owner prepares a separate shared Vulti entry with the SimpleLogin API key in its password field. Replace both record IDs, sites, usernames, sender and command path with the approved values. Keep secrets out of the JSON. Set `totp` according to the Proton account.
+
+```json
+{
+  "bot": "box",
+  "username": "owner@example.org",
+  "access": "read-write",
+  "senders": ["owner@example.org"],
+  "calendars": [],
+  "contacts": false,
+  "drive": "",
+  "totp": true,
+  "simplelogin": ["write"],
+  "vulti": {
+    "command": "/home/box/vulti-agent/bin/vulti-agent",
+    "proton": {
+      "id": "PROTON_RECORD_ID",
+      "site": "proton.me",
+      "username": "owner@example.org"
+    },
+    "simplelogin": {
+      "id": "SIMPLELOGIN_RECORD_ID",
+      "site": "simplelogin.io",
+      "username": "owner@example.org"
+    }
+  }
+}
+```
+
+For an [owner-side helper](ENROLLMENT.md#owner-preparation), omit the entire `vulti` object, retain the top-level permissions array and implement the `simplelogin-api-key` selector.
+
 ## Authorize and connect
 
 The administrator reviews the profile, including permissions, before running the next command. Approve only a trusted copy of the exact profile. The bot must not self-approve. Profile JSON is supplied on standard input. There is no new sudoers grant for this command.
@@ -52,6 +89,6 @@ After approval, Grok runs this once as `box`, without sudo or arguments.
 
     /usr/local/bin/vultimail-connect
 
-On success follow the [connector check](CONNECTOR.md#check-and-connect-the-bot). On refusal or failure stop. The owner should review the profile and Vulti approval status privately. An expired or failed activation needs fresh approval. Never forward credentials to chat.
+On success follow the [connector check](CONNECTOR.md#check-and-connect-the-bot). If aliases were requested, verify that `vultimail-status` prints `SimpleLogin connected`. A disabled service can still pass the overall check. On refusal or failure stop. The owner should review the profile and Vulti approval status privately. An expired or failed activation needs fresh approval. Never forward credentials to chat.
 
 If Proton requires a CAPTCHA, leave the connection running and follow the [private owner verification steps](ENROLLMENT.md#if-proton-requests-a-captcha). Repeat the private command for each new challenge, up to two per login. The bot cannot complete it.

@@ -4,7 +4,7 @@ Connect a local agent to Proton Mail, Calendar, Contacts and Drive through one o
 
 ## Agent-triggered setup
 
-For a bot with an existing Vulti MCP pairing and no owner terminal, use [headless setup](HEADLESS.md).
+For a bot with an existing Vulti MCP pairing and no owner terminal, use [headless setup](HEADLESS.md). **For SimpleLogin in the same one-shot enrollment**, use the [SimpleLogin profile](HEADLESS.md#one-shot-setup-with-simplelogin) before approval. The metadata-only example excludes aliases.
 
 An owner can authorize Grok or another local bot to complete the first login using any [local credential helper](ENROLLMENT.md). The bot runs `vultimail-connect` with no arguments. The owner controls the account, helper, GPG key and service permissions.
 
@@ -16,6 +16,8 @@ Use a trusted owner account with sudo and a separate unprivileged bot account on
     vultimail-login
 
 Enter the bot's Linux username when prompted. The owner privately sets up encrypted storage, signs in and chooses services. **The default wizard grants read-write access, including sending and deletion.** Use a dedicated test account. For metadata only, use `vultimail-setup --read-only` in place of the login command.
+
+For SimpleLogin during interactive setup, answer `y` at `Set up SimpleLogin now? [y/N]` and enter the separate API key privately. Enter skips it. On an existing read-write installation the owner can run `vultimail-setup --simplelogin` and reconnect MCP clients.
 
 Restart the bot to pick up group membership. Run `vultimail-status` as the bot, then configure its MCP command as `/usr/local/bin/vultimail-mcp` without arguments or credentials.
 
