@@ -75,7 +75,9 @@ def validate_profile(cfg):
             raise ValueError()
     if not isinstance(cfg["drive"], str):
         raise ValueError()
-    if "*" in cfg["calendars"] and (cfg["calendars"] != ["*"] or cfg["access"] != "read-write"):
+    if "*" in cfg["calendars"] and (
+        cfg["calendars"] != ["*"] or cfg["access"] != "read-write"
+    ):
         raise ValueError()
     if cfg["drive"] and cfg["drive"] != "/":
         relative(cfg["drive"])
@@ -197,7 +199,11 @@ async def credential(kind, expected):
             await proc.wait()
 
 
-async def authenticate(cfg, stage, helper):
+class EnrollmentDiagnostic(Exception):
+    """Only the enrollment adapter's sanitized traceback can cross the socket."""
+
+
+async def authenticate(cfg, stage, helper, notify=None):
     password = await credential("proton-password", helper)
     proc = await asyncio.create_subprocess_exec(
         str(owner.BASE / "lite-venv/bin/python"),
@@ -208,8 +214,9 @@ async def authenticate(cfg, stage, helper):
         cwd=stage,
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
+        stderr=asyncio.subprocess.PIPE,
     )
+    errors = asyncio.create_task(proc.stderr.read())
     try:
         proc.stdin.write(
             json.dumps(
@@ -219,6 +226,10 @@ async def authenticate(cfg, stage, helper):
         )
         await proc.stdin.drain()
         line = await proc.stdout.readline()
+        if line == b"CAPTCHA\n":
+            if notify:
+                notify(b"captcha\n")
+            line = await proc.stdout.readline()
         if line == b"TOTP\n" and cfg["totp"]:
             code = await credential("proton-totp", helper)
             if not code.isascii() or not code.isdecimal() or len(code) != 6:
@@ -227,17 +238,25 @@ async def authenticate(cfg, stage, helper):
             await proc.stdin.drain()
             line = await proc.stdout.readline()
         proc.stdin.close()
-        if await proc.wait():
-            raise ValueError()
-        return json.loads(line)
+        if not await proc.wait():
+            return json.loads(line)
+    except (BrokenPipeError, ConnectionResetError):
+        # An import failure may happen before the first credential write.
+        proc.stdin.close()
+        await proc.wait()
     finally:
         if proc.returncode is None:
             proc.kill()
             await proc.wait()
+        report = (await errors).decode("utf-8", "replace")
+    marker = "VultiMail enrollment diagnostic\n"
+    if report.startswith(marker) and len(report) <= 6100:
+        raise EnrollmentDiagnostic(report.removeprefix(marker).rstrip())
+    raise ValueError()
 
 
-async def login(cfg, stage, helper):
-    details = await authenticate(cfg, stage, helper)
+async def login(cfg, stage, helper, notify=None):
+    details = await authenticate(cfg, stage, helper, notify)
     key = (
         await credential("simplelogin-api-key", helper)
         if "simplelogin" in cfg
@@ -292,7 +311,7 @@ def scope(cfg, details, blocked):
     return local, policy
 
 
-def enrollment(cfg, fingerprint, blocked, helper):
+def enrollment(cfg, fingerprint, blocked, helper, notify=None):
     """Stage first enrollment only. Never replace an existing session or alias key."""
     target = owner.STATE / lite.session_name(fingerprint)
     alias_file = owner.STATE / "simplelogin.json"
@@ -305,7 +324,13 @@ def enrollment(cfg, fingerprint, blocked, helper):
     with tempfile.TemporaryDirectory(dir=owner.STATE) as temp:
         stage = Path(temp)
         owner.save(stage / "protonlite-recipient", fingerprint)
-        details, key = asyncio.run(asyncio.wait_for(login(cfg, stage, helper), 1500))
+        try:
+            details, key = asyncio.run(
+                asyncio.wait_for(login(cfg, stage, helper, notify), 1500)
+            )
+        finally:
+            # Also clean up after a killed verification subprocess.
+            (owner.STATE / "verification.sock").unlink(missing_ok=True)
         local, policy = scope(cfg, details, blocked)
         candidate = stage / target.name
         owner.run(
@@ -378,7 +403,10 @@ def serve(listener, cfg, fingerprint, blocked, uid, deadline, helper, inode):
                     SOCKET.unlink()
                     listener.close()
                     source = RemoteSource(conn) if helper is None else tuple(helper)
-                    enrollment(cfg, fingerprint, blocked, source)
+                    enrollment(cfg, fingerprint, blocked, source, conn.sendall)
+            except EnrollmentDiagnostic as exc:
+                conn.sendall(b"diagnostic " + json.dumps(str(exc)).encode() + b"\n")
+                return
             except BaseException:
                 conn.sendall(b"failed\n")
                 return
@@ -552,6 +580,22 @@ def arm(*, headless=None):
     print("Armed for one request. The bot can run vultimail-connect now.")
 
 
+def read_status(stream):
+    line = stream.readline(65537)
+    if line == b"captcha\n":
+        print(
+            "Proton CAPTCHA required. Leave this running. The login owner must run "
+            "vultimail-setup --verify privately within 10 minutes.",
+            file=sys.stderr,
+            flush=True,
+        )
+        line = stream.readline(65537)
+    if line.startswith(b"diagnostic ") and len(line) <= 65536:
+        print(json.loads(line[len(b"diagnostic ") :]), file=sys.stderr)
+        return b"failed\n"
+    return line
+
+
 async def offer(conn, cfg):
     """Client owns its source selection. Never run a command received from a socket."""
     import vulti_source
@@ -561,7 +605,7 @@ async def offer(conn, cfg):
     conn.sendall(b"source " + binding(cfg) + b"\n")
     conn.settimeout(1900)
     with conn.makefile("rb") as stream:
-        request = await asyncio.to_thread(stream.readline, 64)
+        request = await asyncio.to_thread(read_status, stream)
         if request != b"proton-password\n":
             raise PermissionError()
         async with vulti_source.open_source(cfg["vulti"]) as get:
@@ -576,7 +620,7 @@ async def offer(conn, cfg):
                     raise PermissionError()
                 secret = await get(selector)
                 conn.sendall(json.dumps(secret).encode() + b"\n")
-                request = await asyncio.to_thread(stream.readline, 64)
+                request = await asyncio.to_thread(read_status, stream)
             if request != b"connected\n":
                 raise PermissionError()
 
@@ -605,7 +649,7 @@ def trigger():
             conn.shutdown(socket.SHUT_WR)
             conn.settimeout(1900)
             with conn.makefile("rb") as stream:
-                if stream.readline(32) != b"connected\n":
+                if read_status(stream) != b"connected\n":
                     raise SystemExit(
                         "Enrollment did not complete. Stop and refer the owner to private setup."
                     )

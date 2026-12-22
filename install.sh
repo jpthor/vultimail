@@ -68,7 +68,7 @@ python3 -m venv "$base/lite-venv"
 # client from the verified SDK, keeping Proton session code out of the MCP venv.
 sdk=$("$base/lite-venv/bin/python" -I -c 'from pathlib import Path; import protonlite_provider as p; print(Path(p.__file__).parent)')
 
-install -m 0644 deploy/protonlite_service.py deploy/enrollment.py deploy/vulti_source.py deploy/PROTONLITE-NOTICES.md deploy/owner.py "$base/"
+install -m 0644 deploy/protonlite_service.py deploy/verification.py deploy/enrollment.py deploy/vulti_source.py deploy/PROTONLITE-NOTICES.md deploy/owner.py "$base/"
 install -m 0755 deploy/vultimail-{setup,adapters} /usr/local/bin/
 install -d /etc/systemd/user
 install -m 0644 deploy/vultimail-{simplelogin,protonlite}.service /etc/systemd/user/

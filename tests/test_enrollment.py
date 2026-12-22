@@ -209,7 +209,7 @@ print('{"user_id":"fixture"}')
         name = e.lite.session_name(fp)
         (self.root / "protonlite-recipient").write_text(fp)
 
-        async def fake_login(cfg, stage, helper):
+        async def fake_login(cfg, stage, helper, notify):
             (stage / name).write_text("synthetic")
             return self.details, None
 
