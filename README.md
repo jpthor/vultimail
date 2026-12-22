@@ -2,7 +2,11 @@
 
 Connect a local agent to Proton Mail, Calendar, Contacts and Drive through one owner session and one MCP command. SimpleLogin has a separate authorization in the same wizard.
 
-## Quick start
+## Agent-triggered setup
+
+An owner can authorize Grok or another local bot to complete the first login using any [local credential helper](ENROLLMENT.md). The bot runs `vultimail-connect` with no arguments. The owner controls the account, helper, GPG key and service permissions.
+
+## Interactive quick start
 
 Use a trusted owner account with sudo and a separate unprivileged bot account on Ubuntu 22.04+ or Debian 12+. From the extracted directory run
 

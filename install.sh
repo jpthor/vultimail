@@ -68,7 +68,7 @@ python3 -m venv "$base/lite-venv"
 # client from the verified SDK, keeping Proton session code out of the MCP venv.
 sdk=$("$base/lite-venv/bin/python" -I -c 'from pathlib import Path; import protonlite_provider as p; print(Path(p.__file__).parent)')
 
-install -m 0644 deploy/protonlite_service.py deploy/PROTONLITE-NOTICES.md deploy/owner.py "$base/"
+install -m 0644 deploy/protonlite_service.py deploy/enrollment.py deploy/PROTONLITE-NOTICES.md deploy/owner.py "$base/"
 install -m 0755 deploy/vultimail-{setup,adapters} /usr/local/bin/
 install -d /etc/systemd/user
 install -m 0644 deploy/vultimail-{simplelogin,protonlite}.service /etc/systemd/user/
@@ -80,7 +80,7 @@ install -d -m 0755 "$alias_pkg"
 install -m 0644 "$sdk"/{__init__,simplelogin}.py "$alias_pkg/"
 "$base/venv/bin/python" -I -c 'from protonlite_provider.simplelogin import API'
 install -m 0644 vultimail.py lite.py providers.py native.py suite.py simplelogin.py deploy/check.py "$base/"
-install -m 0755 deploy/vultimail-{mcp,ctl,login,status} /usr/local/bin/
+install -m 0755 deploy/vultimail-{mcp,ctl,login,status,connect} /usr/local/bin/
 "$base/venv/bin/python" -I -B -c 'import sys; sys.path.insert(0, "/opt/vultimail"); import vultimail'
 "$base/venv/bin/python" -I -B deploy/cutover.py
 if [[ $mode == systemd ]]; then
@@ -120,12 +120,13 @@ if [[ -n $owner ]]; then
   chmod 0644 "$marker"
   mv -f "$candidate" "$rules"
   trap - EXIT
-  echo "Native setup delegated to $owner. Run vultimail-login privately as $owner."
+  echo "Native setup delegated to $owner. For agent setup, $owner runs vultimail-setup --arm-agent after preparing the profile and credential helper."
+  echo "Once armed, $bot runs vultimail-connect with no arguments or sudo."
 fi
 usermod -aG vultimail-clients "$bot"
 echo "Restart the bot's login or service to pick up its new group."
 echo 'Agents use only local MCP. Never open a Proton login page or request credentials.'
-echo 'Run vultimail-login privately as the owner without sudo, then reconnect the MCP client.'
+echo 'For manual setup, run vultimail-login privately as the owner without sudo. Reconnect MCP after setup.'
 echo 'Use /usr/local/bin/vultimail-mcp with no arguments.'
 if [[ $mode == standalone ]]; then
   echo 'After reboot, start the listener with sudo vultimail-ctl start.'

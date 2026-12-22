@@ -91,10 +91,14 @@ def configure_simplelogin(*, attach=True):
             "forwarding": input("Allow changing forwarding destinations and defaults? [y/N] ") == "y",
             "delete": input("Allow permanent alias deletion? [y/N] ") == "y",
         }
+    return activate_aliases(adapter, attach=attach)
+
+
+def activate_aliases(adapter, *, attach):
     print("Checking SimpleLogin API access.")
     simplelogin.client(adapter["key"]).simplelogin_stats()
     prepare_socket(simplelogin.SOCKET.parent)
-    save(path, json.dumps(adapter))
+    save(STATE / "simplelogin.json", json.dumps(adapter))
     start(restart=True, names=("simplelogin",))
     local = {k: adapter[k] for k in ("token", "write", "forwarding", "delete")}
     for _ in range(30):
@@ -173,12 +177,16 @@ def reset_lite(path, uid):
     path.unlink()
 
 
-def stop_lite():
+def stop_service(name):
     if Path("/run/systemd/system").exists():
-        subprocess.run(["systemctl", "--user", "disable", "--now", "vultimail-protonlite.service"],
+        subprocess.run(["systemctl", "--user", "disable", "--now", f"vultimail-{name}.service"],
                        check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    subprocess.run(["tmux", "-L", "vultimail", "kill-session", "-t", "=vultimail-protonlite"],
+    subprocess.run(["tmux", "-L", "vultimail", "kill-session", "-t", f"=vultimail-{name}"],
                    check=False, stderr=subprocess.DEVNULL)
+
+
+def stop_lite():
+    stop_service("protonlite")
     # A worker from an earlier connection must not keep using the old session.
     import fcntl
     with (STATE / "protonlite.lock").open("a") as lock:
@@ -376,6 +384,11 @@ def setup_lite(*, read_only=True):
         if input("Set up SimpleLogin now? [y/N] ") == "y":
             aliases = configure_simplelogin(attach=False)
         policy["simplelogin"] = bool(aliases)
+    activate_account(local, policy, blocked, aliases)
+
+
+def activate_account(local, policy, blocked, aliases):
+    admin = ["sudo", "-n", "/usr/local/bin/vultimail-setup"]
     prepare_socket(lite.SOCKET.parent)
     save(STATE / "protonlite.json", json.dumps(policy))
     try:
@@ -390,6 +403,21 @@ def setup_lite(*, read_only=True):
         (STATE / "protonlite.json").unlink(missing_ok=True)
         raise
     print("ProtonLite configuration saved. Reconnect MCP and run vultimail-status as the bot.")
+
+
+def setup_lock():
+    import fcntl
+    STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if STATE.is_symlink() or STATE.stat().st_uid != os.getuid():
+        raise PermissionError()
+    STATE.chmod(0o700)
+    lock = (STATE / "setup.lock").open("a")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BaseException:
+        lock.close()
+        raise
+    return lock
 
 
 def main():
@@ -422,7 +450,21 @@ def main():
     groups = os.getgrouplist(pwd.getpwuid(os.getuid()).pw_name, os.getgid())
     if os.geteuid() == 0 or grp.getgrnam("vultimail-clients").gr_gid in groups:
         raise SystemExit("Use the separate trusted owner account without sudo.")
+    with setup_lock():
+        owner_action()
+
+
+def owner_action():
     private = all(os.isatty(fd) for fd in (0, 1, 2))
+    if private and sys.argv[1:] == ["--disarm-agent"]:
+        import enrollment
+        enrollment.disarm()
+        return
+    if private and sys.argv[1:] == ["--arm-agent"]:
+        import enrollment
+        os.environ["GPG_TTY"] = os.ttyname(0)
+        enrollment.arm()
+        return
     if private and sys.argv[1:] in ([], ["--login"]):
         login()
         return
@@ -455,7 +497,7 @@ def main():
         save(STATE / "protonlite.json", json.dumps(policy))
         print("SimpleLogin configured. Reconnect MCP clients.")
     else:
-        raise SystemExit("Run vultimail-setup [--start|--simplelogin|--read-only|--reset] in a private terminal.")
+        raise SystemExit("Run vultimail-setup [--arm-agent|--disarm-agent|--start|--simplelogin|--read-only|--reset] in a private terminal.")
 
 
 if __name__ == "__main__":

@@ -30,6 +30,12 @@ PYTEST
   test ! -e /etc/vultimail/config.json
   grep -q '@example.invalid' /etc/vultimail/retired-config.json
   vultimail-ctl status
+  runuser -u protonbridge -- /opt/vultimail/venv/bin/python -I -B - <tests/enroll_linux.py
+  if result=$(runuser -u box -- vultimail-connect 2>&1); then exit 1; fi
+  [[ $result == *"Enrollment did not complete"* && $result != *synthetic-private* ]]
+  if runuser -u box -- vultimail-connect; then exit 1; fi
+  [[ $(cat /home/protonbridge/.config/vultimail/calls) == invoked ]]
+  test ! -e /etc/vultimail/config.json
 fi
 python=/opt/vultimail/venv/bin/python
 # Use a copy accessible to the unprivileged test account on both runners.

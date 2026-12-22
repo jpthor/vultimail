@@ -1,0 +1,472 @@
+"""Single-use owner-approved credential enrollment. The trigger never handles secrets."""
+
+import asyncio
+import grp
+import json
+import logging
+import os
+from pathlib import Path
+import pwd
+import resource
+import secrets
+import socket
+import stat
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import lite
+import owner
+from suite import relative
+
+SOCKET = lite.SOCKET.with_name("enroll.sock")
+PROFILE = owner.STATE / "agent.json"
+HELPER = owner.STATE / "credential-helper"
+REQUEST = b"enroll\n"
+MARKER = owner.BASE / "delegated-owner"
+WINDOW = 900
+
+
+def profile(path):
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)) as f:
+        info = os.fstat(f.fileno())
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.getuid()
+            or stat.S_IMODE(info.st_mode) != 0o600
+        ):
+            raise PermissionError()
+        if info.st_size > 16384:
+            raise ValueError()
+        cfg = json.load(f)
+    required = {
+        "bot",
+        "username",
+        "access",
+        "calendars",
+        "contacts",
+        "drive",
+        "senders",
+        "totp",
+    }
+    if set(cfg) - {"simplelogin"} != required or cfg["access"] not in (
+        "metadata",
+        "read-write",
+    ):
+        raise ValueError()
+    for name in ("totp", "contacts"):
+        if type(cfg[name]) is not bool:
+            raise ValueError()
+    for name in ("calendars", "senders"):
+        values = cfg[name]
+        if (
+            not isinstance(values, list)
+            or len(values) != len(set(values))
+            or any(not isinstance(v, str) or not v.strip() for v in values)
+        ):
+            raise ValueError()
+    if not isinstance(cfg["drive"], str):
+        raise ValueError()
+    if cfg["drive"]:
+        relative(cfg["drive"])
+    for address in cfg["senders"]:
+        lite.address(address)
+    if cfg["access"] == "metadata":
+        if cfg["senders"] or "simplelogin" in cfg or len(cfg["calendars"]) > 1:
+            raise ValueError()
+    elif not cfg["senders"]:
+        raise ValueError()
+    if not isinstance(cfg["bot"], str) or not cfg["bot"]:
+        raise ValueError()
+    if not isinstance(cfg["username"], str) or not cfg["username"].strip():
+        raise ValueError()
+    if "simplelogin" in cfg:
+        perms = cfg["simplelogin"]
+        if not isinstance(perms, list) or set(perms) - {
+            "write",
+            "delete",
+            "forwarding",
+        }:
+            raise ValueError()
+    return cfg
+
+
+def bot_uid(cfg):
+    bot = pwd.getpwnam(cfg["bot"])
+    if (
+        bot.pw_uid in (0, os.getuid())
+        or bot.pw_name == "vultimail"
+        or (
+            grp.getgrnam("vultimail-clients").gr_gid
+            not in os.getgrouplist(bot.pw_name, bot.pw_gid)
+        )
+    ):
+        raise PermissionError()
+    return bot.pw_uid
+
+
+def helper_identity():
+    info = HELPER.lstat()
+    if (
+        not stat.S_ISREG(info.st_mode)
+        or info.st_uid != os.getuid()
+        or stat.S_IMODE(info.st_mode) != 0o700
+    ):
+        raise PermissionError()
+    return (info.st_dev, info.st_ino, info.st_ctime_ns)
+
+
+async def credential(kind, expected):
+    """One fixed selector in argv, one bounded secret on a private pipe."""
+    if (
+        kind not in {"proton-password", "proton-totp", "simplelogin-api-key"}
+        or helper_identity() != expected
+    ):
+        raise PermissionError()
+    proc = await asyncio.create_subprocess_exec(
+        str(HELPER),
+        kind,
+        cwd=owner.STATE,
+        stdin=subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        limit=8192,
+        start_new_session=True,
+    )
+    try:
+        line = await proc.stdout.readline()
+        if await proc.stdout.read(1) or await proc.wait():
+            raise ValueError()
+        value = line.removesuffix(b"\n").removesuffix(b"\r").decode()
+        if not value or any(c in value for c in "\x00\r\n"):
+            raise ValueError()
+        return value
+    finally:
+        if proc.returncode is None:
+            proc.kill()
+            await proc.wait()
+
+
+async def authenticate(cfg, stage, helper):
+    password = await credential("proton-password", helper)
+    proc = await asyncio.create_subprocess_exec(
+        str(owner.BASE / "lite-venv/bin/python"),
+        "-I",
+        "-B",
+        str(owner.BASE / "protonlite_service.py"),
+        "--enroll",
+        cwd=stage,
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        proc.stdin.write(
+            json.dumps(
+                [cfg["username"], password, bool(cfg["calendars"]), cfg["totp"]]
+            ).encode()
+            + b"\n"
+        )
+        await proc.stdin.drain()
+        line = await proc.stdout.readline()
+        if line == b"TOTP\n" and cfg["totp"]:
+            code = await credential("proton-totp", helper)
+            if not code.isascii() or not code.isdecimal() or len(code) != 6:
+                raise PermissionError()
+            proc.stdin.write(json.dumps(code).encode() + b"\n")
+            await proc.stdin.drain()
+            line = await proc.stdout.readline()
+        proc.stdin.close()
+        if await proc.wait():
+            raise ValueError()
+        return json.loads(line)
+    finally:
+        if proc.returncode is None:
+            proc.kill()
+            await proc.wait()
+
+
+async def login(cfg, stage, helper):
+    details = await authenticate(cfg, stage, helper)
+    key = (
+        await credential("simplelogin-api-key", helper)
+        if "simplelogin" in cfg
+        else None
+    )
+    return details, key
+
+
+def scope(cfg, details, blocked):
+    services = []
+    policy = dict(
+        user_id=details["user_id"],
+        blocked_senders=blocked,
+        simplelogin="simplelogin" in cfg,
+    )
+    if cfg["calendars"]:
+        ids = []
+        for name in cfg["calendars"]:
+            (selected,) = [
+                row["id"] for row in details["calendars"] if row["name"] == name
+            ]
+            ids.append(selected)
+        policy.update(
+            calendar_id=ids[0],
+            calendars={f"calendar-{i}": v for i, v in enumerate(ids[1:], 2)},
+        )
+        services.append("calendar")
+    if cfg["contacts"]:
+        services.append("contacts")
+    if cfg["drive"]:
+        services.append("drive")
+        policy.update(drive_root=cfg["drive"], shares={})
+    local = dict(uid=os.getuid(), token=secrets.token_hex(32), services=services)
+    if cfg["access"] == "read-write":
+        if not set(cfg["senders"]) <= set(details["senders"]):
+            raise PermissionError()
+        local.update(
+            folders=list(lite.LABELS),
+            senders=cfg["senders"],
+            grants=[
+                g
+                for g, (service, _) in lite.GRANTS.items()
+                if service in ["mail", *services] and g != "shares"
+            ],
+        )
+    lite.validate(local)
+    policy.update(local)
+    return local, policy
+
+
+def enrollment(cfg, fingerprint, blocked, helper):
+    """Stage first enrollment only. Never replace an existing session or alias key."""
+    target = owner.STATE / lite.session_name(fingerprint)
+    alias_file = owner.STATE / "simplelogin.json"
+    if (
+        (owner.STATE / "protonlite.json").exists()
+        or target.exists()
+        or ("simplelogin" in cfg and alias_file.exists())
+    ):
+        raise PermissionError()
+    with tempfile.TemporaryDirectory(dir=owner.STATE) as temp:
+        stage = Path(temp)
+        owner.save(stage / "protonlite-recipient", fingerprint)
+        details, key = asyncio.run(asyncio.wait_for(login(cfg, stage, helper), 1500))
+        local, policy = scope(cfg, details, blocked)
+        candidate = stage / target.name
+        owner.run(
+            str(owner.BASE / "lite-venv/bin/python"),
+            "-I",
+            "-B",
+            str(owner.BASE / "protonlite_service.py"),
+            "--unlock",
+            cwd=stage,
+            timeout=65,
+        )
+        if (owner.STATE / "protonlite-recipient").read_text() != fingerprint:
+            raise PermissionError()
+        os.link(candidate, target)
+        try:
+            aliases = None
+            if key:
+                perms = cfg["simplelogin"]
+                adapter = dict(
+                    key=key,
+                    token=secrets.token_urlsafe(32),
+                    **{k: k in perms for k in ("write", "forwarding", "delete")},
+                )
+                aliases = owner.activate_aliases(adapter, attach=False)
+            owner.activate_account(local, policy, blocked, aliases)
+        except BaseException:
+            target.unlink(missing_ok=True)
+            if key:
+                owner.stop_service("simplelogin")
+                alias_file.unlink(missing_ok=True)
+            raise
+
+
+def peer(conn):
+    return struct.unpack(
+        "3i", conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+    )[1]
+
+
+def serve(listener, cfg, fingerprint, blocked, uid, deadline, helper, inode):
+
+    while time.monotonic() < deadline:
+        listener.settimeout(max(0.01, deadline - time.monotonic()))
+        with listener.accept()[0] as conn:
+            if peer(conn) != uid:
+                continue
+            conn.settimeout(3)
+            try:
+                with conn.makefile("rb") as stream:
+                    if stream.readline(32) != REQUEST or stream.read(1):
+                        continue
+            except OSError:
+                continue
+            if (
+                time.monotonic() >= deadline
+                or bot_uid(cfg) != uid
+                or not owner.delegated()
+            ):
+                return
+            try:
+                with owner.setup_lock():
+                    if SOCKET.stat().st_ino != inode or profile(PROFILE) != cfg:
+                        raise PermissionError()
+                    SOCKET.unlink()
+                    listener.close()
+                    enrollment(cfg, fingerprint, blocked, tuple(helper))
+            except BaseException:
+                conn.sendall(b"failed\n")
+                return
+            conn.sendall(b"connected\n")
+            return
+
+
+def disarm():
+    if not owner.delegated():
+        raise PermissionError()
+    if SOCKET.is_socket() and SOCKET.lstat().st_uid == os.getuid():
+        SOCKET.unlink()
+    print("Pending enrollment disarmed. Active account grants are unchanged.")
+
+
+def arm():
+    if not owner.delegated():
+        raise SystemExit("Install with --owner before arming unattended enrollment.")
+    owner.STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if SOCKET.exists():
+        raise SystemExit(
+            "Disarm the previous request with vultimail-setup --disarm-agent first."
+        )
+    cfg = profile(PROFILE)
+    uid = bot_uid(cfg)
+    owner.prepare_socket(SOCKET.parent)
+    helper = helper_identity()
+    blocked = json.loads(
+        subprocess.check_output(
+            ["sudo", "-n", "/usr/local/bin/vultimail-setup", "--policy"]
+        )
+    )
+    print(
+        "Review the exact one-time enrollment. Read-write includes sending and permanent deletion."
+    )
+    print("Credential helper:", HELPER)
+    print(
+        "Access applies to ALL members of vultimail-clients. Read-write enables all mail folders."
+    )
+    print(json.dumps(cfg, indent=2, ensure_ascii=True))
+    if (
+        input(
+            "Allow this bot to activate persistent access once within 15 minutes? [y/N] "
+        )
+        != "y"
+    ):
+        return
+    fingerprint = owner.recipient()
+    target = owner.STATE / lite.session_name(fingerprint)
+    if (
+        target.exists()
+        or (owner.STATE / "protonlite.json").exists()
+        or ("simplelogin" in cfg and (owner.STATE / "simplelogin.json").exists())
+    ):
+        raise SystemExit(
+            "Existing access or saved session. Use private vultimail-login."
+        )
+    # Warm the owner's GPG agent privately before the unattended request.
+    challenge = secrets.token_bytes(32)
+    encrypted = subprocess.check_output(
+        ["gpg", "--no-options", "--batch", "--recipient", fingerprint, "--encrypt"],
+        input=challenge,
+    )
+    if (
+        subprocess.check_output(
+            ["gpg", "--no-options", "--batch", "--decrypt"], input=encrypted
+        )
+        != challenge
+    ):
+        raise PermissionError()
+    owner.save(owner.STATE / "protonlite-recipient", fingerprint)
+    with socket.socket(socket.AF_UNIX) as listener:
+        listener.bind(str(SOCKET))
+        listener.listen(1)
+        os.chmod(SOCKET, 0o666)
+        data = [
+            cfg,
+            fingerprint,
+            blocked,
+            uid,
+            time.monotonic() + WINDOW,
+            helper,
+            SOCKET.stat().st_ino,
+        ]
+        child = subprocess.Popen(
+            [
+                sys.executable,
+                "-I",
+                "-B",
+                str(Path(__file__).resolve()),
+                "--listen",
+                str(listener.fileno()),
+            ],
+            pass_fds=(listener.fileno(),),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            cwd=owner.STATE,
+        )
+        child.stdin.write(json.dumps(data).encode())
+        child.stdin.close()
+    print("Armed for one request. The bot can run vultimail-connect now.")
+
+
+def trigger():
+    if os.getuid() == 0:
+        raise PermissionError()
+    uid = int(MARKER.read_text())
+    if uid in (0, os.getuid()):
+        raise PermissionError()
+    with socket.socket(socket.AF_UNIX) as conn:
+        conn.settimeout(3)
+        conn.connect(str(SOCKET))
+        if peer(conn) != uid:
+            raise PermissionError()
+        conn.sendall(REQUEST)
+        conn.shutdown(socket.SHUT_WR)
+        conn.settimeout(1900)
+        with conn.makefile("rb") as stream:
+            if stream.readline(32) != b"connected\n":
+                raise SystemExit(
+                    "Enrollment did not complete. Stop and refer the owner to private setup."
+                )
+    print("Connected. Run vultimail-status and discover tools through vultimail-mcp.")
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    logging.disable(logging.CRITICAL)
+    try:
+        if sys.argv[1:] == ["--trigger"]:
+            trigger()
+        elif len(sys.argv) == 3 and sys.argv[1] == "--listen":
+            with socket.socket(fileno=int(sys.argv[2])) as listener:
+                data = json.load(sys.stdin)
+                inode = data[-1]
+                try:
+                    serve(listener, *data)
+                finally:
+                    if SOCKET.exists() and SOCKET.stat().st_ino == inode:
+                        SOCKET.unlink()
+        else:
+            raise ValueError()
+    except Exception:
+        raise SystemExit(
+            "No approved setup available. Stop and ask the owner to check enrollment."
+        ) from None
