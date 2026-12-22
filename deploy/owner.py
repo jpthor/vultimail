@@ -452,6 +452,11 @@ def main():
     groups = os.getgrouplist(pwd.getpwuid(os.getuid()).pw_name, os.getgid())
     if os.geteuid() == 0 or grp.getgrnam("vultimail-clients").gr_gid in groups:
         raise SystemExit("Use the separate trusted owner account without sudo.")
+    # The enrollment process holds setup_lock while waiting for this response.
+    if sys.argv[1:] == ["--verify"] and delegated():
+        import verification
+        verification.confirm(STATE)
+        return
     with setup_lock():
         owner_action()
 

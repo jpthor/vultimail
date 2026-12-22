@@ -5,15 +5,14 @@ import hmac
 import json
 import logging
 import os
+import errno
+import re
 import signal
 import socketserver
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import lite
-from protonlite_provider import provider
-from protonlite_provider.provider import ProtonProvider
 
 POLICY = Path("protonlite.json")
 
@@ -22,7 +21,9 @@ def session_path():
     from protonlite import __version__
 
     if __version__ != "0.4.0+jpthor.5":
-        raise PermissionError()
+        raise PermissionError(
+            "Installed ProtonLite version does not match the service."
+        )
     return Path(lite.session_name(Path("protonlite-recipient").read_text()))
 
 
@@ -71,6 +72,7 @@ class Server(socketserver.UnixStreamServer):
 def enroll():
     """Owner subprocess. Only anonymous pipes carry login data."""
     from protonlite import ProtonMail
+    import verification
 
     def second_factor():
         print("TOTP", flush=True)
@@ -82,12 +84,15 @@ def enroll():
     username, password, calendars, allow_totp = json.loads(sys.stdin.readline())
     path = session_path()
     if path.exists():
-        raise PermissionError()
+        raise PermissionError("Session already exists.")
     client = ProtonMail.login(
         username,
         password.encode(),
         session_path=path,
         timeout=15,
+        verification_prompt=verification.prompt,
+        verification_method="captcha",
+        verification_rounds=1,
         totp_prompt=second_factor if allow_totp else None,
     )
     print(json.dumps(provider.identity(client, calendars=calendars)), flush=True)
@@ -97,7 +102,7 @@ def main():
     os.umask(0o077)
     logging.disable(logging.CRITICAL)
     if os.geteuid() == 0 or Path.cwd().stat().st_mode & 0o077:
-        raise PermissionError()
+        raise PermissionError("Use a non-root owner and a private working directory.")
     if sys.argv[1:] == ["--unlock"]:
         # A read-only decrypt warms the GPG agent. Never refresh the session here.
         provider.open_client(session_path())
@@ -128,8 +133,98 @@ def main():
             server.serve_forever()
 
 
-if __name__ == "__main__":
-    try:
+def safe_message(exc):
+    # SDK errors may embed arbitrary response bodies, tokens and subprocess arguments.
+    if isinstance(exc, ImportError):
+        name = exc.name or ""
+        if re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_.]{0,79}", name):
+            return f"Cannot import {name}."
+        return "Dependency import failed."
+    if isinstance(exc, OSError) and exc.errno in errno.errorcode:
+        return os.strerror(exc.errno)
+    if type(exc).__name__ in ("APIError", "VerificationRejected"):
+        status = getattr(exc, "status", None)
+        code = getattr(exc, "code", None)
+        if type(status) is int and 100 <= status <= 599:
+            detail = (
+                f", Proton code {code}"
+                if type(code) is int and 0 <= code < 100000
+                else ""
+            )
+            return f"HTTP {status}{detail}"
+    if (
+        len(exc.args) == 1
+        and isinstance(exc.args[0], str)
+        and exc.args[0]
+        in {
+            "Installed ProtonLite version does not match the service.",
+            "Session already exists.",
+            "Proton verification was not confirmed.",
+            "Proton verification expired.",
+            "Use a non-root owner and a private working directory.",
+            "Use a full GPG fingerprint.",
+            "Proton rejected the username or password.",
+            "the server proof did not match; aborting the login",
+            "Proton did not return a salt for the primary key",
+            "Proton returned no usable key for this account",
+        }
+    ):
+        return exc.args[0]
+    return {
+        "HumanVerificationRequired": "Proton requires human verification.",
+        "TwoFactorRequired": "Proton requires a supported second factor or rejected the code.",
+        "CalledProcessError": "A setup subprocess exited unsuccessfully.",
+        "TimeoutExpired": "A setup subprocess timed out.",
+        "SSLError": "TLS setup failed.",
+        "ConnectionError": "Connection failed.",
+        "ReadTimeout": "The server did not respond in time.",
+    }.get(type(exc).__name__, "Private exception message withheld.")
+
+
+def diagnostic(exc):
+    # No locals, source lines, full paths, exception repr or implicit contexts.
+    import traceback
+
+    lines = []
+    for _ in range(3):
+        lines.append("Traceback (most recent call last):")
+        for frame, number in list(traceback.walk_tb(exc.__traceback__))[-10:]:
+            code = frame.f_code
+            lines.append(
+                f"  {Path(code.co_filename).name[:60]}:{number} in {code.co_name[:60]}"
+            )
+        lines.append(f"{type(exc).__name__[:80]}: {safe_message(exc)}")
+        if exc.__cause__ is None:
+            break
+        exc = exc.__cause__
+        lines.append("Caused by")
+    return "\n".join(lines)[:6000]
+
+
+# Keep library warnings and unsolicited SDK stderr out of the diagnostic channel.
+report = None
+if __name__ == "__main__" and sys.argv[1:] == ["--enroll"]:
+    report = os.fdopen(os.dup(2), "w")
+    with open(os.devnull, "w") as sink:
+        os.dup2(sink.fileno(), 2)
+
+try:
+    import lite
+    from protonlite_provider import provider
+    from protonlite_provider.provider import ProtonProvider
+
+    if __name__ == "__main__":
         main()
-    except Exception:  # noqa: BLE001 - keep private startup errors out of logs
-        raise SystemExit("ProtonLite unavailable. Check private owner setup.") from None
+except Exception as exc:
+    if __name__ != "__main__":
+        raise
+    if report is not None:
+        print(
+            "VultiMail enrollment diagnostic",
+            diagnostic(exc),
+            sep="\n",
+            file=report,
+            flush=True,
+        )
+        raise SystemExit(1) from None
+    raise SystemExit("ProtonLite unavailable. Check private owner setup.") from None

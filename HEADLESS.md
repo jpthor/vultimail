@@ -4,7 +4,7 @@ This optional source works with the [Vulti v0.1.22 MCP interface](https://github
 
 ## What runs where
 
-- The bot account (`box`) runs its own paired `vulti-agent mcp` process. VultiMail selects exact shared entries. Ask-first and second-factor approvals still happen on the owner's devices. No interactive shell is required.
+- The bot account (`box`) runs its own paired `vulti-agent mcp` process. VultiMail selects exact shared entries. Ask-first and second-factor approvals still happen on the owner's devices. A Proton CAPTCHA requires a private owner terminal.
 - The login owner (`protonbridge`) runs the Proton SDK, stores the encrypted session and enforces the approved scope. It needs no executable or file access under `/home/box`.
 - The administrator approves one profile for a 15-minute activation window. After activation, access persists for **all members of vultimail-clients**. The profile hashes and Linux peer UIDs must match before the connector starts Vulti.
 - Use this mode only if you trust the bot account with these credentials. The local credential process under `box` receives plaintext values from Vulti and sends them over the connected Unix socket to the owner process. The command reports status only. This does not protect secrets against other software controlling either account or unrestricted sudo. Use an independent owner-side source when the bot account must never receive secrets.
@@ -53,3 +53,5 @@ After approval, Grok runs this once as `box`, without sudo or arguments.
     /usr/local/bin/vultimail-connect
 
 On success follow the [connector check](CONNECTOR.md#check-and-connect-the-bot). On refusal or failure stop. The owner should review the profile and Vulti approval status privately. An expired or failed activation needs fresh approval. Never forward credentials to chat.
+
+If Proton requires a CAPTCHA, leave the connection running and follow the [private owner verification steps](ENROLLMENT.md#if-proton-requests-a-captcha). This is the only time the CAPTCHA link is shown. The bot cannot complete it.
