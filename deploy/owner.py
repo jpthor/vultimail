@@ -30,6 +30,24 @@ def run(*args, **kwargs):
     subprocess.run(args, check=True, **kwargs)
 
 
+def delegated():
+    marker = BASE / "delegated-owner"
+    return marker.is_file() and marker.read_text().strip() == str(os.getuid())
+
+
+def authorize_setup():
+    if not delegated():
+        run("sudo", "-v")
+
+
+def prepare_socket(directory):
+    if delegated():
+        if directory.is_symlink() or not directory.is_dir() or directory.stat().st_uid != os.getuid():
+            raise SystemExit("Ask the administrator to check the delegated adapter directory.")
+        return
+    run("sudo", "install", "-d", "-m", "0711", "-o", str(os.getuid()), str(directory))
+
+
 def save(path, data):
     with tempfile.NamedTemporaryFile(dir=path.parent, mode="w", delete=False) as f:
         f.write(data)
@@ -135,8 +153,7 @@ def configure_simplelogin(*, attach=True):
         }
     print("Checking SimpleLogin API access.")
     simplelogin.client(adapter["key"]).simplelogin_stats()
-    run("sudo", "install", "-d", "-m", "0711", "-o", str(os.getuid()),
-        str(simplelogin.SOCKET.parent))
+    prepare_socket(simplelogin.SOCKET.parent)
     save(path, json.dumps(adapter))
     start(restart=True, names=("simplelogin",))
     local = {k: adapter[k] for k in ("token", "write", "forwarding", "delete")}
@@ -153,7 +170,7 @@ def configure_simplelogin(*, attach=True):
     simplelogin.call(local, "simplelogin_stats", {})
     if not attach:
         return local
-    run("sudo", "-v")
+    authorize_setup()
     run("sudo", "-n", "/usr/local/bin/vultimail-setup", "--save-simplelogin",
         input=json.dumps(local), text=True)
 
@@ -455,7 +472,7 @@ def setup_lite(mode="--protonlite"):
         print("Read-only access to recent INBOX headers. Other services are opt-in.")
     if input("Proceed with the owner session? [y/N] ") != "y":
         return
-    run("sudo", "-v")
+    authorize_setup()
     admin = ["sudo", "-n", "/usr/local/bin/vultimail-setup"]
     if mode == "--protonlite":
         blocked = json.loads(subprocess.check_output([*admin, "--lite-policy"]))
@@ -529,12 +546,12 @@ def setup_lite(mode="--protonlite"):
         if not has_aliases and input("Set up SimpleLogin now? [y/N] ") == "y":
             aliases = configure_simplelogin(attach=False)
         policy["simplelogin"] = bool(has_aliases or aliases)
-    run("sudo", "install", "-d", "-m", "0711", "-o", str(os.getuid()), str(lite.SOCKET.parent))
+    prepare_socket(lite.SOCKET.parent)
     save(STATE / "protonlite.json", json.dumps(policy))
     try:
         start(restart=True, names=("protonlite",))
         probe_lite(local)
-        run("sudo", "-v")
+        authorize_setup()
         payload = [local, blocked] if aliases is None else [local, blocked, aliases]
         run(*admin, "--activate-hybrid" if hybrid else "--activate-lite",
             input=json.dumps(payload), text=True)
@@ -547,6 +564,17 @@ def setup_lite(mode="--protonlite"):
 
 def main():
     os.umask(0o077)
+    if os.geteuid() == 0:
+        os.environ["PATH"] = "/usr/sbin:/usr/bin:/sbin:/bin"
+        os.chdir("/")
+        marker = BASE / "delegated-owner"
+        if marker.is_file() and os.environ.get("SUDO_UID") == marker.read_text().strip():
+            uid = int(os.environ["SUDO_UID"])
+            user = pwd.getpwuid(uid)
+            if grp.getgrnam("vultimail-clients").gr_gid in os.getgrouplist(user.pw_name, user.pw_gid):
+                raise SystemExit("The delegated owner cannot be a bot.")
+            if sys.argv[1:] == ["--save-simplelogin"] and json.loads(CONFIG.read_text()).get("backend") != "protonlite":
+                raise SystemExit("Delegated SimpleLogin setup requires an active native account.")
     if os.geteuid() == 0 and sys.argv[1:] == ["--rw-policy"]:
         current = json.loads(CONFIG.read_text()) if CONFIG.exists() else {}
         print(json.dumps([previous_policy(CONFIG), bool(current.get("simplelogin"))]))
@@ -583,7 +611,7 @@ def main():
         print("Restoring the previous backend may re-enable writes and disconnects MCP clients.")
         if input("Restore the saved configuration? [y/N] ") != "y":
             return
-        run("sudo", "-v")
+        authorize_setup()
         stop_lite()
         run("sudo", "-n", "/usr/local/bin/vultimail-setup", "--restore-lite")
         (STATE / "protonlite.json").unlink(missing_ok=True)
@@ -618,7 +646,7 @@ def main():
         policy = json.loads((STATE / "protonlite.json").read_text())
         if not policy.get("grants"):
             raise SystemExit("Restore the read-only pilot before changing SimpleLogin.")
-        run("sudo", "-v")
+        authorize_setup()
         configure_simplelogin()
         policy["simplelogin"] = True
         save(STATE / "protonlite.json", json.dumps(policy))

@@ -9,6 +9,8 @@ Follow the [host prerequisites](CONNECTOR.md#before-installing) and close MCP cl
     sudo ./install.sh
     vultimail-login
 
+For an installer running as the bot with a separate, non-admin login owner, follow the [Grok Bot upgrade instructions](CONNECTOR.md#grok-bot-upgrade-with-a-separate-login-owner).
+
 1. Enter the existing unprivileged bot account. Run the login wizard as the separate trusted owner, without sudo. Confirm read-write access. For the earlier metadata-only pilot use `vultimail-setup --protonlite` instead.
 2. Press Enter to create a GnuPG encryption key, or enter an existing trusted key's full fingerprint. Complete Proton sign-in privately. Keep the terminal, keyring, session files and verification codes away from agents.
 3. Select calendar numbers (first is `default`, others are `calendar-N`), the account's contacts, a Drive folder including descendants and sending addresses by number. Enter shared destinations as `alias=path` for existing dedicated shared folders outside that tree. Press Enter to finish. SimpleLogin uses its own API authorization. It can also be configured later with `vultimail-setup --simplelogin`.

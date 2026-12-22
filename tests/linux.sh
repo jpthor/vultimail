@@ -7,7 +7,28 @@ if [[ $1 == systemd ]]; then
   ./install-ubuntu.sh box
   systemctl is-active vultimail.socket
 else
-  ./install.sh box
+  useradd --create-home protonbridge
+  SUDO_USER=box ./install.sh box --owner protonbridge </dev/null
+  # No live provider. Check the exact delegated operations on a synthetic configuration.
+  setup=/usr/local/bin/vultimail-setup
+  delegated() { runuser -u protonbridge -- sudo -n "$setup" "$@"; }
+  [[ $(delegated --rw-policy) == '[[], false]' ]]
+  if runuser -u protonbridge -- sudo -n /usr/bin/true; then exit 1; fi
+  if runuser -u protonbridge -- sudo -n -l "$setup" --merge; then exit 1; fi
+  if runuser -u protonbridge -- sudo -n -l "$setup" --activate-lite extra; then exit 1; fi
+  [[ $(stat -c %U /var/lib/vultimail-protonlite) == protonbridge ]]
+  [[ $(stat -c %U /var/lib/vultimail-simplelogin) == protonbridge ]]
+  echo '{"folders":["INBOX"],"blocked_senders":["@example.invalid"]}' >/etc/vultimail/config.json
+  chmod 600 /etc/vultimail/config.json
+  python3 - <<'PYTEST' | delegated --activate-lite
+import json, pwd
+print(json.dumps([{"uid": pwd.getpwnam("protonbridge").pw_uid, "token": "a"*64,
+                   "services": []}, ["@example.invalid"]]))
+PYTEST
+  grep -q '"backend": "protonlite"' /etc/vultimail/config.json
+  delegated --restore-lite
+  grep -q '@example.invalid' /etc/vultimail/config.json
+  test ! -e /etc/vultimail/before-protonlite.json
   vultimail-ctl status
 fi
 python=/opt/vultimail/venv/bin/python

@@ -19,6 +19,18 @@ Enter the existing bot username or pass it directly with `sudo ./install.sh box`
 
 Choose an existing GPG key or press Enter to create one. Complete Proton sign-in and select services and senders. SimpleLogin can be connected during setup or later with `vultimail-setup --simplelogin`. See [native permissions and recovery](PROTONLITE.md). Continue to [check and connect the bot](#check-and-connect-the-bot).
 
+## Grok Bot upgrade with a separate login owner
+
+When an administrator installs from `box` and the trusted login account is `protonbridge` without general sudo, specify both existing accounts. Disconnect MCP clients for the listener restart. The installer accepts explicit names without an interactive prompt.
+
+    sudo ./install.sh box --owner protonbridge
+
+The installer keeps the current Bridge configuration active. The owner must have a private terminal, writable home and access to their own GPG keyring. In that private session as `protonbridge`, the owner runs `vultimail-login` without sudo. If no private terminal is available, stay on Bridge. Do not send login prompts or codes to the bot. Existing Bridge sessions cannot authenticate the native SDK.
+
+The opt-in flag prepares the two adapter socket directories and installs `/etc/sudoers.d/vultimail-owner` for the selected UID. It permits five exact passwordless setup commands to inspect sender policy, activate native access, update native alias settings and restore the previous configuration. This account can change which mailbox and grants the bot receives. Choose a trusted owner outside `vultimail-clients`. An unrestricted sudo-capable bot can still access owner files. Restrict the bot's administrative rights before relying on account isolation.
+
+Use the [bot check](#check-and-connect-the-bot) after the upgrade and again after activation. The owner can run `vultimail-setup --restore` privately to return to the previous configuration. To revoke delegation, an administrator should remove the sudoers file first and then `/opt/vultimail/delegated-owner`. Do this before reassigning the UID. Reinstalling without the flag preserves an existing delegation.
+
 ## Legacy installation
 
 Skip this section for native setup. Existing installations keep their active configuration until the owner switches it. See the [previous suite guide](SUITE.md) for Carbonate and rclone. For Bridge, verify its DEB following [Proton's instructions](https://proton.me/support/bridge-for-linux) and pass the verified file to the installer.

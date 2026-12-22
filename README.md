@@ -13,6 +13,7 @@ Enter the bot's Linux username when prompted. The owner privately sets up encryp
 
 Restart the bot to pick up group membership. Run `vultimail-status` as the bot, then configure its MCP command as `/usr/local/bin/vultimail-mcp` without arguments or credentials.
 
+- [Grok Bot upgrade with a separate login owner](CONNECTOR.md#grok-bot-upgrade-with-a-separate-login-owner)
 - [Install and check the connector](CONNECTOR.md)
 - [Native operations, limitations and recovery](PROTONLITE.md)
 - [Existing Bridge and DAV installations](SUITE.md)

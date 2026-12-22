@@ -2,8 +2,15 @@
 set -euo pipefail
 full=no
 args=()
-for arg in "$@"; do
+owner=
+while (( $# )); do
+  arg=$1
+  shift
   case "$arg" in
+    --owner)
+      [[ -z $owner && -n ${1:-} ]] || { echo 'Specify --owner OWNER_LINUX_USER once.' >&2; exit 1; }
+      owner=$1
+      shift ;;
     --full) full=yes ;;
     --protonlite) : ;;  # Compatibility with the optional installer
     *) args+=("$arg") ;;
@@ -11,7 +18,8 @@ for arg in "$@"; do
 done
 set -- "${args[@]}"
 if [[ $# -gt 2 || ${1:-} == --help ]]; then
-  echo 'Usage: sudo ./install.sh [BOT_LINUX_USER] [--full] [verified-protonmail-bridge.deb]'
+  echo 'Usage: sudo ./install.sh [BOT_LINUX_USER] [--owner OWNER_LINUX_USER] [--full] [verified-protonmail-bridge.deb]'
+  echo 'Use --owner to delegate native setup and rollback to a separate trusted login account.'
   exit 0
 fi
 [[ $EUID == 0 ]] || { echo 'Run with sudo.' >&2; exit 1; }
@@ -24,10 +32,23 @@ if [[ $# == 0 ]]; then
 else
   bot=$1
 fi
-[[ "$bot" != "${SUDO_USER:-}" && "$bot" != vultimail ]] ||
-  { echo 'Choose a bot account separate from the owner and connector worker.' >&2; exit 1; }
-vultimail_bot_user_ok "$bot" ||
-  { echo 'Specify an existing non-root bot user.' >&2; exit 1; }
+vultimail_check_roles "$bot" "$owner" || exit 1
+base=/opt/vultimail
+rules=/etc/sudoers.d/vultimail-owner
+marker=$base/delegated-owner
+if [[ -f $marker ]]; then
+  previous=$(cat "$marker")
+  [[ $previous != "$(id -u "$bot")" ]] || { echo 'The delegated owner cannot be a bot.' >&2; exit 1; }
+fi
+if [[ -n $owner ]]; then
+  uid=$(id -u "$owner")
+  [[ ${previous:-$uid} == "$uid" && ( ! -e $rules || -f $marker ) ]] ||
+    { echo 'Review the existing VultiMail delegation before changing owners.' >&2; exit 1; }
+  for dir in /var/lib/vultimail-{protonlite,simplelogin}; do
+    [[ ! -L $dir && ( ! -e $dir || ( -d $dir && $(stat -c %u "$dir") == "$uid" ) ) ]] ||
+      { echo "Unexpected adapter directory or owner at $dir. Check it before upgrading." >&2; exit 1; }
+  done
+fi
 if ! vultimail_supported_os; then
   echo 'Requires Ubuntu 22.04+ or Debian 12+.' >&2
   exit 1
@@ -51,7 +72,6 @@ cd -- "$root"
 umask 022
 apt-get update
 apt-get install -y --no-install-recommends "${packages[@]}"
-base=/opt/vultimail
 install -d -o root -g root -m 0755 "$base"
 install -d -o root -g root -m 0700 /etc/vultimail
 if [[ $full == yes ]]; then
@@ -105,6 +125,20 @@ else
   fi
   rm -f /etc/systemd/system/vultimail.socket /etc/systemd/system/vultimail@.service
   /usr/local/bin/vultimail-ctl restart
+fi
+if [[ -n $owner ]]; then
+  # Name with a dot keeps the candidate out of sudoers includedir processing.
+  candidate=$(mktemp /etc/sudoers.d/.vultimail-owner.XXXXXXXX)
+  trap 'rm -f "$candidate"' EXIT
+  vultimail_owner_rules "$uid" > "$candidate"
+  chmod 0440 "$candidate"
+  visudo -cf "$candidate"
+  install -d -m 0711 -o "$uid" /var/lib/vultimail-{protonlite,simplelogin}
+  printf '%s\n' "$uid" > "$marker"
+  chmod 0644 "$marker"
+  mv -f "$candidate" "$rules"
+  trap - EXIT
+  echo "Native setup delegated to $owner. Run vultimail-login privately as $owner."
 fi
 usermod -aG vultimail-clients "$bot"
 echo "Restart the bot's login or service to pick up its new group."
