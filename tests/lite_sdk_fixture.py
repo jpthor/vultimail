@@ -36,6 +36,13 @@ def simulate(method, url, **kwargs):
         data = {"AccessToken": "new-fixture", "RefreshToken": "new-refresh"}
     elif url.endswith("/core/v4/users") and method == "GET":
         data = {"User": {"ID": "stable-owner"}}
+    elif url.endswith("/contacts/v4/contacts") and method == "GET":
+        assert kwargs["params"] == {"Page": 0, "PageSize": 500}
+        data = {"Total": 1, "Contacts": [{"ID": "private-contact"}]}
+    elif url.endswith("/contacts/v4/contacts/export") and method == "GET":
+        assert kwargs["params"] == {"Page": 0, "PageSize": 50}
+        card = "BEGIN:VCARD\r\nVERSION:4.0\r\nUID:fixture\r\nFN:Test\r\nEND:VCARD\r\n"
+        data = {"Contacts": [{"ID": "private-contact", "Cards": [{"Type": 2, "Data": card}]}]}
     elif url.endswith("/mail/v4/messages/delete") and method == "PUT":
         assert kwargs["json"] == {"IDs": ["private"], "CurrentLabelID": "3"}
         assert trash

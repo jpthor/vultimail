@@ -4,7 +4,8 @@ This optional Linux user service connects one ProtonLite account to iPhone and D
 
 ## What syncs
 
-- Contacts with an email address. The connector only enumerates the email index. Phone-only contacts do not appear, and saving a contact without email is rejected. A contact that loses its last email in Proton can disappear from the phone. Contact updates replace the whole vCard. Check custom fields and photos after edits.
+- The whole selected Proton address book, including contacts without email. The gateway uses the contact inventory, checks exported cards against that inventory and reads missing records individually. Contact updates replace the whole vCard. Check custom fields and photos after edits.
+- Existing Android contacts in other accounts stay where they are. To copy them into Proton first, follow the [Android import guide](IMPORT.md).
 - The selected default calendar, from 90 days ago to 365 days ahead. Events outside the rolling window can disappear locally while remaining in Proton. Create a single event with a start and end and no attendees, recurrence or alarms. Edit its title, location, description or timed start and end. Use Proton for invitations, RSVP, recurrence, alarms, floating times, and moving all-day events. Disable default alerts on the phone for test events. Complex events may be read-only or cause sync errors.
 - Changes from Proton appear when the phone next requests a collection after its ten-minute cache expires. Initial reads and refreshes enumerate every visible record. Large collections can time out. Duplicate UIDs, including some recurrence exceptions, abort the collection refresh. Incremental DAV tokens live in memory and clients may need to rescan after a restart.
 - Phone writes go through the running connector. Edits require the last DAV ETag and use a provider snapshot. The provider cannot guarantee an atomic comparison and write. On a conflict, refresh the record and reconcile edits manually. On connector failure the gateway pauses. Verify the last change in Proton before restarting. Never blindly repeat an uncertain write.
@@ -15,7 +16,7 @@ This optional Linux user service connects one ProtonLite account to iPhone and D
 Use a private administrator terminal. These commands install a separate DAV environment and start one contacts-only gateway. Phones can read, create and edit contacts. Calendar sync and phone-initiated deletion stay disabled.
 
 - **New installations** — Run `sudo ./install.sh box` with your bot username and complete [interactive](README.md#interactive-quick-start) or [headless](HEADLESS.md) enrollment with read-write Contacts enabled. The normal installer includes the DAV commands and leaves them inactive.
-- **Already enrolled** — If the DAV commands are missing, run `sudo ./install.sh box --dav-only` from this release with your existing bot username. This installs the DAV tools without restarting the mail listener, changing grants or touching Proton and SimpleLogin sessions. Stop any earlier manual DAV worker before switching. Managed pairing state is separate and requires fresh pairing.
+- **Already enrolled** — For phone-only contacts, [upgrade the connector and owner service](IMPORT.md#upgrade) before connecting the new gateway. The DAV-only installer cannot upgrade those components. When the connector already provides `list_contact_records`, `sudo ./install.sh box --dav-only` can refresh just the DAV tools. Stop any earlier manual worker before switching to managed pairing. Managed pairing state is separate and requires fresh pairing.
 
 Choose one of these commands, replacing the example username with your DAV login label. The default label for the first device is `pixel`. Add `--no-pair` to defer the QR.
 
@@ -119,7 +120,7 @@ Use your private HTTPS hostname, the chosen username and the corresponding devic
 - **iPhone** — In Settings → Apps → Contacts → Contacts Accounts → Add Account → Other, add CardDAV. Under Apps → Calendar → Calendar Accounts, add CalDAV separately. Use SSL on port 443 for both. If discovery fails, try the principal URL `https://dav.example.org/vulti/`.
 - **GrapheneOS** — In DAVx⁵ add an account using URL and username. Enter `https://dav.example.org/`, grant Contacts and Calendar access, select the address book and calendar, then sync. Use a calendar app that reads Android calendar storage. Allow DAVx⁵ background operation in the same profile.
 
-For Contacts alone, skip the event checks. Verify one contact with an email and one timed event created in Proton appear on both phones. Change the phone number on iPhone and move the event on Pixel. Check both edits in Proton and on the opposite phone. Repeat with new disposable records created on each phone. Check that no extra copies, lost fields, or shifted times appear before changing defaults. Existing iCloud or Google records stay in their original accounts.
+For Contacts alone, skip the event checks. Verify a phone-only contact, a contact with email and a timed event created in Proton appear on both phones. Change the phone number on iPhone and move the event on Pixel. Check both edits in Proton and on the opposite phone. Repeat with new disposable records created on each phone. Check that no extra copies, lost fields, or shifted times appear before changing defaults. Existing iCloud or Google records stay in their original accounts.
 
 ## Offline tests
 

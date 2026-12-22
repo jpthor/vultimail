@@ -58,6 +58,13 @@ class Protocol(unittest.TestCase):
 
     def call(self, name, **args):
         self.calls.append((name, args))
+        if name == "list_contact_records":
+            ids = [k for k in self.data if k.startswith("contact")]
+            return {
+                "items": [{"contact_id": k} for k in ids],
+                "total": len(ids),
+                "more": False,
+            }
         if name.startswith("list_"):
             kind = name[5:-1]
             ids = [k for k in self.data if k.startswith(kind)]
@@ -258,14 +265,68 @@ class Protocol(unittest.TestCase):
             400,
         )
 
-    def test_phone_only_contact_is_rejected(self):
+    def test_phone_only_contact_survives_reload(self):
         r = self.client.put(
             "/vulti/contacts/new.vcf",
             content=CARD.replace("EMAIL:test@example.org", "TEL:12345"),
             headers={"Content-Type": "text/vcard"},
         )
-        self.assertEqual(r.status_code, 400)
-        self.assertFalse(self.data)
+        self.assertEqual(r.status_code, 201)
+        self.open()
+        result = self.client.get("/vulti/contacts/new.vcf")
+        self.assertIn("TEL:12345", result.text)
+        self.assertNotIn("EMAIL", result.text)
+        self.assertNotIn("list_contacts", [method for method, _ in self.calls])
+
+    def test_complete_index_beats_email_export(self):
+        def call(name, **kwargs):
+            if name == "read_contact":
+                self.assertEqual(kwargs["path"], "49")
+                return {"path": "49", "etag": "tag", "content": "phone-only"}
+            self.assertEqual(name, "list_contact_records")
+            if kwargs.get("export"):
+                return {
+                    "items": [
+                        {"contact_id": str(i), "content": str(i)}
+                        for i in [*range(49), 0]
+                    ]
+                }
+            page = kwargs["page"]
+            return {
+                "items": [
+                    {"contact_id": str(i)} for i in range(page * 25, page * 25 + 25)
+                ],
+                "total": 50,
+                "more": page == 0,
+            }
+
+        records = dict(dav.contact_inventory(call))
+        self.assertEqual(len(records), 50)
+        self.assertEqual(records["49"], "phone-only")
+
+    def test_changed_export_cannot_overwrite_contact(self):
+        self.data["contact-1"] = CARD
+        col = dav.Bridge(None, self.call, self.db, ["default"]).collections[
+            "vulti/contacts"
+        ]
+        (item,) = col.get_all()
+        self.data["contact-1"] = CARD.replace("FN:Test", "FN:New")
+        with self.assertRaises(ValueError):
+            col.upload(item.href, item)
+        self.assertNotIn("save_contact", [n for n, _ in self.calls])
+
+    def test_incomplete_inventory(self):
+        for ids in (["1"], ["1", "1"]):
+
+            def call(name, ids=ids, **args):
+                return {
+                    "items": [{"contact_id": i} for i in ids],
+                    "more": False,
+                    "total": 2,
+                }
+
+            with self.assertRaises(RuntimeError):
+                list(dav.contact_inventory(call))
 
     def test_sync_report(self):
         from xml.etree import ElementTree
@@ -325,6 +386,10 @@ class Access(unittest.IsolatedAsyncioTestCase):
         )
         with self.assertRaises(PermissionError):
             await call("send_email", {})
+        caps["from_addresses"] = ["Owner@example.org"]
+        with self.assertRaises(PermissionError):
+            await dav.checked(session, contacts_only=True, account="other@example.org")
+        await dav.checked(session, contacts_only=True, account="owner@example.org")
         caps["status"]["calendar"] = "disabled"
         call = await dav.checked(session, contacts_only=True)
         with self.assertRaises(PermissionError):
@@ -363,3 +428,76 @@ class Access(unittest.IsolatedAsyncioTestCase):
             result = await call("save_contact", {"vcard": CARD})
             response = await call("read_contact", {"path": result["path"]})
             self.assertEqual(response["content"], CARD)
+
+
+class AndroidMigration(unittest.TestCase):
+    def test_preview_pilot_resume_and_verify(self):
+        from vultimail_import import migrate, prepare
+
+        data = b"BEGIN:VCARD\r\nVERSION:2.1\r\nFN;CHARSET=UTF-8;ENCODING=QUOTED-PRINTABLE:Jo=C3=AB=\r\n\r\nN:Test;;;;\r\nTEL;CELL:+61412345678\r\nPHOTO;ENCODING=BASE64;JPEG:YWJj\r\n ZGVm\r\nEND:VCARD\r\n"
+        cards = prepare(data * 2)
+        self.assertEqual(len(cards), 2)
+        self.assertEqual(cards, prepare(data * 2))
+        for card in cards.values():
+            self.assertIn("FN:Joë", card)
+            self.assertIn("TEL;TYPE=CELL:+61412345678", card)
+            self.assertIn("PHOTO;ENCODING=b;TYPE=JPEG:YWJjZGVm", card)
+            self.assertNotIn("EMAIL", card)
+        db = {}
+
+        def call(name, **args):
+            if name == "list_contact_records":
+                return {
+                    "items": [{"contact_id": i} for i in db],
+                    "total": len(db),
+                    "more": False,
+                }
+            if name == "read_contact":
+                return {"path": args["path"], "etag": "t", "content": db[args["path"]]}
+            self.assertEqual(name, "save_contact")
+            self.assertEqual(set(args), {"vcard"})
+            handle = str(len(db) + 1)
+            db[handle] = args["vcard"]
+            return {"path": handle}
+
+        migrate(call, cards)
+        self.assertFalse(db)
+        migrate(call, cards, True, limit=1, delay=0)
+        self.assertEqual(len(db), 1)
+        migrate(call, cards, True, delay=0)
+        migrate(call, cards, True, delay=0)
+        self.assertEqual(len(db), 2)
+        db["1"] = db["1"].replace("Joë", "Changed")
+        with self.assertRaises(ValueError):
+            migrate(call, cards, True, delay=0)
+        self.assertEqual(len(db), 2)
+
+    def test_stop_on_unverified_write(self):
+        from vultimail_import import migrate
+
+        calls = []
+
+        def call(name, **args):
+            calls.append(name)
+            if name == "list_contact_records":
+                return {"items": [], "total": 0, "more": False}
+            if name == "save_contact":
+                return {"path": "a"}
+            return {"path": "a", "content": "wrong", "etag": "t"}
+
+        with self.assertRaises(RuntimeError):
+            migrate(call, {"1": CARD, "2": CARD}, True, delay=0)
+        self.assertEqual(
+            calls, ["list_contact_records", "save_contact", "read_contact"]
+        )
+
+    def test_invalid_export(self):
+        from vultimail_import import prepare
+
+        for raw in (
+            b"",
+            b"BEGIN:VCARD\nVERSION:2.1\n",
+            b"BEGIN:VCARD\nVERSION:2.1\nFN;ENCODING=QUOTED-PRINTABLE:X=0ATEL:555\nEND:VCARD\n",
+        ):
+            with self.assertRaises(ValueError):
+                prepare(raw)

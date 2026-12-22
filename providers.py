@@ -364,6 +364,15 @@ def register(host, provider: Provider, scope: dict, *, aliases=None):
             """List contact email index entries, not complete vCards."""
             return request("contacts", offset=offset, limit=limit)
 
+        if provider.backend == "protonlite" and "read_contact" in allowed:
+
+            @tool
+            def list_contact_records(
+                page: int = 0, export: bool = False
+            ) -> dict[str, object]:
+                """List all contact handles, including phone-only records, in pages of 500. Export pages of 50 include vCards but can repeat or omit records. Read the individual contact for edit snapshots."""
+                return request("contacts", records=True, page=page, export=export)
+
         @tool
         def search_contacts(
             query: str, offset: int = 0, limit: int = 50

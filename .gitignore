@@ -11,3 +11,4 @@ config.json
 VultiMail-ubuntu.tar.gz
 *.device
 names.sqlite*
+*.vcf

@@ -35,6 +35,53 @@ def expired(signum, frame):
     raise Deadline()
 
 
+def exported_vcard(raw, client):
+    """Apply the pinned SDK's vCard reader to an already fetched export row."""
+    from protonlite.operations import Operations
+
+    class ExportRow:
+        def get(self, path):
+            if path != "/contacts/v4/contacts/" + raw["ID"]:
+                raise ValueError("Unexpected contact path")
+            return {"Contact": raw}
+
+    class ExportReader:
+        api = ExportRow()
+        _user_keys = staticmethod(client._user_keys)
+
+    content, _ = Operations.read_vcard(ExportReader(), raw["ID"])
+    return content
+
+
+def contact_records(reader, page=0, export=False):
+    """Keep the authoritative contact inventory separate from the email index."""
+    if ("contacts" not in reader.policy["services"]
+            or "contact_details" not in reader.policy.get("grants", [])):
+        raise PermissionError()
+    if type(page) is not int or not 0 <= page <= 2000 or type(export) is not bool:
+        raise ValueError()
+    size = 50 if export else 500
+    url = "/contacts/v4/contacts" + ("/export" if export else "")
+    reply = reader.client.api.get(url, params={"Page": page, "PageSize": size})
+    rows = reply["Contacts"]
+    if not isinstance(rows, list) or len(rows) > size:
+        raise ValueError("Invalid contact page")
+    result = {"items": []}
+    if not export:
+        total = reply["Total"]
+        if (type(total) is not int or total < 0 or page * size > total
+                or len(rows) != min(size, total - page * size)):
+            raise ValueError("Incomplete contact inventory")
+        result["total"] = total
+        result["more"] = (page + 1) * size < total
+    for raw in rows:
+        entry = {"contact_id": reader.handle("contacts", raw["ID"])}
+        if export:
+            entry["content"] = exported_vcard(raw, reader.client)
+        result["items"].append(entry)
+    return result
+
+
 class Handler(socketserver.StreamRequestHandler):
     timeout = 3
 
@@ -50,7 +97,10 @@ class Handler(socketserver.StreamRequestHandler):
             if self.server.timed:
                 signal.alarm(40)
             try:
-                result = reader.dispatch(name, args)
+                if name == "contacts" and args.pop("records", False) is True:
+                    result = contact_records(reader, **args)
+                else:
+                    result = reader.dispatch(name, args)
             finally:
                 if self.server.timed:
                     signal.alarm(0)

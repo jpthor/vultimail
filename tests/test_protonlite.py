@@ -431,6 +431,33 @@ class Pilot(unittest.TestCase):
         self.assertEqual(self.client.apply_label.call_count, 1)
         self.assertFalse(self.client.empty_folder.called)
 
+    def test_complete_contact_index(self):
+        with self.assertRaises(PermissionError):
+            service.contact_records(self.reader)
+        self.expanded()
+        self.client.api.get.return_value = {
+            "Total": 2,
+            "Contacts": [{"ID": "one"}, {"ID": "two"}],
+        }
+        page = self.call("list_contact_records")
+        self.client.api.get.assert_called_once_with(
+            "/contacts/v4/contacts", params={"Page": 0, "PageSize": 500}
+        )
+        self.assertFalse(page["more"])
+        self.assertEqual(page["total"], 2)
+        handles = [r["contact_id"] for r in page["items"]]
+        self.assertEqual(handles, [self.reader.handle("contacts", k) for k in ("one", "two")])
+        self.client.list_contact_emails.assert_not_called()
+        self.client.api.get.return_value = {"Contacts": [{"ID": "two"}]}
+        with patch.object(service, "exported_vcard", return_value="phone-only"):
+            rows = self.call("list_contact_records", export=True)["items"]
+        self.assertEqual(rows, [{"contact_id": handles[1], "content": "phone-only"}])
+        self.client.api.get.return_value = {"Contacts": [], "Total": 2}
+        with self.assertRaises(ToolError):
+            self.call("list_contact_records")
+        with self.assertRaises(ToolError):
+            self.call("list_contact_records", page=-1)
+
     def test_native_contact_and_calendar(self):
         self.expanded()
         token = self.call("list_contacts")["items"][0]["contact_id"]
@@ -811,8 +838,8 @@ class SDKIntegration(unittest.TestCase):
             local = {
                 "uid": os.getuid(),
                 "token": "d" * 64,
-                "services": [],
-                "grants": ["organize", "empty_trash"],
+                "services": ["contacts"],
+                "grants": ["organize", "empty_trash", "contact_details"],
                 "folders": ["INBOX", "Trash"],
             }
             owner.save(
@@ -875,6 +902,12 @@ class SDKIntegration(unittest.TestCase):
                                 "organize_email",
                                 "delete_email",
                                 "empty_trash",
+                                "list_contacts",
+                                "search_contacts",
+                                "list_contact_records",
+                                "read_contact",
+                                "get_contact",
+                                "find_duplicate_contacts",
                             },
                         )
                         result = await client.call_tool("list_unread_emails", {})
@@ -899,6 +932,13 @@ class SDKIntegration(unittest.TestCase):
                         )
                         self.assertEqual(deleted.structuredContent["removed"], 1)
                         self.assertEqual(deleted.structuredContent["remaining"], 0)
+                        index = await client.call_tool("list_contact_records", {})
+                        export = await client.call_tool("list_contact_records", {"export": True})
+                        self.assertFalse(index.isError or export.isError)
+                        record = export.structuredContent["items"][0]
+                        self.assertEqual(record["contact_id"], index.structuredContent["items"][0]["contact_id"])
+                        self.assertNotIn("private-contact", str(record))
+                        self.assertIn("UID:fixture", record["content"])
 
                 asyncio.run(asyncio.wait_for(smoke(), timeout=30))
                 if shutil.which("gpg"):
@@ -911,7 +951,7 @@ class SDKIntegration(unittest.TestCase):
                         )
                     )
                 else:
-                    saved = json.loads((path / "protonlite-session.json").read_text())
+                    saved = json.loads((path / "fixture.json").read_text())
                 self.assertEqual(saved["refresh_token"], "new-refresh")
                 self.assertEqual(list(worker.iterdir()), [worker / "config.json"])
             finally:

@@ -36,7 +36,7 @@ else
   bot=$1
 fi
 install_dav_tools() {
-  install -m 0644 vultimail_dav.py requirements-dav.txt deploy/{dav_setup.py,install-tailscale.sh,vultimail-dav-managed.service} "$base/"
+  install -m 0644 vultimail_dav.py vultimail_import.py requirements-dav.txt deploy/{dav_setup.py,install-tailscale.sh,vultimail-dav-managed.service} "$base/"
   install -m 0755 deploy/vultimail-{dav,setup} /usr/local/bin/
   id -u "$bot" > "$base/dav-bot"
   echo 'After Contacts enrollment: sudo vultimail-setup --dav --funnel (public) or --dav --private --url https://YOUR_HOST'

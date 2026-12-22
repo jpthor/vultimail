@@ -33,7 +33,7 @@ from waitress import serve
 UTC = dt.timezone.utc  # noqa: UP017 - Ubuntu 22.04 uses Python 3.10
 PRINCIPAL = "vulti"
 TOOLS = {
-    "list_contacts",
+    "list_contact_records",
     "read_contact",
     "save_contact",
     "list_events",
@@ -137,6 +137,52 @@ def event_changes(item, previous):
     return changes
 
 
+def contact_inventory(call):
+    """Index by contact ID, then use batch exports only as a read optimization."""
+    records = {}
+    total = None
+    page = 0
+    while True:
+        response = call("list_contact_records", page=page)
+        if total is None:
+            total = response["total"]
+        if response["total"] != total:
+            raise RuntimeError("Contact inventory changed")
+        for row in response["items"]:
+            handle = row["contact_id"]
+            if not handle or handle in records:
+                raise RuntimeError("Duplicate contact handle")
+            records[handle] = None
+        if not response["more"]:
+            break
+        if not response["items"]:
+            raise RuntimeError("Missing contact page")
+        page += 1
+    if len(records) != total:
+        raise RuntimeError("Incomplete contact inventory")
+    # Export order is independent of the contact index. Some servers return
+    # one row per email on export. Never use that response to infer deletion.
+    if total >= 50:
+        for page in range((total + 49) // 50):
+            rows = call("list_contact_records", page=page, export=True)["items"]
+            for row in rows:
+                handle = row["contact_id"]
+                if handle not in records:
+                    raise RuntimeError("Contact inventory changed")
+                if records[handle] not in (None, row["content"]):
+                    raise RuntimeError("Inconsistent contact export")
+                records[handle] = row["content"]
+            if len(rows) < 50:
+                break
+    for handle, content in records.items():
+        if content is None:
+            record = call("read_contact", path=handle)
+            if record["path"] != handle or not record["etag"]:
+                raise RuntimeError("Invalid contact snapshot")
+            content = record["content"]
+        yield handle, content
+
+
 class Collection(storage.BaseCollection):
     def __init__(self, bridge, path, kind="", calendar="default"):
         self.bridge = bridge
@@ -206,9 +252,12 @@ class Collection(storage.BaseCollection):
         result = self.bridge.call("read_" + self.kind, path=handle)
         if not result["etag"] or result["path"] != handle:
             raise RuntimeError("Invalid snapshot")
+        return self.record(handle, result["content"], result["etag"], href, expected)
+
+    def record(self, handle, content, tag=None, href=None, expected=None):
         item = Item(
             collection=self,
-            text=result["content"],
+            text=content,
             last_modified=formatdate(usegmt=True),
         )
         if not item.uid or (expected and item.uid != expected):
@@ -216,14 +265,19 @@ class Collection(storage.BaseCollection):
         if href is None:
             href = self.bridge.href(self.path, item.uid, self.kind)
         item.href = href
-        return item, handle, result["etag"]
+        return item, handle, tag
 
     def refresh(self):
         if not self.kind or time.monotonic() < self.expires:
             return
         rows = {}
-        for handle in self.handles():
-            row = self.read(handle)
+        if self.kind == "contact":
+            records = (
+                self.record(h, c) for h, c in contact_inventory(self.bridge.call)
+            )
+        else:
+            records = (self.read(handle) for handle in self.handles())
+        for row in records:
             href = row[0].href
             if href in rows:
                 raise RuntimeError("Ambiguous UID")
@@ -253,10 +307,20 @@ class Collection(storage.BaseCollection):
             k for k in old.keys() | current.keys() if old.get(k) != current.get(k)
         )
 
+    def reviewed(self, href):
+        item, handle, tag = self.rows[href]
+        if tag is None:
+            # Export records may not have the same snapshot as a single GET.
+            current, _, tag = self.read(handle, href, item.uid)
+            if current.etag != item.etag:
+                self.expires = 0
+                raise ValueError("Contact changed since sync")
+        return item, handle, tag
+
     def delete(self, href=None):
         if not href or href not in self.rows:
             raise PermissionError()
-        _, handle, tag = self.rows[href]
+        _, handle, tag = self.reviewed(href)
         self.expires = 0
         result = self.bridge.call(
             "delete_" + self.kind, **{self.kind + "_id": handle, "snapshot": tag}
@@ -268,7 +332,7 @@ class Collection(storage.BaseCollection):
 
     def upload(self, href, item):
         self.refresh()
-        old, handle, tag = self.rows.get(href, (None, "", ""))
+        old, handle, tag = self.reviewed(href) if href in self.rows else (None, "", "")
         if not item.uid or not re.fullmatch(r"[a-zA-Z0-9_.@+-]{1,240}", href):
             raise ValueError("Invalid resource")
         if old and item.uid != old.uid:
@@ -277,8 +341,7 @@ class Collection(storage.BaseCollection):
             card = item.vobject_item
             if len(card.contents.get("uid", [])) != 1 or not card.contents.get("fn"):
                 raise ValueError("Missing contact name or unique ID")
-            if not any(e.value.strip() for e in card.contents.get("email", [])):
-                raise ValueError("Proton index requires email")
+
             method, args = (
                 "save_contact",
                 {"vcard": item.serialize(), "path": handle, "etag": tag},
@@ -557,7 +620,7 @@ def application(call, db, calendars, devices, allow_delete=False):
     return gateway
 
 
-async def checked(session, allow_delete=False, contacts_only=False):
+async def checked(session, allow_delete=False, contacts_only=False, *, account=None):
     allowed = TOOLS | (DELETES if allow_delete else set())
     required = GRANTS
     services = ("calendar", "contacts")
@@ -586,6 +649,10 @@ async def checked(session, allow_delete=False, contacts_only=False):
         or any(caps["status"][s] != "connected" for s in services)
     ):
         raise PermissionError("DAV services unavailable")
+    if account is not None and account.casefold() not in {
+        address.casefold() for address in caps["from_addresses"]
+    }:
+        raise PermissionError("Requested address is not enrolled")
     return call
 
 
