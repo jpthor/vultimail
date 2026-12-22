@@ -68,6 +68,31 @@ class Server(socketserver.UnixStreamServer):
         pass  # Never log session, provider errors or private request data.
 
 
+def enroll():
+    """Owner subprocess. Only anonymous pipes carry login data."""
+    from protonlite import ProtonMail
+
+    def second_factor():
+        print("TOTP", flush=True)
+        code = json.loads(sys.stdin.readline())
+        if not isinstance(code, str) or not code.isdecimal():
+            raise ValueError()
+        return code
+
+    username, password, calendars, allow_totp = json.loads(sys.stdin.readline())
+    path = session_path()
+    if path.exists():
+        raise PermissionError()
+    client = ProtonMail.login(
+        username,
+        password.encode(),
+        session_path=path,
+        timeout=15,
+        totp_prompt=second_factor if allow_totp else None,
+    )
+    print(json.dumps(provider.identity(client, calendars=calendars)), flush=True)
+
+
 def main():
     os.umask(0o077)
     logging.disable(logging.CRITICAL)
@@ -79,6 +104,9 @@ def main():
         return
     with open("protonlite.lock", "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if sys.argv[1:] == ["--enroll"]:
+            enroll()
+            return
         if sys.argv[1:] in (["--calendars"], ["--identity"]):
             client = provider.open_client(session_path())
             print(

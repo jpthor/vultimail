@@ -2,6 +2,8 @@
 
 Use only the local command `/usr/local/bin/vultimail-mcp` over MCP stdio for mailbox access. Pass no arguments or credentials. Use the check in [CONNECTOR.md](CONNECTOR.md#check-and-connect-the-bot) to verify access.
 
+For initial setup, when the owner has approved agent enrollment, run `/usr/local/bin/vultimail-connect` once as the bot without arguments, sudo, input or a terminal. This is the agent's setup trigger. It cannot read mail or choose permissions. After success follow the connector check. If unavailable or unsuccessful, stop and report the status. Never invoke or inspect a credential helper, use a password manager directly for this connection, or retry a declined request.
+
 Never open a Proton sign-in page, reuse browser cookies, or request passwords, recovery material or login codes. If access fails, stop and report the failure. Ask the owner to check the connector and, if necessary, sign in privately using `vultimail-login`. Leave interactive prompts and configuration to the owner. Never capture the terminal or Bridge's `info` output. Do not switch users or elevate privileges to access mail.
 
 Use the same MCP connection for Calendar, Contacts, Drive and SimpleLogin. Call capabilities with {"check_services":true} before using an optional service. Leave vultimail-setup and all adapter commands to the owner. If an adapter is unavailable, report it and stop. Never fall back to a web session.

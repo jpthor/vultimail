@@ -15,7 +15,7 @@ From a trusted copy of the package run
     sudo ./install.sh
     vultimail-login
 
-Enter the existing bot username or pass it directly with `sudo ./install.sh box`. Review existing members of `vultimail-clients` on shared hosts. The installer installs hash-locked Python dependencies and the bundled SDK in separate environments and starts the listener. Only the owner runs the login wizard, in a private terminal without sudo.
+Enter the existing bot username or pass it directly with `sudo ./install.sh box`. Review existing members of `vultimail-clients` on shared hosts. The installer installs hash-locked Python dependencies and the bundled SDK in separate environments and starts the listener. For [agent-triggered setup](ENROLLMENT.md) use the delegated installer and let the bot run `vultimail-connect` once armed. For interactive setup the owner runs the login wizard in a private terminal without sudo.
 
 Choose an existing GPG key or press Enter to create one. Complete Proton sign-in and select services and senders. SimpleLogin can be connected during setup or later with `vultimail-setup --simplelogin`. See [native permissions and recovery](PROTONLITE.md). Continue to [check and connect the bot](#check-and-connect-the-bot).
 
@@ -25,7 +25,7 @@ When an administrator installs from `box` and the trusted login account is `prot
 
     sudo ./install.sh box --owner protonbridge
 
-**Schedule a short outage.** Before installing, confirm the owner has a private terminal, writable home and access to their GPG keyring. The installer archives the previous Bridge configuration as root-only `/etc/vultimail/retired-config.json` and preserves blocked senders. It leaves the separate Bridge installation and session alone. Only the native provider can serve MCP requests. After installation the owner must run `vultimail-login` privately as `protonbridge` without sudo. The bot cannot complete that step.
+**Schedule a short outage.** Before installing, confirm the owner has a private terminal, writable home and access to their GPG keyring. The installer archives the previous Bridge configuration as root-only `/etc/vultimail/retired-config.json` and preserves blocked senders. It leaves the separate Bridge installation and session alone. Only the native provider can serve MCP requests. After installation the owner can [arm agent enrollment](ENROLLMENT.md) as `protonbridge`. Grok then runs `vultimail-connect` as `box`. Alternatively the owner can sign in manually with `vultimail-login`.
 
 The opt-in flag prepares the two adapter socket directories and installs `/etc/sudoers.d/vultimail-owner` for the selected UID. It permits four exact passwordless setup commands to inspect sender policy, activate native access, update native alias settings and reset access. This account can change which mailbox and grants the bot receives. Choose a trusted owner outside `vultimail-clients`. An unrestricted sudo-capable bot can still access owner files. Restrict the bot's administrative rights before relying on account isolation.
 
