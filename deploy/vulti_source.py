@@ -18,7 +18,12 @@ def validate(source, profile, *, aliases_only=False):
         raise ValueError()
     for service in required - {"command"}:
         ref = source[service]
-        if set(ref) != {"site", "id", "username"} or any(
+        fields = {"site", "id", "username"}
+        if not isinstance(ref, dict):
+            raise ValueError()
+        if service == "simplelogin" and ref.get("type") == "API key":
+            fields = {"id", "key", "type"}
+        if set(ref) != fields or any(
             not isinstance(s, str) or not s or s.strip() != s for s in ref.values()
         ):
             raise ValueError()
@@ -53,12 +58,18 @@ async def approval(session, name, args, rounds):
 async def login(session, ref):
     for attempt in range(2):
         text = await call(session, "vulti_get", {"id": ref["id"]})
-        rows, _ = json.JSONDecoder().raw_decode(text.lstrip())
-        if not isinstance(rows, list) or len(rows) != 1:
+        # Vulti appends human-readable instructions after the JSON.
+        data, _ = json.JSONDecoder().raw_decode(text.lstrip())
+        if ref.get("type") == "API key":
+            row, field = data, "secret"
+        elif isinstance(data, list) and len(data) == 1:
+            row, field = data[0], "password"
+        else:
             raise PermissionError()
-        row = rows[0]
-        if any(row.get(k) != ref[k] for k in ("id", "site", "username")) or row.get(
-            "pending_change"
+        if (
+            not isinstance(row, dict)
+            or any(row.get(k) != v for k, v in ref.items())
+            or row.get("pending_change")
         ):
             raise PermissionError()
         if row.get("ask") is True and not attempt:
@@ -75,13 +86,14 @@ async def login(session, ref):
             if not reply.startswith("Allowed until "):
                 raise PermissionError()
             continue
+        value = row.get(field)
         if (
-            row.get("ask")
-            or not isinstance(row.get("password"), str)
-            or not row["password"]
+            row.get("ask", False) is not False
+            or not isinstance(value, str)
+            or not value.strip()
         ):
             raise PermissionError()
-        return row["password"]
+        return value
     raise PermissionError()
 
 

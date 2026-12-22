@@ -1,4 +1,4 @@
-"""No live providers. Exercise v0.1.22's text responses, timeouts and UID-bound pipes."""
+"""No live providers. Exercise Vulti's text responses, timeouts and UID-bound pipes."""
 
 import asyncio
 from pathlib import Path
@@ -24,6 +24,7 @@ def reply(text):
 class Headless(unittest.TestCase):
     def setUp(self):
         self.ref = dict(id="fixture", username="test@example.invalid", site="proton.me")
+        self.key = dict(id="alias-fixture", key="simplelogin", type="API key")
         self.cfg = dict(
             bot=pwd.getpwuid(os.getuid()).pw_name,
             username=self.ref["username"],
@@ -53,6 +54,63 @@ class Headless(unittest.TestCase):
         self.assertNotEqual(
             e.binding(self.cfg), e.binding(dict(self.cfg, contacts=True))
         )
+
+    def test_key_profiles(self):
+        full = dict(
+            self.cfg,
+            access="read-write",
+            senders=[self.ref["username"]],
+            simplelogin=[],
+            vulti=dict(self.cfg["vulti"], simplelogin=self.key),
+        )
+        e.validate_profile(full)
+        alias = dict(
+            bot=full["bot"],
+            simplelogin=[],
+            vulti=dict(command="/test/agent", simplelogin=self.key),
+        )
+        self.assertEqual(e.alias_profile(full), e.alias_profile(alias))
+        for invalid in [
+            dict(self.key, type="Private key"),
+            dict(self.key, secret="synthetic"),
+            dict(self.key, key=" "),
+            dict(id="alias-fixture"),
+        ]:
+            with self.assertRaises(ValueError):
+                vulti = dict(alias["vulti"], simplelogin=invalid)
+                e.alias_profile(dict(alias, vulti=vulti))
+        for invalid in [
+            dict(full["vulti"], proton=self.key),
+            dict(full["vulti"], simplelogin=dict(self.key, id=self.ref["id"])),
+        ]:
+            with self.assertRaises(ValueError):
+                e.validate_profile(dict(full, vulti=invalid))
+
+    def test_secret_key_approval(self):
+        ask = reply(json.dumps(dict(self.key, ask=True)) + "\nA secret key is ask first")
+        allowed = reply("Allowed until tomorrow")
+        key = dict(self.key, secret="synthetic")
+        session = AsyncMock()
+        session.call_tool.side_effect = [
+            ask, allowed, reply(json.dumps(key) + "\nKeep it in memory only")
+        ]
+        self.assertEqual(asyncio.run(source.login(session, self.key)), "synthetic")
+        first, approval, last = session.call_tool.call_args_list
+        self.assertEqual(first.args, ("vulti_get", {"id": self.key["id"]}))
+        self.assertEqual(first, last)
+        self.assertEqual(approval.args[0], "vulti_need_logins")
+        self.assertEqual(approval.args[1]["logins"], [self.key["id"]])
+        for bad in [
+            dict(key, id="other"), dict(key, key="other"),
+            dict(key, type="Private key"), dict(key, ask=True),
+            dict(key, secret=""), dict(self.key, password="wrong"), [key],
+        ]:
+            session.call_tool.side_effect = [ask, allowed, reply(json.dumps(bad))]
+            with self.assertRaises(PermissionError):
+                asyncio.run(source.login(session, self.key))
+        session.call_tool.side_effect = [reply(json.dumps(key))]
+        with self.assertRaises(PermissionError):
+            asyncio.run(source.login(session, self.ref))
 
     def test_declined_pending_and_mismatches(self):
         ask = reply(json.dumps([dict(self.ref, ask=True)]) + "\nLogins with ask")
@@ -105,13 +163,15 @@ for line in sys.stdin:
     request=json.loads(line)
     if "id" not in request: continue
     if request["method"]=="initialize":
-        result=dict(protocolVersion="2025-06-18",serverInfo=dict(name="vulti-agent",version="0.1.22"),capabilities={"tools":{}})
+        result=dict(protocolVersion="2025-06-18",serverInfo=dict(name="vulti-agent",version="0.1.25"),capabilities={"tools":{}})
     elif request["method"]=="tools/list":
         result=dict(tools=[dict(name=n,inputSchema={"type":"object"}) for n in ["vulti_get","vulti_need_code"]])
     else:
         name=request["params"]["name"]
         args=request["params"]["arguments"]
-        if name=="vulti_get":
+        if name=="vulti_get" and args=={"id":"alias-fixture"}:
+            data=dict(id="alias-fixture",key="simplelogin",type="API key",secret="synthetic-key")
+        elif name=="vulti_get":
             assert args=={"id":"fixture"}
             data=[dict(site="proton.me",username="test@example.invalid",id="fixture",password="synthetic")]
         else:
@@ -123,7 +183,7 @@ for line in sys.stdin:
             agent.chmod(0o700)
             self.cfg["vulti"]["command"] = str(agent)
 
-            async def exchange():
+            async def exchange(cfg):
                 left, right = socket.socketpair()
                 with left, right:
 
@@ -131,18 +191,29 @@ for line in sys.stdin:
                         with left.makefile("rb") as stream:
                             line = await asyncio.to_thread(stream.readline)
                             self.assertEqual(
-                                line, b"source " + e.binding(self.cfg) + b"\n"
+                                line, b"source " + e.binding(cfg) + b"\n"
                             )
                         remote = e.RemoteSource(left)
-                        self.assertEqual(
-                            await remote.read("proton-password"), "synthetic"
-                        )
-                        self.assertEqual(await remote.read("proton-totp"), "123456")
+                        if "access" in cfg:
+                            self.assertEqual(
+                                await remote.read("proton-password"), "synthetic"
+                            )
+                            self.assertEqual(await remote.read("proton-totp"), "123456")
+                        else:
+                            self.assertEqual(
+                                await remote.read("simplelogin-api-key"), "synthetic-key"
+                            )
                         left.sendall(b"connected\n")
 
-                    await asyncio.gather(account(), e.offer(right, self.cfg))
+                    await asyncio.gather(account(), e.offer(right, cfg))
 
-            asyncio.run(asyncio.wait_for(exchange(), 15))
+            alias = e.alias_profile(dict(
+                bot=self.cfg["bot"],
+                simplelogin=[],
+                vulti=dict(command=str(agent), simplelogin=self.key),
+            ))
+            for cfg in (self.cfg, alias):
+                asyncio.run(asyncio.wait_for(exchange(cfg), 15))
 
     def test_existing_key_is_not_replaced(self):
         with (
