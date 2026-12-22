@@ -73,6 +73,11 @@ class Native:
         ...
 
     @operation("contact_edit")
+    def create_contacts(self, vcards: list[str]) -> dict[str, object]:
+        """Create 1–100 new vCards without overwriting. Verify inventory before retrying any failure."""
+        ...
+
+    @operation("contact_edit")
     def save_contact(
         self, vcard: str, path: str = "", etag: str = ""
     ) -> dict[str, object]:

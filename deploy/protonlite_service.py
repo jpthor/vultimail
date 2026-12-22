@@ -20,7 +20,7 @@ POLICY = Path("protonlite.json")
 def session_path():
     from protonlite import __version__
 
-    if __version__ != "0.4.0+jpthor.9":
+    if __version__ != "0.4.0+jpthor.10":
         raise PermissionError(
             "Installed ProtonLite version does not match the service."
         )
@@ -33,24 +33,6 @@ class Deadline(BaseException):
 
 def expired(signum, frame):
     raise Deadline()
-
-
-def exported_vcard(raw, client):
-    """Apply the pinned SDK's vCard reader to an already fetched export row."""
-    from protonlite.operations import Operations
-
-    class ExportRow:
-        def get(self, path):
-            if path != "/contacts/v4/contacts/" + raw["ID"]:
-                raise ValueError("Unexpected contact path")
-            return {"Contact": raw}
-
-    class ExportReader:
-        api = ExportRow()
-        _user_keys = staticmethod(client._user_keys)
-
-    content, _ = Operations.read_vcard(ExportReader(), raw["ID"])
-    return content
 
 
 def contact_records(reader, page=0, export=False):
@@ -74,10 +56,11 @@ def contact_records(reader, page=0, export=False):
             raise ValueError("Incomplete contact inventory")
         result["total"] = total
         result["more"] = (page + 1) * size < total
-    for raw in rows:
+    cards = reader.client.export_vcards(rows) if export else []
+    for index, raw in enumerate(rows):
         entry = {"contact_id": reader.handle("contacts", raw["ID"])}
         if export:
-            entry["content"] = exported_vcard(raw, reader.client)
+            entry["content"] = cards[index]
         result["items"].append(entry)
     return result
 
@@ -95,7 +78,7 @@ class Handler(socketserver.StreamRequestHandler):
             if not hmac.compare_digest(token, self.server.token):
                 return
             if self.server.timed:
-                signal.alarm(40)
+                signal.alarm(lite.operation_timeout(name, args))
             try:
                 if name == "contacts" and args.pop("records", False) is True:
                     result = contact_records(reader, **args)
@@ -103,7 +86,7 @@ class Handler(socketserver.StreamRequestHandler):
                     try:
                         result = reader.dispatch(name, args)
                     except Exception as exc:
-                        if name != "save_contact":
+                        if name not in ("save_contact", "create_contacts"):
                             raise
                         # Only allow known exception categories and bounded numeric codes.
                         kind = type(exc).__name__

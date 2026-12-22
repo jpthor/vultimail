@@ -120,6 +120,8 @@ def enabled(cfg, name):
         "download",
     }.issubset(grants):
         return False
+    if name == "create_contacts" and not {"contact_create", "contact_details"}.issubset(grants):
+        return False
     if name == "copy_file" and "download" not in grants:
         return False
     if name == "save_attachment" and "attachments" not in grants:
@@ -241,7 +243,7 @@ def register(host, provider: Provider, scope: dict, *, aliases=None):
                 "Provider unavailable or request outside scope. Stop and ask the owner. Verify state before retrying writes."
             ) from None
 
-        if operation == "save_contact" and "contact_error" in result:
+        if operation in ("save_contact", "create_contacts") and "contact_error" in result:
             kind = result["contact_error"]
             if kind not in CONTACT_ERRORS:
                 kind = "Unknown"

@@ -138,7 +138,7 @@ def event_changes(item, previous):
     return changes
 
 
-def contact_inventory(call):
+def contact_inventory(call, *, bulk=False):
     """Index by contact ID, then use batch exports only as a read optimization."""
     records = {}
     total = None
@@ -163,7 +163,7 @@ def contact_inventory(call):
         raise RuntimeError("Incomplete contact inventory")
     # Export order is independent of the contact index. Some servers return
     # one row per email on export. Never use that response to infer deletion.
-    if total >= 50:
+    if bulk or total >= 50:
         for page in range((total + 49) // 50):
             rows = call("list_contact_records", page=page, export=True)["items"]
             for row in rows:
@@ -634,7 +634,7 @@ async def checked(session, allow_delete=False, contacts_only=False, *, account=N
         required = {grant for grant in GRANTS if grant.startswith("contact_")}
         services = ("contacts",)
     if account is not None:
-        allowed = allowed | {"check_contact_account"}
+        allowed = allowed | {"check_contact_account", "create_contacts"}
     await session.initialize()
     names = {tool.name for tool in (await session.list_tools()).tools}
     if not {"capabilities", *allowed} <= names:
@@ -644,7 +644,7 @@ async def checked(session, allow_delete=False, contacts_only=False, *, account=N
         if name not in allowed | {"capabilities"}:
             raise PermissionError()
         response = await session.call_tool(name, args)
-        if response.isError and name == "save_contact":
+        if response.isError and name in ("save_contact", "create_contacts"):
             for block in response.content:
                 match = re.search(
                     r"Contact write unconfirmed \((?:ContactCreateError|APIError|ProtonError|"
