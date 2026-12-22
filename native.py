@@ -63,6 +63,11 @@ class Native:
         ...
 
     @operation("contact_details", read=True)
+    def check_contact_account(self, address: str) -> dict[str, object]:
+        """Check an active address on the connected account without changing send permissions."""
+        ...
+
+    @operation("contact_details", read=True)
     def read_contact(self, path: str) -> dict[str, object]:
         """Read a contact as a complete vCard and snapshot using its contact_id as path."""
         ...

@@ -13,7 +13,7 @@ This is a one-time copy from an Android Contacts vCard 2.1 export into the enrol
 
 Have the owner transfer the VCF privately to a directory accessible only to the bot. Keep it outside the repository. Set file mode 0600. Never include vCard contents, device passwords or pairing codes in chat or logs. Check the file against the owner's independent SHA-256 and card count. Run one importer at a time. Do not use a second import method for the same file.
 
-Set these values for your source file and approved account in the same shell. The address must be an enabled sender in the enrolled account's MCP capabilities. A DAV login label alone does not identify the destination.
+Set these values for your source file and approved account in the same shell. The importer checks that the address is active on the connected Proton account. An active alias works even if it cannot send. Leave the sender allowlist unchanged. A DAV login label alone does not identify the destination.
 
 ```bash
 base=/opt/vultimail

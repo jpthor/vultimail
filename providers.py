@@ -541,11 +541,15 @@ def register(host, provider: Provider, scope: dict, *, aliases=None):
         location: str = "",
         description: str = "",
         calendar: str = "default",
+        timezone: str = "",
+        rrule: str = "",
     ) -> dict[str, object]:
-        """Create an event without attendees on the selected calendar. UTC YYYYMMDDTHHMMSSZ."""
+        """Create without attendees. Use UTC YYYYMMDDTHHMMSSZ or local YYYYMMDDTHHMMSS with IANA timezone. Optional rrule such as FREQ=WEEKLY;BYDAY=MO."""
         return request(
             "create_event",
             calendar=calendar,
+            timezone=timezone,
+            rrule=rrule,
             title=title,
             start=start,
             end=end,

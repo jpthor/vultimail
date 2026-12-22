@@ -38,11 +38,14 @@ def simulate(method, url, **kwargs):
         data = {"User": {"ID": "stable-owner"}}
     elif url.endswith("/contacts/v4/contacts") and method == "GET":
         assert kwargs["params"] == {"Page": 0, "PageSize": 500}
-        data = {"Total": 1, "Contacts": [{"ID": "private-contact"}]}
+        data = {"Total": 28, "Contacts": [{"ID": f"private-contact-{n}"} for n in range(28)]}
+    elif "/contacts/v4/contacts/private-contact-" in url and method == "GET":
+        card = "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Test\r\nEND:VCARD\r\n"
+        data = {"Contact": {"ID": url.rsplit("/", 1)[1], "Cards": [{"Type": 0, "Data": card}]}}
     elif url.endswith("/contacts/v4/contacts/export") and method == "GET":
         assert kwargs["params"] == {"Page": 0, "PageSize": 50}
         card = "BEGIN:VCARD\r\nVERSION:4.0\r\nUID:fixture\r\nFN:Test\r\nEND:VCARD\r\n"
-        data = {"Contacts": [{"ID": "private-contact", "Cards": [{"Type": 2, "Data": card}]}]}
+        data = {"Contacts": [{"ID": "private-contact-0", "Cards": [{"Type": 2, "Data": card}]}]}
     elif url.endswith("/mail/v4/messages/delete") and method == "PUT":
         assert kwargs["json"] == {"IDs": ["private"], "CurrentLabelID": "3"}
         assert trash
