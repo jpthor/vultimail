@@ -1,0 +1,686 @@
+"""Single-account DAV gateway. No Proton credentials or persistent object cache."""
+
+import argparse
+import asyncio
+import base64
+import contextlib
+import datetime as dt
+import fcntl
+import hashlib
+import hmac
+import json
+import logging
+import os
+import re
+import secrets
+import sqlite3
+import sys
+import threading
+import time
+from email.utils import formatdate
+from functools import partial
+from pathlib import Path
+from urllib.parse import quote, urlsplit
+
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
+from radicale import config, storage
+from radicale.app import Application
+from radicale.item import Item
+from waitress import serve
+
+UTC = dt.timezone.utc  # noqa: UP017 - Ubuntu 22.04 uses Python 3.10
+PRINCIPAL = "vulti"
+TOOLS = {
+    "list_contacts",
+    "read_contact",
+    "save_contact",
+    "list_events",
+    "read_event",
+    "save_event",
+    "update_event",
+}
+DELETES = {"delete_contact", "delete_event"}
+GRANTS = {
+    "contact_details",
+    "contact_edit",
+    "contact_create",
+    "event_edit",
+    "event_create",
+}
+
+
+def digest(value):
+    return hashlib.sha256(value.encode()).hexdigest()
+
+
+def stamp(value):
+    return value.astimezone(UTC).strftime("%Y%m%dT%H%M%SZ")
+
+
+def window():
+    today = dt.datetime.now(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
+    return today - dt.timedelta(days=90), today + dt.timedelta(days=365)
+
+
+def bounds(event):
+    start, end = event.dtstart.value, event.dtend.value
+    if type(start) is dt.date and type(end) is dt.date:
+        return tuple(dt.datetime.combine(v, dt.time(), UTC) for v in (start, end))
+    if not all(isinstance(v, dt.datetime) and v.tzinfo for v in (start, end)):
+        raise ValueError("Floating times are unsupported")
+    return start.astimezone(UTC), end.astimezone(UTC)
+
+
+def event_changes(item, previous):
+    def single(obj):
+        card = obj.vobject_item
+        if card.contents.get("method") or len(card.contents.get("vevent", [])) != 1:
+            raise ValueError("Expected one event")
+        event = card.vevent
+        if set(event.contents) & {
+            "attendee",
+            "rrule",
+            "rdate",
+            "exdate",
+            "recurrence-id",
+        }:
+            raise ValueError("Use Proton for scheduling or recurrence")
+        if any(
+            len(event.contents.get(k, [])) != 1 for k in ("dtstart", "dtend", "uid")
+        ):
+            raise ValueError("Incomplete event")
+        return event
+
+    event = single(item)
+    start, end = bounds(event)
+    lo, hi = window()
+    if end <= start or start >= hi or end <= lo:
+        raise ValueError("Event outside sync window")
+    if not previous:
+        if "valarm" in event.contents:
+            raise ValueError("Create alarms in Proton")
+        return {}
+    old = single(previous)
+    fields = {"summary": "title", "location": "location", "description": "description"}
+    ignored = {
+        "dtstamp",
+        "last-modified",
+        "sequence",
+        "created",
+        "dtstart",
+        "dtend",
+        *fields,
+    }
+
+    def other(e):
+        return sorted(
+            c.serialize() for c in e.getChildren() if c.name.lower() not in ignored
+        )
+
+    if other(event) != other(old):
+        raise ValueError("Unsupported event change")
+    changes = {}
+    for field, name in fields.items():
+        if len(event.contents.get(field, [])) > 1:
+            raise ValueError("Duplicate field")
+        value = getattr(getattr(event, field, None), "value", "")
+        if value != getattr(getattr(old, field, None), "value", ""):
+            changes[name] = value
+    if type(old.dtstart.value) is not type(event.dtstart.value):
+        raise ValueError("Cannot convert all-day events")
+    if bounds(old) != (start, end):
+        if any(type(e.dtstart.value) is dt.date for e in (old, event)):
+            raise ValueError("Cannot move all-day events")
+        changes.update(start=stamp(start), end=stamp(end))
+    return changes
+
+
+class Collection(storage.BaseCollection):
+    def __init__(self, bridge, path, kind="", calendar="default"):
+        self.bridge = bridge
+        self._path = path
+        self.kind = kind
+        self.calendar = calendar
+        self.rows = {}
+        self.history = {}
+        self.expires = 0
+        self.modified = formatdate(usegmt=True)
+        self.meta = {}
+        if kind:
+            self.meta = {
+                "tag": "VADDRESSBOOK" if kind == "contact" else "VCALENDAR",
+                "D:displayname": "Proton Contacts"
+                if kind == "contact"
+                else "Proton " + calendar,
+            }
+            if kind == "event":
+                self.meta["C:supported-calendar-component-set"] = "VEVENT"
+
+    @property
+    def path(self):
+        return self._path
+
+    @property
+    def last_modified(self):
+        return self.modified
+
+    def get_meta(self, key=None):
+        return self.meta if key is None else self.meta.get(key)
+
+    def handles(self):
+        ranges = [{}]
+        if self.kind == "event":
+            ranges = []
+            start, stop = window()
+            while start < stop:
+                end = min(stop, start + dt.timedelta(days=31))
+                ranges.append(
+                    {
+                        "start": stamp(start),
+                        "end": stamp(end),
+                        "calendar": self.calendar,
+                    }
+                )
+                start = end
+        seen = set()
+        for args in ranges:
+            offset = 0
+            while True:
+                page = self.bridge.call(
+                    "list_" + self.kind + "s", offset=offset, limit=50, **args
+                )
+                for row in page["items"]:
+                    handle = row[self.kind + "_id"]
+                    if handle not in seen:
+                        seen.add(handle)
+                        yield handle
+                if not page["more"]:
+                    break
+                if not page["items"]:
+                    raise RuntimeError("Incomplete page")
+                offset += len(page["items"])
+
+    def read(self, handle, href=None, expected=None):
+        result = self.bridge.call("read_" + self.kind, path=handle)
+        if not result["etag"] or result["path"] != handle:
+            raise RuntimeError("Invalid snapshot")
+        item = Item(
+            collection=self,
+            text=result["content"],
+            last_modified=formatdate(usegmt=True),
+        )
+        if not item.uid or (expected and item.uid != expected):
+            raise RuntimeError("Invalid UID")
+        if href is None:
+            href = self.bridge.href(self.path, item.uid, self.kind)
+        item.href = href
+        return item, handle, result["etag"]
+
+    def refresh(self):
+        if not self.kind or time.monotonic() < self.expires:
+            return
+        rows = {}
+        for handle in self.handles():
+            row = self.read(handle)
+            href = row[0].href
+            if href in rows:
+                raise RuntimeError("Ambiguous UID")
+            rows[href] = row
+        self.rows = rows
+        self.modified = formatdate(usegmt=True)
+        self.expires = time.monotonic() + 600
+
+    def get_all(self):
+        self.refresh()
+        return [r[0] for r in self.rows.values()]
+
+    def get_multi(self, hrefs):
+        self.refresh()
+        return [(h, self.rows[h][0] if h in self.rows else None) for h in hrefs]
+
+    def sync(self, old_token=""):
+        current = {i.href: i.etag for i in self.get_all()}
+        token = "https://vultimail.invalid/sync/" + self.etag.strip('"')
+        if old_token and old_token != token and old_token not in self.history:
+            raise ValueError("Expired sync token")
+        old = current if old_token == token else self.history.get(old_token, {})
+        self.history[token] = current
+        if len(self.history) > 32:
+            del self.history[next(iter(self.history))]
+        return token, sorted(
+            k for k in old.keys() | current.keys() if old.get(k) != current.get(k)
+        )
+
+    def delete(self, href=None):
+        if not href or href not in self.rows:
+            raise PermissionError()
+        _, handle, tag = self.rows[href]
+        self.expires = 0
+        result = self.bridge.call(
+            "delete_" + self.kind, **{self.kind + "_id": handle, "snapshot": tag}
+        )
+        if result.get("deleted") is not True:
+            raise RuntimeError("Unconfirmed deletion")
+        del self.rows[href]
+        self.modified = formatdate(usegmt=True)
+
+    def upload(self, href, item):
+        self.refresh()
+        old, handle, tag = self.rows.get(href, (None, "", ""))
+        if not item.uid or not re.fullmatch(r"[a-zA-Z0-9_.@+-]{1,240}", href):
+            raise ValueError("Invalid resource")
+        if old and item.uid != old.uid:
+            raise ValueError("UID changed")
+        if self.kind == "contact":
+            card = item.vobject_item
+            if len(card.contents.get("uid", [])) != 1 or not card.contents.get("fn"):
+                raise ValueError("Missing contact name or unique ID")
+            if not any(e.value.strip() for e in card.contents.get("email", [])):
+                raise ValueError("Proton index requires email")
+            method, args = (
+                "save_contact",
+                {"vcard": item.serialize(), "path": handle, "etag": tag},
+            )
+        elif self.kind == "event":
+            changes = event_changes(item, old)
+            if old:
+                if not changes:
+                    return old, old
+                method, args = (
+                    "update_event",
+                    dict(event_id=handle, snapshot=tag, **changes),
+                )
+            else:
+                method, args = (
+                    "save_event",
+                    {"icalendar": item.serialize(), "calendar": self.calendar},
+                )
+        else:
+            raise ValueError("No collection")
+        if not old:
+            self.bridge.reserve(self.path, item.uid, href)
+        expires, self.expires = self.expires, 0
+        result = self.bridge.call(method, **args)
+        row = self.read(result.get("path", handle), href, item.uid)
+        self.rows[href] = row
+        self.expires = expires
+        self.modified = formatdate(usegmt=True)
+        return row[0], old
+
+
+class Bridge(storage.BaseStorage):
+    def __init__(self, configuration, call, db, calendars):
+        super().__init__(configuration)
+        self.call = call
+        self.lock = threading.Lock()
+        self.db = db
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS names (collection TEXT, uid TEXT, href TEXT, "
+            "PRIMARY KEY(collection,uid), UNIQUE(collection,href))"
+        )
+        self.collections = {p: Collection(self, p) for p in ("", PRINCIPAL)}
+        path = PRINCIPAL + "/contacts"
+        self.collections[path] = Collection(self, path, "contact")
+        for alias in calendars:
+            if not re.fullmatch(r"default|calendar-[1-9][0-9]*", alias):
+                raise ValueError("Invalid calendar alias")
+            path = PRINCIPAL + "/" + alias
+            self.collections[path] = Collection(self, path, "event", alias)
+
+    def href(self, path, uid, kind):
+        key = digest(uid)
+        row = self.db.execute(
+            "SELECT href FROM names WHERE collection=? AND uid=?", (path, key)
+        ).fetchone()
+        return row[0] if row else key + (".vcf" if kind == "contact" else ".ics")
+
+    def reserve(self, path, uid, href):
+        with self.db:
+            self.db.execute(
+                "INSERT OR REPLACE INTO names VALUES (?,?,?)", (path, digest(uid), href)
+            )
+
+    def acquire_lock(self, *args, **kwargs):
+        return self.lock
+
+    def discover(self, path, depth="0", *args, **kwargs):
+        path = path.strip("/")
+        if path in self.collections:
+            col = self.collections[path]
+            yield col
+            if depth != "0":
+                for key, child in self.collections.items():
+                    if key and key.rpartition("/")[0] == path:
+                        yield child
+                yield from col.get_all()
+        else:
+            parent, _, href = path.rpartition("/")
+            if parent in self.collections:
+                for _, item in self.collections[parent].get_multi([href]):
+                    if item:
+                        yield item
+
+
+def origin(url):
+    parsed = urlsplit(url)
+    if (
+        parsed.scheme != "https"
+        or not parsed.hostname
+        or parsed.path not in ("", "/")
+        or not re.fullmatch(r"[A-Za-z0-9.-]+(:[0-9]{1,5})?", parsed.netloc)
+        or not (parsed.port is None or parsed.port > 0)
+        or parsed.query
+        or parsed.fragment
+        or not url.isascii()
+        or any(c.isspace() for c in url)
+    ):
+        raise ValueError("Use an HTTPS origin without credentials or a path")
+    return "https://" + parsed.netloc
+
+
+def setup_uri(url, username, ticket=None):
+    base = origin(url)
+    if ticket:
+        return "davx5://setup?config=" + base + "/pair/" + ticket + ".json"
+    return "davx5://" + quote(username, safe="") + "@" + urlsplit(base).netloc + "/"
+
+
+def show_setup(uri, url, username, private):
+    import segno
+
+    print(f"DAVx⁵ · {url}/ · {username}")
+    if private:
+        print("Private QR. Scan once within 5 minutes. Do not share or save it.")
+    segno.make_qr(uri).terminal(compact=True)
+    if private:
+        print(
+            "1. Connect the Pixel to your private network. Open DAVx⁵ → + → QR code / connection profile."
+        )
+        print(
+            "2. Scan above and log in. This pairs the Pixel without your Proton password."
+        )
+    else:
+        print(
+            "1. Scan with a camera that opens davx5:// links, or select URL and username in DAVx⁵."
+        )
+        print("2. Enter the Pixel device password from private pairing.")
+    print("3. Select Proton Contacts only. Allow Contacts access and tap Sync.")
+
+
+class Devices:
+    """Read device credentials at request time. File locks serialize ticket redemption."""
+
+    def __init__(self, state):
+        self.state = state
+
+    def enroll(self, label, username, url=None):
+        secret = secrets.token_urlsafe(32)
+        record = {"user": username}
+        if url:
+            record.update(
+                ticket=digest(secret), expires=time.time() + 300, base=origin(url)
+            )
+        else:
+            record.update(key=digest(secret))
+        with (self.state / (label + ".device")).open("x") as f:
+            json.dump(record, f)
+        return secret
+
+    def match(self, secret, user=None):
+        if not re.fullmatch(r"[A-Za-z0-9_-]{43}", secret):
+            return None
+        for path in self.state.glob("*.device"):
+            with path.open("r+") as f:
+                fcntl.flock(f, fcntl.LOCK_EX)
+                raw = f.read().strip()
+                if not raw:
+                    continue
+                record = (
+                    {"user": PRINCIPAL, "key": raw}
+                    if re.fullmatch("[0-9a-f]{64}", raw)
+                    else json.loads(raw)
+                )
+                key = "key" if user is not None else "ticket"
+                if not hmac.compare_digest(record.get(key, ""), digest(secret)):
+                    continue
+                if record.get("expires", float("inf")) <= time.time():
+                    return None
+                if user is not None:
+                    if user != record["user"]:
+                        return None
+                    if "expires" not in record:
+                        return True
+                    del record["expires"]
+                    result = True
+                else:
+                    password = secrets.token_urlsafe(32)
+                    result = {
+                        "baseRoot": record.pop("base"),
+                        "basicAuth": {"username": record["user"], "password": password},
+                    }
+                    del record["ticket"]
+                    record.update(key=digest(password), expires=time.time() + 300)
+                f.seek(0)
+                json.dump(record, f)
+                f.truncate()
+                return result
+        return None
+
+
+def application(call, db, calendars, devices, allow_delete=False):
+    cfg = config.load([])
+    cfg.update(
+        {
+            "storage": {
+                "type": partial(Bridge, call=call, db=db, calendars=calendars),
+                "strict_preconditions": "True",
+            },
+            "auth": {"type": "remote_user"},
+            "rights": {
+                "type": "owner_only",
+                "permit_delete_collection": "False",
+                "permit_overwrite_collection": "False",
+            },
+            "web": {"type": "none"},
+        }
+    )
+    app = Application(cfg)
+
+    def gateway(env, respond):
+        ticket = re.fullmatch(r"/pair/([A-Za-z0-9_-]{43})[.]json", env["PATH_INFO"])
+        if ticket:
+            headers = [
+                ("Cache-Control", "no-store"),
+                ("Content-Type", "application/json"),
+            ]
+            profile = (
+                devices.match(ticket[1]) if env["REQUEST_METHOD"] == "GET" else None
+            )
+            if not profile:
+                respond("404 Not Found", headers)
+                return [b""]
+            respond("200 OK", headers)
+            return [json.dumps(profile).encode()]
+        try:
+            scheme, encoded = env.pop("HTTP_AUTHORIZATION", "").split()
+            user, secret = (
+                base64.b64decode(encoded, validate=True).decode("ascii").split(":", 1)
+            )
+            valid = scheme.lower() == "basic" and devices.match(secret, user)
+        except (ValueError, UnicodeError):
+            valid = False
+        if not valid:
+            respond(
+                "401 Unauthorized", [("WWW-Authenticate", 'Basic realm="VultiMail"')]
+            )
+            return [b""]
+        env["REMOTE_USER"] = PRINCIPAL
+        method = env["REQUEST_METHOD"]
+        if method == "DELETE" and allow_delete:
+            if not re.fullmatch(r'"[0-9a-f]{64}"', env.get("HTTP_IF_MATCH", "")):
+                respond("412 Precondition Failed", [])
+                return [b""]
+        elif method not in {"GET", "HEAD", "PROPFIND", "REPORT", "OPTIONS", "PUT"} or (
+            method == "PUT" and len(env["PATH_INFO"].strip("/").split("/")) != 3
+        ):
+            respond("403 Forbidden", [])
+            return [b""]
+        return app(env, respond)
+
+    return gateway
+
+
+async def checked(session, allow_delete=False, contacts_only=False):
+    allowed = TOOLS | (DELETES if allow_delete else set())
+    required = GRANTS
+    services = ("calendar", "contacts")
+    if contacts_only:
+        allowed = {tool for tool in allowed if "contact" in tool}
+        required = {grant for grant in GRANTS if grant.startswith("contact_")}
+        services = ("contacts",)
+    await session.initialize()
+    names = {tool.name for tool in (await session.list_tools()).tools}
+    if not {"capabilities", *allowed} <= names:
+        raise RuntimeError("Missing DAV tools")
+
+    async def call(name, args):
+        if name not in allowed | {"capabilities"}:
+            raise PermissionError()
+        response = await session.call_tool(name, args)
+        if response.isError or not isinstance(response.structuredContent, dict):
+            raise RuntimeError("Connector operation failed")
+        return response.structuredContent
+
+    caps = await call("capabilities", {"check_services": True})
+    if (
+        caps["backend"] != "protonlite"
+        or caps["read_only"]
+        or not required <= set(caps["grants"])
+        or any(caps["status"][s] != "connected" for s in services)
+    ):
+        raise PermissionError("DAV services unavailable")
+    return call
+
+
+async def run(state, calendars, allow_delete):
+    devices = Devices(state)
+    params = StdioServerParameters(command="/usr/local/bin/vultimail-mcp")
+    async with stdio_client(params) as streams, ClientSession(*streams) as session:
+        invoke = await checked(session, allow_delete, contacts_only=not calendars)
+        loop = asyncio.get_running_loop()
+        stopped = threading.Event()
+
+        def call(name, **kwargs):
+            if stopped.is_set():
+                raise RuntimeError("Connector unavailable")
+            future = asyncio.run_coroutine_threadsafe(invoke(name, kwargs), loop)
+            try:
+                return future.result(timeout=60)
+            except Exception:
+                stopped.set()
+                future.cancel()
+                print(
+                    "DAV paused. Verify the last operation and check private ProtonLite setup before restarting.",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                raise
+
+        with contextlib.closing(
+            sqlite3.connect(state / "names.sqlite", check_same_thread=False)
+        ) as db:
+            gateway = application(call, db, calendars, devices, allow_delete)
+
+            def guarded(env, respond):
+                if stopped.is_set():
+                    respond("503 Service Unavailable", [])
+                    return [b""]
+                return gateway(env, respond)
+
+            await asyncio.to_thread(
+                serve,
+                guarded,
+                listen="127.0.0.1:5232",
+                max_request_body_size=2**20,
+                expose_tracebacks=False,
+            )
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--state", type=Path, required=True)
+    parser.add_argument("--allow-delete", action="store_true")
+    scope = parser.add_mutually_exclusive_group()
+    scope.add_argument("--calendar", action="append")
+    scope.add_argument("--contacts-only", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--pair")
+    mode.add_argument("--revoke")
+    mode.add_argument(
+        "--setup-qr", action="store_true", help="Print a password-free camera QR"
+    )
+    parser.add_argument("--username", default=PRINCIPAL)
+    parser.add_argument(
+        "--url", type=origin, help="Private HTTPS origin for DAVx⁵ QR setup"
+    )
+    args = parser.parse_args()
+    os.umask(0o077)
+    if not re.fullmatch("[a-zA-Z0-9@._+-]{1,128}", args.username):
+        parser.error("Invalid DAV username")
+    if args.setup_qr:
+        if not args.url:
+            parser.error("Specify --url for camera setup")
+        show_setup(setup_uri(args.url, args.username), args.url, args.username, False)
+        return
+    if args.url and not args.pair:
+        parser.error("--url requires --pair or --setup-qr")
+    state = args.state
+    state.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if (
+        state.is_symlink()
+        or state.stat().st_uid != os.getuid()
+        or state.stat().st_mode & 0o077
+    ):
+        parser.error("Use a private state directory (0700)")
+    label = args.pair if args.pair is not None else args.revoke
+    if label is not None:
+        if not re.fullmatch("[A-Za-z0-9_-]{1,48}", label):
+            parser.error("Invalid device label")
+        path = state / (label + ".device")
+        if args.revoke is not None:
+            path.unlink()
+        else:
+            try:
+                secret = Devices(state).enroll(label, args.username, args.url)
+            except FileExistsError:
+                parser.error(
+                    "Label already paired or pending. Revoke it first to replace it."
+                )
+            if args.url:
+                show_setup(
+                    setup_uri(args.url, args.username, secret),
+                    args.url,
+                    args.username,
+                    True,
+                )
+            else:
+                print(secret)
+        return
+    logging.disable(logging.CRITICAL)
+    try:
+        asyncio.run(
+            run(
+                state,
+                [] if args.contacts_only else args.calendar or ["default"],
+                args.allow_delete,
+            )
+        )
+    except Exception:  # noqa: BLE001 - never print private connector errors
+        raise SystemExit(
+            "DAV stopped. Check device enrollment and the private ProtonLite setup."
+        ) from None
+
+
+if __name__ == "__main__":
+    main()

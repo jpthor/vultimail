@@ -23,3 +23,9 @@ jobs:
       - name: Ubuntu 24.04 with systemd
         if: matrix.host == 'ubuntu-systemd'
         run: sudo bash tests/linux.sh systemd
+  dav:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - run: bash deploy/install-dav.sh
+      - run: ~/.local/share/vultimail-dav/venv/bin/python -m unittest discover -s tests -p test_dav.py -v

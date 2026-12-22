@@ -9,3 +9,5 @@ config.json
 .DS_Store
 *-domains.html
 VultiMail-ubuntu.tar.gz
+*.device
+names.sqlite*

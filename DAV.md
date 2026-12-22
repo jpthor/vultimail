@@ -1,0 +1,94 @@
+# Private CardDAV and CalDAV for VultiMail
+
+This optional Linux user service connects one ProtonLite account to iPhone and DAVx⁵. It is experimental. Only offline tests have run. Start with a test account or disposable records, keep backups, and leave your existing phone defaults in place until both directions work on both phones.
+
+## What syncs
+
+- Contacts with an email address. The connector only enumerates the email index. Phone-only contacts do not appear, and saving a contact without email is rejected. A contact that loses its last email in Proton can disappear from the phone. Contact updates replace the whole vCard. Check custom fields and photos after edits.
+- The selected default calendar, from 90 days ago to 365 days ahead. Events outside the rolling window can disappear locally while remaining in Proton. Create a single event with a start and end and no attendees, recurrence or alarms. Edit its title, location, description or timed start and end. Use Proton for invitations, RSVP, recurrence, alarms, floating times, and moving all-day events. Disable default alerts on the phone for test events. Complex events may be read-only or cause sync errors.
+- Changes from Proton appear when the phone next requests a collection after its ten-minute cache expires. Initial reads and refreshes enumerate every visible record. Large collections can time out. Duplicate UIDs, including some recurrence exceptions, abort the collection refresh. Incremental DAV tokens live in memory and clients may need to rescan after a restart.
+- Phone writes go through the running connector. Edits require the last DAV ETag and use a provider snapshot. The provider cannot guarantee an atomic comparison and write. On a conflict, refresh the record and reconcile edits manually. On connector failure the gateway pauses. Verify the last change in Proton before restarting. Never blindly repeat an uncertain write.
+- Removal in Proton propagates to the phones. Phone-initiated deletion is disabled by default. The optional `--allow-delete` server flag authorizes paired devices to permanently delete individual contacts and eligible single events with an exact ETag. A client may issue many individual requests. Leave this off unless you accept that risk. Collection deletion is always blocked.
+
+## Install on the VultiMail host
+
+Use the existing unprivileged enrolled bot account. Do not run as root. Follow the [connector check](CONNECTOR.md#check-and-connect-the-bot) first. If it fails, stop and have the owner check the [private ProtonLite setup](PROTONLITE.md). Use `--contacts-only` for CardDAV alone. This requires connected Contacts with contact_details, contact_create and contact_edit. The default also requires Calendar with event_create and event_edit. It checks the actual MCP tool list and services before listening. It never needs the Proton password.
+
+From this checkout run
+
+```sh
+bash deploy/install-dav.sh
+base="$HOME/.local/share/vultimail-dav"
+dav() {
+    "$base/venv/bin/python" -I -B "$base/vultimail_dav.py" --state "$HOME/.local/state/vultimail-dav" "$@"
+}
+```
+
+For Contacts alone, run `dav --contacts-only` under the bot's supervisor. For a systemd user service, append `--contacts-only` to the installed unit's ExecStart line before starting. This limits all devices on that gateway. Leave it out if another device uses CalDAV. Reapply local unit edits after reinstalling.
+
+```sh
+systemctl --user daemon-reload
+systemctl --user enable --now vultimail-dav.service
+systemctl --user status vultimail-dav.service
+```
+
+Configure private HTTPS before pairing. The gateway accepts no logins until a device is enrolled.
+
+Without a user systemd manager, run `dav` in the foreground under a private process supervisor. Use one instance only. The host, user service and owner connector must remain running. To include another authorized calendar, append `--calendar default --calendar calendar-2` to the server command, using only aliases confirmed by the owner. The first explicit flag replaces the default list. Never reuse a state directory or device passwords for another account.
+
+To revoke a phone or cancel a pending QR, run `dav --revoke pixel` or `dav --revoke iphone`. This affects subsequent requests immediately. Revocation does not erase copies already on a phone.
+
+## Connect privately
+
+The service binds only to `127.0.0.1:5232`. Put a private HTTPS reverse proxy on the same host, reachable over your VPN. Use a dedicated hostname with a certificate both phones trust. Forward the entire origin including both well-known paths, DAV verbs, authorization and conditional headers. Disable access logs and body caching. Never expose the plaintext listener to the network.
+
+For example, on a host already using Caddy, adapt this block with a private DNS name and the server's VPN address. Supply a trusted certificate through your existing TLS configuration. Restrict the listener to the VPN in your firewall.
+
+```caddyfile
+dav.example.org {
+    bind 100.100.100.100
+    reverse_proxy 127.0.0.1:5232
+}
+```
+
+Basic authentication must travel over HTTPS. Each device has the same access to the selected collections. The gateway stores device password hashes, hashed UIDs and client resource filenames in its private state directory. Filenames can contain identifiers. Decrypted record bodies exist in process memory, in the HTTPS proxy and in the phones' native databases. Review backup settings and app permissions. The DAV endpoint offers no mail, Drive, or SimpleLogin operations.
+
+## Pair the phones
+
+### Pixel with a private one-time QR
+
+Confirm your actual VPN HTTPS origin first. The hostname below is an example. Disable proxy request logging for `/pair/` and avoid terminal recording. On the enrolled host, run this command privately as the bot after defining the `dav` function above.
+
+```sh
+dav --pair pixel --url https://dav.thor.am/ --username jp@thor.am
+```
+
+This prints a private QR and steps. In [DAVx⁵ 4.5.22 or later](https://manual.davx5.com/integration.html), use the in-app connection profile scanner within five minutes. The first GET consumes the link and returns a fresh device password to DAVx⁵. Complete login within another five minutes. If scanning fails, revoke the label and issue a new QR. Treat the private QR as a password. Never paste it into chat, send it to an online QR generator or share a screenshot. Select **Proton Contacts** only. Keep using Proton Calendar separately.
+
+### Manual login or shareable camera QR
+
+```sh
+dav --setup-qr --url https://dav.thor.am/ --username jp@thor.am
+```
+
+This prints a reusable username and server QR for a camera that opens davx5 links. It contains no credential and does not enroll a device. For manual pairing, run the appropriate command in a private terminal. Each prints a password once. Skip labels already paired by private QR.
+
+```sh
+dav --pair pixel --username jp@thor.am
+dav --pair iphone --username jp@thor.am
+```
+
+Use your private HTTPS hostname, the chosen username and the corresponding device password. The username is a DAV login label. The host selects the Proton account. Legacy pairings retain username `vulti` and the internal principal URL stays `/vulti/`.
+
+- **iPhone** — In Settings → Apps → Contacts → Contacts Accounts → Add Account → Other, add CardDAV. Under Apps → Calendar → Calendar Accounts, add CalDAV separately. Use SSL on port 443 for both. If discovery fails, try the principal URL `https://dav.example.org/vulti/`.
+- **GrapheneOS** — In DAVx⁵ add an account using URL and username. Enter `https://dav.example.org/`, grant Contacts and Calendar access, select the address book and calendar, then sync. Use a calendar app that reads Android calendar storage. Allow DAVx⁵ background operation in the same profile.
+
+For Contacts alone, skip the event checks. Verify one contact with an email and one timed event created in Proton appear on both phones. Change the phone number on iPhone and move the event on Pixel. Check both edits in Proton and on the opposite phone. Repeat with new disposable records created on each phone. Check that no extra copies, lost fields, or shifted times appear before changing defaults. Existing iCloud or Google records stay in their original accounts.
+
+## Offline tests
+
+From the checkout after installing, run
+
+```sh
+~/.local/share/vultimail-dav/venv/bin/python -m unittest discover -s tests -p test_dav.py -v
+```

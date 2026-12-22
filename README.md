@@ -4,6 +4,10 @@
 
 Connect a local agent to Proton Mail, Calendar, Contacts and Drive through one owner session and one MCP command. SimpleLogin has a separate authorization in the same wizard.
 
+## Phone sync
+
+The optional [CardDAV and CalDAV gateway](DAV.md) connects iPhone and DAVx⁵ to email-indexed contacts and selected calendars. It requires separate device pairing and private HTTPS. Review the sync limits before enabling it.
+
 ## Agent-triggered setup
 
 For a bot with an existing Vulti MCP pairing and no owner terminal, use [headless setup](HEADLESS.md). **For SimpleLogin in the same one-shot enrollment**, use the [SimpleLogin profile](HEADLESS.md#one-shot-setup-with-simplelogin) before approval. The metadata-only example excludes aliases.

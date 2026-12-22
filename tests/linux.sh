@@ -88,7 +88,7 @@ fi
 python=/opt/vultimail/venv/bin/python
 # Use a copy accessible to the unprivileged test account on both runners.
 work=$(mktemp -d)
-cp -R tests vendor deploy install.sh install-ubuntu.sh vultimail.py lite.py providers.py native.py suite.py simplelogin.py "$work/"
+cp -R tests vendor deploy install.sh install-ubuntu.sh vultimail_dav.py vultimail.py lite.py providers.py native.py suite.py simplelogin.py "$work/"
 chmod 755 "$work"
 cd "$work"
 "$python" -I -c 'import importlib.util; assert importlib.util.find_spec("protonlite") is None; assert importlib.util.find_spec("protonlite_provider.provider") is None'
