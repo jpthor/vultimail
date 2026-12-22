@@ -4,6 +4,8 @@ Connect a local agent to Proton Mail, Calendar, Contacts and Drive through one o
 
 ## Agent-triggered setup
 
+For a bot with an existing Vulti MCP pairing and no owner terminal, use [headless setup](HEADLESS.md).
+
 An owner can authorize Grok or another local bot to complete the first login using any [local credential helper](ENROLLMENT.md). The bot runs `vultimail-connect` with no arguments. The owner controls the account, helper, GPG key and service permissions.
 
 ## Interactive quick start

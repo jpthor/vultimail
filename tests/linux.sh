@@ -30,6 +30,23 @@ PYTEST
   test ! -e /etc/vultimail/config.json
   grep -q '@example.invalid' /etc/vultimail/retired-config.json
   vultimail-ctl status
+  # Verify that the service key and owner listener work without any TTY.
+  install -d -m 0700 -o box /home/box/.config/vultimail
+  install -m 0700 -o box tests/deny_agent.py /home/box/vulti-agent
+  profile=/home/box/.config/vultimail/agent.json
+  cat > "$profile" <<'PROFILE'
+{"bot":"box","username":"fixture@example.invalid","access":"metadata","senders":[],"contacts":false,
+"drive":"","calendars":[],"totp":false,"vulti":{"command":"/home/box/vulti-agent",
+"proton":{"id":"fixture","site":"proton.me","username":"fixture@example.invalid"}}}
+PROFILE
+  chmod 600 "$profile"
+  chown box "$profile"
+  vultimail-arm --approve --service-key < "$profile"
+  if result=$(runuser -u box -- vultimail-connect 2>&1); then exit 1; fi
+  [[ $result == *"Enrollment did not complete"* && $result != *synthetic-private* ]]
+  test -f /home/box/vulti-called
+  test ! -e /etc/vultimail/config.json
+  mv "$profile" "$profile.tested"
   runuser -u protonbridge -- /opt/vultimail/venv/bin/python -I -B - <tests/enroll_linux.py
   if result=$(runuser -u box -- vultimail-connect 2>&1); then exit 1; fi
   [[ $result == *"Enrollment did not complete"* && $result != *synthetic-private* ]]

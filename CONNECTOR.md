@@ -21,6 +21,8 @@ Choose an existing GPG key or press Enter to create one. Complete Proton sign-in
 
 ## Grok Bot upgrade with a separate login owner
 
+For a paired Vulti agent under `box` and no interactive owner terminal, follow [headless setup](HEADLESS.md).
+
 When an administrator installs from `box` and the trusted login account is `protonbridge` without general sudo, specify both existing accounts. Disconnect MCP clients for the listener restart. The installer accepts explicit names without an interactive prompt.
 
     sudo ./install.sh box --owner protonbridge

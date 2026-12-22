@@ -456,6 +456,10 @@ def main():
 
 def owner_action():
     private = all(os.isatty(fd) for fd in (0, 1, 2))
+    if sys.argv[1:] in (["--approve-headless","--service-key"], ["--approve-headless","--unlocked-key"]):
+        import enrollment
+        enrollment.arm(headless=sys.argv[2])
+        return
     if private and sys.argv[1:] == ["--disarm-agent"]:
         import enrollment
         enrollment.disarm()

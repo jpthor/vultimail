@@ -1,7 +1,8 @@
-"""Single-use owner-approved credential enrollment. The trigger never handles secrets."""
+"""Single-use owner-approved credential enrollment. Optional bot-side sources use a private socket."""
 
 import asyncio
 import grp
+import hashlib
 import json
 import logging
 import os
@@ -42,6 +43,10 @@ def profile(path):
         if info.st_size > 16384:
             raise ValueError()
         cfg = json.load(f)
+    return validate_profile(cfg)
+
+
+def validate_profile(cfg):
     required = {
         "bot",
         "username",
@@ -52,7 +57,7 @@ def profile(path):
         "senders",
         "totp",
     }
-    if set(cfg) - {"simplelogin"} != required or cfg["access"] not in (
+    if set(cfg) - {"simplelogin", "vulti"} != required or cfg["access"] not in (
         "metadata",
         "read-write",
     ):
@@ -91,6 +96,10 @@ def profile(path):
             "forwarding",
         }:
             raise ValueError()
+    if "vulti" in cfg:
+        import vulti_source
+
+        vulti_source.validate(cfg["vulti"], cfg)
     return cfg
 
 
@@ -119,7 +128,43 @@ def helper_identity():
     return (info.st_dev, info.st_ino, info.st_ctime_ns)
 
 
+def binding(cfg):
+    return (
+        hashlib.sha256(json.dumps(cfg, sort_keys=True, separators=(",", ":")).encode())
+        .hexdigest()
+        .encode()
+    )
+
+
+class RemoteSource:
+    """Owner end of the UID-checked enrollment connection. No executable crosses it."""
+
+    def __init__(self, conn):
+        self.conn = conn
+
+    async def read(self, kind):
+        def receive():
+            self.conn.settimeout(700)
+            self.conn.sendall(kind.encode() + b"\n")
+            with self.conn.makefile("rb") as stream:
+                line = stream.readline(65537)
+            if len(line) > 65536 or not line.endswith(b"\n"):
+                raise ValueError()
+            value = json.loads(line)
+            if (
+                not isinstance(value, str)
+                or not 0 < len(value.encode()) <= 8192
+                or any(c in value for c in "\x00\r\n")
+            ):
+                raise ValueError()
+            return value
+
+        return await asyncio.to_thread(receive)
+
+
 async def credential(kind, expected):
+    if isinstance(expected, RemoteSource):
+        return await expected.read(kind)
     """One fixed selector in argv, one bounded secret on a private pipe."""
     if (
         kind not in {"proton-password", "proton-totp", "simplelogin-api-key"}
@@ -304,7 +349,13 @@ def serve(listener, cfg, fingerprint, blocked, uid, deadline, helper, inode):
             conn.settimeout(3)
             try:
                 with conn.makefile("rb") as stream:
-                    if stream.readline(32) != REQUEST or stream.read(1):
+                    if helper is None:
+                        if (
+                            "vulti" not in cfg
+                            or stream.readline(96) != b"source " + binding(cfg) + b"\n"
+                        ):
+                            continue
+                    elif stream.readline(32) != REQUEST or stream.read(1):
                         continue
             except OSError:
                 continue
@@ -320,7 +371,8 @@ def serve(listener, cfg, fingerprint, blocked, uid, deadline, helper, inode):
                         raise PermissionError()
                     SOCKET.unlink()
                     listener.close()
-                    enrollment(cfg, fingerprint, blocked, tuple(helper))
+                    source = RemoteSource(conn) if helper is None else tuple(helper)
+                    enrollment(cfg, fingerprint, blocked, source)
             except BaseException:
                 conn.sendall(b"failed\n")
                 return
@@ -336,7 +388,43 @@ def disarm():
     print("Pending enrollment disarmed. Active account grants are unchanged.")
 
 
-def arm():
+def service_recipient():
+    """Explicit opt-in for an unattended, owner-local key. Never alter an existing key."""
+    marker = owner.STATE / "protonlite-recipient"
+    if marker.exists():
+        return marker.read_text()
+    # Batch GnuPG may not create its home on a fresh service account.
+    (Path.home() / ".gnupg").mkdir(mode=0o700, exist_ok=True)
+    status = subprocess.check_output(
+        [
+            "gpg",
+            "--no-options",
+            "--batch",
+            "--pinentry-mode",
+            "loopback",
+            "--passphrase",
+            "",
+            "--status-fd",
+            "1",
+            "--quick-generate-key",
+            "VultiMail service " + secrets.token_hex(12),
+            "rsa3072",
+            "encrypt",
+            "0",
+        ],
+        text=True,
+        timeout=120,
+    )
+    for line in status.splitlines():
+        if line.startswith("[GNUPG:] KEY_CREATED "):
+            fingerprint = line.split()[-1]
+            lite.session_name(fingerprint)
+            owner.save(marker, fingerprint)
+            return fingerprint
+    raise ValueError()
+
+
+def arm(*, headless=None):
     if not owner.delegated():
         raise SystemExit("Install with --owner before arming unattended enrollment.")
     owner.STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -344,31 +432,54 @@ def arm():
         raise SystemExit(
             "Disarm the previous request with vultimail-setup --disarm-agent first."
         )
-    cfg = profile(PROFILE)
+    if headless:
+        raw = sys.stdin.buffer.read(16385)
+        if len(raw) > 16384:
+            raise ValueError()
+        cfg = validate_profile(json.loads(raw))
+    else:
+        cfg = profile(PROFILE)
     uid = bot_uid(cfg)
     owner.prepare_socket(SOCKET.parent)
-    helper = helper_identity()
+    helper = None if "vulti" in cfg else helper_identity()
     blocked = json.loads(
         subprocess.check_output(
             ["sudo", "-n", "/usr/local/bin/vultimail-setup", "--policy"]
         )
     )
-    print(
-        "Review the exact one-time enrollment. Read-write includes sending and permanent deletion."
-    )
-    print("Credential helper:", HELPER)
-    print(
-        "Access applies to ALL members of vultimail-clients. Read-write enables all mail folders."
-    )
-    print(json.dumps(cfg, indent=2, ensure_ascii=True))
-    if (
-        input(
-            "Allow this bot to activate persistent access once within 15 minutes? [y/N] "
-        )
-        != "y"
+    if (owner.STATE / "protonlite.json").exists() or (
+        "simplelogin" in cfg and (owner.STATE / "simplelogin.json").exists()
     ):
-        return
-    fingerprint = owner.recipient()
+        raise SystemExit("Existing account. Use private vultimail-login.")
+    if headless:
+        if PROFILE.exists() and profile(PROFILE) != cfg:
+            raise SystemExit(
+                "A different owner profile exists. Review it privately first."
+            )
+        if headless == "--service-key":
+            fingerprint = service_recipient()
+        else:
+            fingerprint = (owner.STATE / "protonlite-recipient").read_text()
+    else:
+        print(
+            "Review the exact one-time enrollment. Read-write includes sending and permanent deletion."
+        )
+        print(
+            "Credential source:",
+            HELPER if helper else "Vulti MCP under the bot account",
+        )
+        print(
+            "Access applies to ALL members of vultimail-clients. Read-write enables all mail folders."
+        )
+        print(json.dumps(cfg, indent=2, ensure_ascii=True))
+        if (
+            input(
+                "Allow this bot to activate persistent access once within 15 minutes? [y/N] "
+            )
+            != "y"
+        ):
+            return
+        fingerprint = owner.recipient()
     target = owner.STATE / lite.session_name(fingerprint)
     if (
         target.exists()
@@ -386,12 +497,21 @@ def arm():
     )
     if (
         subprocess.check_output(
-            ["gpg", "--no-options", "--batch", "--decrypt"], input=encrypted
+            [
+                "gpg",
+                "--no-options",
+                "--batch",
+                *(["--pinentry-mode", "error"] if headless else []),
+                "--decrypt",
+            ],
+            input=encrypted,
         )
         != challenge
     ):
         raise PermissionError()
     owner.save(owner.STATE / "protonlite-recipient", fingerprint)
+    if headless and not PROFILE.exists():
+        owner.save(PROFILE, json.dumps(cfg))
     with socket.socket(socket.AF_UNIX) as listener:
         listener.bind(str(SOCKET))
         listener.listen(1)
@@ -426,6 +546,35 @@ def arm():
     print("Armed for one request. The bot can run vultimail-connect now.")
 
 
+async def offer(conn, cfg):
+    """Client owns its source selection. Never run a command received from a socket."""
+    import vulti_source
+
+    if pwd.getpwnam(cfg["bot"]).pw_uid != os.getuid():
+        raise PermissionError()
+    conn.sendall(b"source " + binding(cfg) + b"\n")
+    conn.settimeout(1900)
+    with conn.makefile("rb") as stream:
+        request = await asyncio.to_thread(stream.readline, 64)
+        if request != b"proton-password\n":
+            raise PermissionError()
+        async with vulti_source.open_source(cfg["vulti"]) as get:
+            for selector in ["proton-password", "proton-totp", "simplelogin-api-key"]:
+                if selector == "proton-totp" and not cfg["totp"]:
+                    continue
+                if selector == "simplelogin-api-key" and "simplelogin" not in cfg:
+                    continue
+                if request != selector.encode() + b"\n":
+                    if selector == "proton-totp":
+                        continue
+                    raise PermissionError()
+                secret = await get(selector)
+                conn.sendall(json.dumps(secret).encode() + b"\n")
+                request = await asyncio.to_thread(stream.readline, 64)
+            if request != b"connected\n":
+                raise PermissionError()
+
+
 def trigger():
     if os.getuid() == 0:
         raise PermissionError()
@@ -437,14 +586,23 @@ def trigger():
         conn.connect(str(SOCKET))
         if peer(conn) != uid:
             raise PermissionError()
-        conn.sendall(REQUEST)
-        conn.shutdown(socket.SHUT_WR)
-        conn.settimeout(1900)
-        with conn.makefile("rb") as stream:
-            if stream.readline(32) != b"connected\n":
+        cfg = profile(PROFILE) if PROFILE.exists() else {}
+        if "vulti" in cfg:
+            try:
+                asyncio.run(offer(conn, cfg))
+            except Exception:
                 raise SystemExit(
-                    "Enrollment did not complete. Stop and refer the owner to private setup."
-                )
+                    "Enrollment did not complete. Check profile matching and owner approval privately."
+                ) from None
+        else:
+            conn.sendall(REQUEST)
+            conn.shutdown(socket.SHUT_WR)
+            conn.settimeout(1900)
+            with conn.makefile("rb") as stream:
+                if stream.readline(32) != b"connected\n":
+                    raise SystemExit(
+                        "Enrollment did not complete. Stop and refer the owner to private setup."
+                    )
     print("Connected. Run vultimail-status and discover tools through vultimail-mcp.")
 
 
