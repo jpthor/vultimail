@@ -59,7 +59,11 @@ if [[ $full == yes ]]; then
 fi
 python3 -m venv "$base/lite-venv"
 "$base/lite-venv/bin/python" -Im pip --isolated install --only-binary=:all: --require-hashes -r requirements-protonlite.txt
-"$base/lite-venv/bin/python" -I -c 'import protonlite; assert protonlite.__version__ == "0.4.0+jpthor.3"'
+"$base/lite-venv/bin/python" -I -c 'import protonlite; assert protonlite.__version__ == "0.4.0+jpthor.4"'
+# SimpleLogin runs under the owner's HTTP environment. Copy only its standalone
+# client from the verified SDK, keeping Proton session code out of the MCP venv.
+sdk=$("$base/lite-venv/bin/python" -I -c 'from pathlib import Path; import protonlite_provider as p; print(Path(p.__file__).parent)')
+
 install -m 0644 deploy/protonlite_service.py deploy/PROTONLITE-NOTICES.md deploy/owner.py "$base/"
 install -m 0755 deploy/vultimail-{setup,adapters} /usr/local/bin/
 install -d /etc/systemd/user
@@ -70,7 +74,11 @@ fi
 getent group vultimail-clients >/dev/null || groupadd --system vultimail-clients
 python3 -m venv "$base/venv"
 "$base/venv/bin/python" -Im pip --isolated install --only-binary=:all: --require-hashes -r requirements.txt
-install -m 0644 vultimail.py lite.py native.py suite.py simplelogin.py management.py configure.py deploy/check.py "$base/"
+alias_pkg=$("$base/venv/bin/python" -I -c 'import sysconfig; print(sysconfig.get_path("purelib"))')/protonlite_provider
+install -d -m 0755 "$alias_pkg"
+install -m 0644 "$sdk"/{__init__,simplelogin}.py "$alias_pkg/"
+"$base/venv/bin/python" -I -c 'from protonlite_provider.simplelogin import API'
+install -m 0644 vultimail.py lite.py providers.py native.py suite.py simplelogin.py management.py configure.py deploy/check.py "$base/"
 install -m 0755 deploy/vultimail-{mcp,configure,ctl,login,status} /usr/local/bin/
 "$base/venv/bin/python" -I -B "$base/vultimail.py" </dev/null
 if [[ $mode == systemd ]]; then

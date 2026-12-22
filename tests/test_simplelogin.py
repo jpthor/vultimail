@@ -1,6 +1,7 @@
 import asyncio
 import json
 from pathlib import Path
+import sys
 import socketserver
 import tempfile
 import threading
@@ -14,6 +15,11 @@ from mcp.server.fastmcp.exceptions import ToolError
 import simplelogin as sl
 import vultimail
 from deploy import owner
+
+# Exercise the source distribution without adding the SDK to the worker environment.
+(wheel,) = (Path(__file__).resolve().parents[1] / "vendor").glob("protonlite-*.whl")
+with patch.object(sys, "path", [str(wheel), *sys.path]):
+    from protonlite_provider import simplelogin as alias_api
 
 
 class SimpleLoginTests(unittest.TestCase):
@@ -58,7 +64,7 @@ class SimpleLoginTests(unittest.TestCase):
         tools = {t.name: t for t in asyncio.run(self.host().list_tools())}
         for name, perm in sl.TOOLS.items():
             self.assertEqual(name in tools, perm == "read")
-        self.responses.append(dict.fromkeys(sl.STATS, 2))
+        self.responses.append(dict.fromkeys(alias_api.STATS, 2))
         result = self.call("capabilities", check_services=True)
         self.assertEqual(result["status"]["simplelogin"], "connected")
         self.assertNotIn(self.local["token"], str(result))
@@ -163,7 +169,7 @@ class SimpleLoginTests(unittest.TestCase):
 
     def test_saved_simplelogin_setup_keeps_key_out_of_worker(self):
         owner.save(self.path / "simplelogin.json", json.dumps(self.server.config))
-        self.responses.extend([dict.fromkeys(sl.STATS, 0)] * 2)
+        self.responses.extend([dict.fromkeys(alias_api.STATS, 0)] * 2)
         with (patch.object(owner, "STATE", self.path),
               patch.object(owner, "start") as start,
               patch.object(owner, "run") as run,

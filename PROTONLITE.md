@@ -1,6 +1,6 @@
 # Native ProtonLite setup
 
-[The bundled fork](https://github.com/jpthor/protonlite/tree/3181ff0109436c4c9c063a196fee3ed428f0e08e) is the default for new installations. It runs as the trusted owner in a separate Python environment. Bridge, Carbonate and rclone are unnecessary for this path.
+[The bundled fork](vendor/README.md) is the default for new installations. It runs as the trusted owner in a separate Python environment. Bridge, Carbonate and rclone are unnecessary for this path.
 
 ## Install
 

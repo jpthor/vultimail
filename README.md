@@ -17,7 +17,7 @@ Restart the bot to pick up group membership. Run `vultimail-status` as the bot, 
 - [Native operations, limitations and recovery](PROTONLITE.md)
 - [Existing Bridge and DAV installations](SUITE.md)
 
-The bundled ProtonLite fork uses unofficial APIs. Existing configurations stay active on upgrade until the owner switches them. Native operation requires the local owner service to be running.
+The [provider interface](PROVIDERS.md) connects VultiMail to the bundled ProtonLite fork, which uses unofficial APIs. Existing configurations stay active on upgrade until the owner switches them. Native operation requires the local owner service to be running.
 
 ## Optional custom domain
 

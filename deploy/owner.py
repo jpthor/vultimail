@@ -134,7 +134,7 @@ def configure_simplelogin(*, attach=True):
             "delete": input("Allow permanent alias deletion? [y/N] ") == "y",
         }
     print("Checking SimpleLogin API access.")
-    simplelogin.API(adapter["key"]).simplelogin_stats()
+    simplelogin.client(adapter["key"]).simplelogin_stats()
     run("sudo", "install", "-d", "-m", "0711", "-o", str(os.getuid()),
         str(simplelogin.SOCKET.parent))
     save(path, json.dumps(adapter))

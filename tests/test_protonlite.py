@@ -5,15 +5,21 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+import sys
 from types import SimpleNamespace as Row
 from unittest.mock import Mock, patch
 
 from mcp.server.fastmcp.exceptions import ToolError
 
 import lite
+import providers
 import vultimail as vm
 from deploy import owner
-from deploy import protonlite_service as service
+
+# Exercise the source distribution without adding the SDK to the worker environment.
+(wheel,) = (Path(__file__).resolve().parents[1] / "vendor").glob("protonlite-*.whl")
+with patch.object(sys, "path", [str(wheel), *sys.path]):
+    from deploy import protonlite_service as service
 
 
 def message(address, labels=("0",), unread=True):
@@ -60,8 +66,9 @@ class Pilot(unittest.TestCase):
         self.client.drive.return_value.list_folder.return_value = [
             {"name": "Test", "type": "file", "size": 4, "id": "private-id"}
         ]
-        self.reader = service.Reader(self.client, self.policy)
+        self.reader = service.ProtonProvider(self.client, self.policy)
         self.server = service.Server(str(lite.SOCKET), service.Handler)
+        self.server.token = self.cfg["token"]
         self.server.reader = self.reader
         self.addCleanup(self.server.server_close)
         threading.Thread(
@@ -151,7 +158,7 @@ class Pilot(unittest.TestCase):
         )
         native_names = {t.name for t in asyncio.run(standalone.list_tools())}
         self.assertFalse(original.keys() - native_names)
-        self.assertEqual(len(after), 104 + len(lite.native.TOOLS))
+        self.assertEqual(len(after), 104 + len(providers.native.TOOLS))
         self.assertEqual(
             original,
             {k: v for k, v in after.items() if not k.startswith("protonlite_")},
@@ -160,7 +167,7 @@ class Pilot(unittest.TestCase):
             {"empty_trash", "empty_spam", "simplelogin_stats", "send_email"}
             <= original.keys()
         )
-        self.assertTrue({"protonlite_" + name for name in lite.TOOLS} <= after.keys())
+        self.assertTrue({"protonlite_" + name for name in providers.TOOLS} <= after.keys())
         self.assertIn("protonlite_empty_trash", after)
         self.assertEqual(self.call("capabilities")["backend"], "hybrid")
         self.assertNotIn("b" * 64, str(self.call("protonlite_capabilities")))
@@ -547,7 +554,7 @@ class Pilot(unittest.TestCase):
         drive.download.return_value = ("Test", "text/plain", b"text")
         digest = self.call("download_file", path="Test")["sha256"]
         drive.download.assert_called_once_with(
-            "Approved/Test", expected_revision="rev", size_limit=service.MAX_BYTES
+            "Approved/Test", expected_revision="rev", size_limit=service.provider.MAX_BYTES
         )
         for path in ("Test", "../test", "dir/../test", "/foo", "bad\\path"):
             with self.assertRaises(ToolError):
@@ -667,7 +674,7 @@ class Pilot(unittest.TestCase):
     def test_native_transport(self):
         http = Mock()
         http.request.return_value.status_code = 200
-        service.restrict_transport(http, ["draft", "organize"])
+        service.provider.restrict_transport(http, ["draft", "organize"])
         base = "https://mail.proton.me/api/"
         http.request("POST", base + "mail/v4/messages")
         http.request("PUT", base + "mail/v4/messages/label")
@@ -838,7 +845,7 @@ class Pilot(unittest.TestCase):
         http = Mock()
         original = http.request
         original.return_value.status_code = 200
-        service.restrict_transport(http)
+        service.provider.restrict_transport(http)
         base = "https://mail.proton.me/api/"
         for method, url in [
             ("DELETE", base + "mail"),
@@ -1098,9 +1105,9 @@ class PrivateSetup(unittest.TestCase):
             gpg.assert_called_once()
         client = Mock()
         client.api.get.return_value = {"User": {"ID": "owner"}}
-        service.check_account(client, {"user_id": "owner"})
+        service.provider.check_account(client, {"user_id": "owner"})
         with self.assertRaises(PermissionError):
-            service.check_account(client, {"user_id": "wrong"})
+            service.provider.check_account(client, {"user_id": "wrong"})
 
     def test_read_write_setup(self):
         with tempfile.TemporaryDirectory() as tmp:
