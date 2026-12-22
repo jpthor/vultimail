@@ -2,11 +2,11 @@
 
 Use only the local command `/usr/local/bin/vultimail-mcp` over MCP stdio for mailbox access. Pass no arguments or credentials. Use the check in [CONNECTOR.md](CONNECTOR.md#check-and-connect-the-bot) to verify access.
 
-Never open a Proton sign-in page, reuse browser cookies, or request passwords, recovery material or login codes. If access fails, stop and report the failure. Ask the owner to check the connector and, if necessary, sign in privately using `vultimail-login` for native setup or `vultimail-login --bridge` for legacy Bridge. Leave interactive prompts and `vultimail-configure` to the owner. Never capture the terminal or Bridge's `info` output. Do not switch users or elevate privileges to access mail.
+Never open a Proton sign-in page, reuse browser cookies, or request passwords, recovery material or login codes. If access fails, stop and report the failure. Ask the owner to check the connector and, if necessary, sign in privately using `vultimail-login`. Leave interactive prompts and configuration to the owner. Never capture the terminal or Bridge's `info` output. Do not switch users or elevate privileges to access mail.
 
 Use the same MCP connection for Calendar, Contacts, Drive and SimpleLogin. Call capabilities with {"check_services":true} before using an optional service. Leave vultimail-setup and all adapter commands to the owner. If an adapter is unavailable, report it and stop. Never fall back to a web session.
 
-When capabilities reports the ProtonLite backend, use only listed tools within the owner-authorized scope. A read-only pilot permits only metadata. Obtain explicit approval before sending mail or forwarding its contents and attachments. Stop on failure and refer the owner to the private ProtonLite setup guide. Never read its session files, invoke its CLI or switch providers.
+When capabilities reports the ProtonLite backend, use only listed tools within the owner-authorized scope. Read-only access permits only metadata. Obtain explicit approval before sending mail or forwarding its contents and attachments. Stop on failure and refer the owner to the private ProtonLite setup guide. Never read its session files, invoke its CLI or switch providers.
 
 For mail cleanup, use the source folder and message ID together. Delete moves to Trash. Never infer permission to empty Trash or Spam from a request to delete or move messages. Preview the requested folder, report the eligible count and obtain explicit owner approval before submitting the matching confirmation. If the preview changes, ask again. After a failure inspect the folder before retrying.
 

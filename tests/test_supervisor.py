@@ -1,25 +1,21 @@
 import asyncio
 import grp
-import hashlib
 import json
 import os
 from pathlib import Path
 import pwd
 import socket
-import socketserver
-import ssl
 import stat
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 import unittest
 
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
-from test_connector import MAIL, Bridge
+
 
 ROOT = Path(__file__).resolve().parents[1]
 SUPERVISOR = ROOT / "deploy" / "vultimail-supervisor.py"
@@ -34,38 +30,15 @@ def current_group():
 
 
 class Supervisor(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls.temp = tempfile.TemporaryDirectory()
-        cls.path = Path(cls.temp.name)
-        cert, key = cls.path / "cert.pem", cls.path / "key.pem"
-        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
-                        "-keyout", key, "-out", cert, "-days", "1", "-subj", "/CN=test"],
-                       check=True, stderr=subprocess.DEVNULL)
-        cls.bridge = socketserver.ThreadingTCPServer(("127.0.0.1", 0), Bridge)
-        cls.bridge.ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        cls.bridge.ctx.load_cert_chain(cert, key)
-        cls.pin = hashlib.sha256(ssl.PEM_cert_to_DER_cert(cert.read_text())).hexdigest()
-        threading.Thread(target=cls.bridge.serve_forever, daemon=True).start()
-
-    @classmethod
-    def tearDownClass(cls):
-        cls.bridge.shutdown()
-        cls.bridge.server_close()
-        cls.temp.cleanup()
-
     def setUp(self):
-        self.bridge.logged_in = 0
-        self.bridge.commands = []
-        self.bridge.size = len(MAIL)
         self.runtime = Path(tempfile.mkdtemp(prefix="vultimail-run-"))
         self.addCleanup(lambda: subprocess.run(["rm", "-rf", str(self.runtime)], check=False))
         self.socket_path = self.runtime / "vultimail.sock"
         self.config = self.runtime / "config.json"
         self.log = self.runtime / "vultimail.log"
         self.pidfile = self.runtime / "supervisor.pid"
-        cfg = dict(username="user", password="fake-secret", sha256=self.pin, tls="starttls",
-                   port=self.bridge.server_address[1], folders=["INBOX"], blocked_senders=[])
+        cfg = dict(backend="protonlite",protonlite=dict(uid=os.getuid() or 1,
+                   token="a"*64,services=["calendar","contacts","drive"]))
         self.config.write_text(json.dumps(cfg))
         os.chmod(self.config, 0o600)
         python = sys.executable
@@ -139,14 +112,13 @@ class Supervisor(unittest.TestCase):
                 tools = (await session.list_tools()).tools
                 self.assertEqual(len(tools), 7)
                 self.assertTrue(all(tool.annotations.readOnlyHint for tool in tools))
-                result = await session.call_tool("list_unread_emails", {"limit": 1})
+                result = await session.call_tool("capabilities", {})
                 self.assertFalse(result.isError, result.content)
                 payload = json.loads(result.content[0].text)
-                self.assertEqual("45:12", payload["messages"][0]["id"])
+                self.assertEqual("protonlite", payload["backend"])
         asyncio.run(exercise())
-        self.assertGreaterEqual(self.bridge.logged_in, 1)
         log = self.log.read_text() if self.log.exists() else ""
-        self.assertNotIn("fake-secret", log)
+        self.assertNotIn("a"*64, log)
         self.assertNotIn("Private subject", log)
 
     def test_rejects_clients_outside_group(self):
@@ -181,7 +153,6 @@ class Supervisor(unittest.TestCase):
             data = b""
         client.close()
         self.assertEqual(data, b"")
-        self.assertEqual(self.bridge.logged_in, 0)
 
     def test_max_connections(self):
         held = [self.connect() for _ in range(4)]
@@ -211,7 +182,7 @@ class Supervisor(unittest.TestCase):
             time.sleep(0.05)
         self.assertTrue(copies)
         copied = json.loads(copies[0].read_text())
-        self.assertEqual(copied["username"], "user")
+        self.assertEqual(copied["protonlite"]["token"], "a"*64)
         self.assertEqual(copies[0].stat().st_mode & 0o777, 0o600)
         self.assertEqual(copies[0].parent.stat().st_mode & 0o777, 0o700)
         self.assertNotEqual(copies[0].resolve(), self.config.resolve())

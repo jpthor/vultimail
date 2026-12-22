@@ -12,7 +12,6 @@ from unittest.mock import Mock, patch
 from mcp.server.fastmcp.exceptions import ToolError
 
 import lite
-import providers
 import vultimail as vm
 from deploy import owner
 
@@ -92,90 +91,6 @@ class Pilot(unittest.TestCase):
         self.host = vm.configured_server(
             {"backend": "protonlite", "protonlite": self.cfg}
         )
-
-    def test_hybrid_preserves_all_tools_and_rollback(self):
-        old = dict(
-            folders=list(lite.LABELS),
-            sha256="0" * 64,
-            blocked_senders=["@blocked.invalid"],
-            smtp={"from": ["owner@example.org"]},
-            mail_actions=[
-                "organize",
-                "draft",
-                "send",
-                "empty_spam",
-                "empty_trash",
-                "folders",
-                "attachments",
-            ],
-            dav={
-                name: dict(
-                    write=True,
-                    delete=True,
-                    attendees=["owner@example.org"],
-                    versions_folder="Versions",
-                    trash_folder="Bin",
-                    delete_directories=True,
-                    shares={"team": {"delete": True}},
-                    url="http://127.0.0.1:8080/test/",
-                )
-                for name in lite.SERVICES
-            },
-            simplelogin=dict(token="b" * 64, write=True, delete=True, forwarding=True),
-        )
-        self.expanded()
-        path = self.root / "config.json"
-        with self.assertRaises(SystemExit):
-            owner.activate_lite(path, self.cfg, [], hybrid=True)
-        owner.save(path, json.dumps(old))
-        owner.activate_lite(path, self.cfg, old["blocked_senders"], hybrid=True)
-        with patch.dict(os.environ, CREDENTIALS_DIRECTORY=str(self.root)):
-            combined = vm.settings()
-
-        def registry(cfg):
-            host = vm.FastMCP("test")
-            for name in (
-                "read_email",
-                "read_attachment",
-                "search_emails",
-                "list_unread_emails",
-            ):
-                host.add_tool(getattr(vm, name), annotations=vm.SAFE)
-            vm.register_mail(host, cfg)
-            return host, {
-                tool.name: tool.model_dump() for tool in asyncio.run(host.list_tools())
-            }
-
-        _, original = registry(old)
-        self.host, after = registry(combined)
-        self.assertEqual(len(original), 67)
-        standalone = vm.configured_server(
-            dict(
-                backend="protonlite",
-                protonlite=self.cfg,
-                simplelogin=old["simplelogin"],
-            )
-        )
-        native_names = {t.name for t in asyncio.run(standalone.list_tools())}
-        self.assertFalse(original.keys() - native_names)
-        self.assertEqual(len(after), 104 + len(providers.native.TOOLS))
-        self.assertEqual(
-            original,
-            {k: v for k, v in after.items() if not k.startswith("protonlite_")},
-        )
-        self.assertTrue(
-            {"empty_trash", "empty_spam", "simplelogin_stats", "send_email"}
-            <= original.keys()
-        )
-        self.assertTrue({"protonlite_" + name for name in providers.TOOLS} <= after.keys())
-        self.assertIn("protonlite_empty_trash", after)
-        self.assertEqual(self.call("capabilities")["backend"], "hybrid")
-        self.assertNotIn("b" * 64, str(self.call("protonlite_capabilities")))
-        with patch.object(vm, "connect") as bridge:
-            self.call("protonlite_search_emails")
-            bridge.assert_not_called()
-        owner.restore_lite(path, self.cfg["uid"])
-        self.assertEqual(json.loads(path.read_text()), old)
 
     def test_native_poll_and_forward(self):
         self.expanded()
@@ -668,7 +583,7 @@ class Pilot(unittest.TestCase):
         caps = self.call("capabilities")
         self.assertFalse(caps["read_only"])
         self.assertTrue(all(p["delete"] for p in caps["service_permissions"].values()))
-        owner.restore_lite(path, self.cfg["uid"])
+        owner.reset_lite(path, self.cfg["uid"])
         self.assertFalse(path.exists())
 
     def test_native_transport(self):
@@ -702,9 +617,6 @@ class Pilot(unittest.TestCase):
             },
         )
         self.assertTrue(all(t.annotations.readOnlyHint for t in tools))
-        self.assertIn(
-            "read_email", {t.name for t in asyncio.run(vm.server.list_tools())}
-        )
         caps = self.call("capabilities")
         self.assertTrue(caps["read_only"])
         self.assertNotIn(self.cfg["token"], str(caps))
@@ -763,7 +675,7 @@ class Pilot(unittest.TestCase):
             lite.call(dict(self.cfg, uid=self.cfg["uid"] + 1), "drive", limit=1)
         self.assertEqual(self.client.mock_calls, [])
 
-    def test_failure_is_sanitized_and_never_calls_bridge(self):
+    def test_failure_is_sanitized_and_stops(self):
         self.client.list_contact_emails.side_effect = RuntimeError("private-secret")
         status = self.call("capabilities", check_services=True)["status"]
         self.assertEqual(
@@ -779,39 +691,34 @@ class Pilot(unittest.TestCase):
             self.call("list_contacts")
         self.assertNotIn("private-secret", str(error.exception))
         with (
-            patch.object(vm, "connect") as bridge,
             patch.object(lite, "SOCKET", self.root / "absent"),
         ):
             with self.assertRaises(ToolError):
                 self.call("list_unread_emails")
-            bridge.assert_not_called()
 
-    def test_activation_and_rollback(self):
+    def test_cutover_and_reset_never_reactivate_old_credentials(self):
+        from deploy.cutover import retire
         path = self.root / "config.json"
-        old = {
-            "folders": ["INBOX"],
-            "password": "bridge-secret",
-            "blocked_senders": ["@deny"],
-            "simplelogin": {"token": "write-token", "write": True},
-        }
+        old = {"folders": ["INBOX"], "sha256": "0"*64, "password": "old", "blocked_senders": ["@deny"]}
         path.write_text(json.dumps(old))
+        with self.assertRaises(vm.Refused):
+            vm.configured_server(old)
+        retire(path)
+        backup = self.root / "retired-config.json"
+        self.assertEqual(json.loads(backup.read_text()), old)
+        self.assertEqual(backup.stat().st_mode & 0o777, 0o600)
         with self.assertRaises(ValueError):
             owner.activate_lite(path, self.cfg, [])
         owner.activate_lite(path, self.cfg, ["@deny"])
-        self.assertEqual(
-            json.loads(path.read_text()),
-            {"backend": "protonlite", "protonlite": self.cfg},
-        )
-        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
-        self.assertEqual(
-            (self.root / "before-protonlite.json").stat().st_mode & 0o777, 0o600
-        )
+        retire(path)
+        self.assertEqual(json.loads(path.read_text()), {"backend":"protonlite", "protonlite":self.cfg})
         with self.assertRaises(SystemExit):
-            owner.activate_lite(path, self.cfg, [])
-        owner.restore_lite(path, self.cfg["uid"])
-        self.assertEqual(json.loads(path.read_text()), old)
+            owner.reset_lite(path, self.cfg["uid"]+1)
+        owner.reset_lite(path, self.cfg["uid"])
+        self.assertFalse(path.exists())
+        self.assertEqual(owner.previous_policy(path), ["@deny"])
 
-    def test_fresh_install_and_no_default_dav(self):
+    def test_fresh_install_without_optional_services(self):
         path = self.root / "config.json"
         owner.activate_lite(path, dict(self.cfg, services=[]), [])
         with patch.dict(os.environ, CREDENTIALS_DIRECTORY=str(self.root)):
@@ -820,26 +727,15 @@ class Pilot(unittest.TestCase):
             {t.name for t in asyncio.run(host.list_tools())},
             {"capabilities", "list_unread_emails", "search_emails"},
         )
-        owner.restore_lite(path, self.cfg["uid"])
+        owner.reset_lite(path, self.cfg["uid"])
         self.assertFalse(path.exists())
-
-    def test_read_only_simplelogin(self):
-        path = self.root / "config.json"
-        path.write_text(
-            json.dumps({"folders": ["INBOX"], "simplelogin": {"token": "local"}})
-        )
-        owner.activate_lite(path, self.cfg, [])
-        tools = asyncio.run(
-            vm.configured_server(json.loads(path.read_text())).list_tools()
-        )
-        self.assertIn("list_aliases", {t.name for t in tools})
-        self.assertTrue(all(t.annotations.readOnlyHint for t in tools))
 
     def test_no_existing_inbox_permission(self):
         path = self.root / "config.json"
-        path.write_text('{"folders":["Archive"]}')
+        from deploy.cutover import retire
+        path.write_text('{"folders":["Archive"],"sha256":"test"}')
         with self.assertRaises(SystemExit):
-            owner.activate_lite(path, self.cfg, [])
+            retire(path)
 
     def test_network_policy(self):
         http = Mock()
@@ -1031,7 +927,7 @@ class PrivateSetup(unittest.TestCase):
             patch.object(owner, "setup_lite") as setup,
         ):
             owner.login()
-            setup.assert_called_once_with("--protonlite-rw")
+            setup.assert_called_once_with(read_only=False)
             policy = dict(token="b" * 64, uid=123, services=[], user_id="private")
             owner.save(Path(tmp) / "protonlite.json", json.dumps(policy))
             with (
@@ -1143,10 +1039,10 @@ class PrivateSetup(unittest.TestCase):
                 ),
                 patch(
                     "subprocess.check_output",
-                    side_effect=[json.dumps([[], False]), json.dumps(details)],
+                    side_effect=[json.dumps([]), json.dumps(details)],
                 ),
             ):
-                owner.setup_lite("--protonlite-rw")
+                owner.setup_lite(read_only=False)
             local, _ = json.loads(run.call_args.kwargs["input"])
             self.assertEqual(set(local["grants"]), set(lite.GRANTS))
             self.assertEqual(local["folders"], list(lite.LABELS))

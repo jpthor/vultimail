@@ -177,7 +177,7 @@ BASE = frozenset({"mail", "probe", *SERVICES})
 OPERATIONS = BASE.union(TOOLS)
 
 
-def register(host, provider: Provider, scope: dict, *, aliases=None, prefix=""):
+def register(host, provider: Provider, scope: dict, *, aliases=None):
     """Intersect provider support and owner grants before exposing any tools."""
     from suite import READ, WRITE, Denied, guarded
 
@@ -213,7 +213,7 @@ def register(host, provider: Provider, scope: dict, *, aliases=None, prefix=""):
         allowed.add("probe")
 
     def tool(fn):
-        return host.tool(name=prefix + fn.__name__, annotations=READ)(guarded(fn))
+        return host.tool(name=fn.__name__, annotations=READ)(guarded(fn))
 
     def request(operation, **kwargs):
         try:
@@ -238,7 +238,7 @@ def register(host, provider: Provider, scope: dict, *, aliases=None, prefix=""):
                 "Provider unavailable or request outside scope. Stop and ask the owner. Verify state before retrying writes."
             ) from None
 
-    sl = None if prefix else aliases
+    sl = aliases
     if sl:
         import simplelogin
 
@@ -387,7 +387,7 @@ def register(host, provider: Provider, scope: dict, *, aliases=None, prefix=""):
         def proxy(**kwargs):
             return request(name, **kwargs)
 
-        host.tool(name=prefix + name, annotations=READ if read else WRITE)(
+        host.tool(name=name, annotations=READ if read else WRITE)(
             guarded(proxy)
         )
 
@@ -400,7 +400,7 @@ def register(host, provider: Provider, scope: dict, *, aliases=None, prefix=""):
         if name not in allowed:
             return fn
         annotations = WRITE if mutates(name) else READ
-        return host.tool(name=prefix + name, annotations=annotations)(guarded(fn))
+        return host.tool(name=name, annotations=annotations)(guarded(fn))
 
     @expose
     def list_folders() -> dict[str, object]:

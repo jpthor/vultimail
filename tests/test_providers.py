@@ -78,9 +78,8 @@ class Providers(unittest.TestCase):
         self.assertEqual(
             asyncio.run(second.call_tool("empty_trash", {}))[1]["eligible"], 0
         )
-        with patch.object(vm, "connect") as bridge, self.assertRaises(ToolError) as err:
+        with self.assertRaises(ToolError) as err:
             self.call("read_email", message_id="abc")
-        bridge.assert_not_called()
         self.assertNotIn("private failure", str(err.exception))
 
     def test_reject_unknown_backend_service_and_cross_provider_credentials(self):

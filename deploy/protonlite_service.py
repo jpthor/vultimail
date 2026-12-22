@@ -15,7 +15,6 @@ import lite
 from protonlite_provider import provider
 from protonlite_provider.provider import ProtonProvider
 
-SESSION = Path("protonlite-session.json")
 POLICY = Path("protonlite.json")
 
 
@@ -25,10 +24,6 @@ def session_path():
     if __version__ != "0.4.0+jpthor.4":
         raise PermissionError()
     return Path(lite.session_name(Path("protonlite-recipient").read_text()))
-
-
-def protect(fingerprint):
-    provider.protect(SESSION, Path(lite.session_name(fingerprint)))
 
 
 class Deadline(BaseException):
@@ -84,9 +79,6 @@ def main():
         return
     with open("protonlite.lock", "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        if len(sys.argv) == 3 and sys.argv[1] == "--protect":
-            protect(sys.argv[2])
-            return
         if sys.argv[1:] in (["--calendars"], ["--identity"]):
             client = provider.open_client(session_path())
             print(

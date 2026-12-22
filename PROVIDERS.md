@@ -1,6 +1,6 @@
 # Account providers
 
-VultiMail selects one account provider per native MCP server. The production registry in [vultimail.py](vultimail.py) currently has one entry, ProtonLite. Bridge and hybrid are explicit compatibility modes. Unknown names, provider mismatches and service failures stop the operation. There is no automatic fallback. Configuration cannot import a plugin or supply executable code.
+VultiMail selects one account provider per native MCP server. The production registry in [vultimail.py](vultimail.py) currently has one entry, ProtonLite. The MCP server requires an explicit provider. Unknown names, provider mismatches and service failures stop the operation. There is no automatic fallback. Configuration cannot import a plugin or supply executable code.
 
 ## Responsibilities
 

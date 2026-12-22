@@ -58,3 +58,28 @@ vultimail_init_mode() {
     printf 'standalone\n'
   fi
 }
+
+# The installer, MCP client and login owner can be three distinct roles.
+vultimail_check_roles() {
+  local bot=$1 owner=$2 groups
+  vultimail_bot_user_ok "$bot" && [[ $bot != vultimail ]] ||
+    { echo 'Specify an existing non-root bot distinct from the connector worker.' >&2; return 1; }
+  if [[ -z $owner ]]; then
+    [[ $bot != "${SUDO_USER:-}" ]] ||
+      { echo 'When the bot runs sudo, specify a separate trusted account with --owner OWNER_LINUX_USER.' >&2; return 1; }
+    return 0
+  fi
+  vultimail_bot_user_ok "$owner" && [[ $owner != vultimail && $(id -u "$owner") != "$(id -u "$bot")" ]] ||
+    { echo 'Choose an existing non-root owner separate from the bot and connector worker.' >&2; return 1; }
+  groups=$(id -Gn "$owner") || return 1
+  [[ " $groups " != *" vultimail-clients "* ]] ||
+    { echo 'The login owner must not belong to vultimail-clients.' >&2; return 1; }
+}
+
+vultimail_owner_rules() {
+  local uid=$1 action
+  [[ $uid =~ ^[1-9][0-9]*$ ]] || return 1
+  for action in --policy --activate-lite --reset-lite --save-simplelogin; do
+    printf '#%s ALL=(root) NOPASSWD: NOSETENV: /usr/local/bin/vultimail-setup %s\n' "$uid" "$action"
+  done
+}

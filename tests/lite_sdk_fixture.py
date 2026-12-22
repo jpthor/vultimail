@@ -85,6 +85,8 @@ def simulate(method, url, **kwargs):
 
 if __name__ == "__main__":
     lite.SOCKET = Path.cwd() / "adapter.sock"
+    if not Path("protonlite-recipient").exists():
+        service.session_path = lambda: Path("fixture.json")
     write_session(
         Session(
             uid="owner",
@@ -92,12 +94,7 @@ if __name__ == "__main__":
             refresh_token="old-refresh",
             salted_key_pass="fixture-pass",
         ),
-        service.SESSION,
+        service.session_path(),
     )
-    marker = Path("protonlite-recipient")
-    if marker.exists():
-        service.protect(marker.read_text())
-    else:
-        service.session_path = lambda: service.SESSION
     with patch("requests.Session.request", side_effect=simulate):
         service.main()

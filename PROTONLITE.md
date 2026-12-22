@@ -1,6 +1,6 @@
 # Native ProtonLite setup
 
-[The bundled fork](vendor/README.md) is the default for new installations. It runs as the trusted owner in a separate Python environment. Bridge, Carbonate and rclone are unnecessary for this path.
+[The bundled fork](vendor/README.md) is the only bundled provider. It runs as the trusted owner in a separate Python environment. Bridge, Carbonate and rclone are unnecessary for this path.
 
 ## Install
 
@@ -9,12 +9,14 @@ Follow the [host prerequisites](CONNECTOR.md#before-installing) and close MCP cl
     sudo ./install.sh
     vultimail-login
 
-1. Enter the existing unprivileged bot account. Run the login wizard as the separate trusted owner, without sudo. Confirm read-write access. For the earlier metadata-only pilot use `vultimail-setup --protonlite` instead.
+For an installer running as the bot with a separate, non-admin login owner, follow the [Grok Bot upgrade instructions](CONNECTOR.md#grok-bot-upgrade-with-a-separate-login-owner).
+
+1. Enter the existing unprivileged bot account. Run the login wizard as the separate trusted owner, without sudo. Confirm read-write access. For metadata only use `vultimail-setup --read-only` instead.
 2. Press Enter to create a GnuPG encryption key, or enter an existing trusted key's full fingerprint. Complete Proton sign-in privately. Keep the terminal, keyring, session files and verification codes away from agents.
 3. Select calendar numbers (first is `default`, others are `calendar-N`), the account's contacts, a Drive folder including descendants and sending addresses by number. Enter shared destinations as `alias=path` for existing dedicated shared folders outside that tree. Press Enter to finish. SimpleLogin uses its own API authorization. It can also be configured later with `vultimail-setup --simplelogin`.
-4. The wizard checks the selected services, saves the previous configuration at `/etc/vultimail/before-protonlite.json` and restarts the listener. Follow the [bot check](CONNECTOR.md#check-and-connect-the-bot). Run `vultimail-status` as the bot. Configure `/usr/local/bin/vultimail-mcp` without arguments or credentials. Discover tools and inspect `capabilities(check_services=true)`. These checks do not exercise writes.
+4. The wizard checks the selected services, saves the approved permissions and restarts the listener. Follow the [bot check](CONNECTOR.md#check-and-connect-the-bot). Run `vultimail-status` as the bot. Configure `/usr/local/bin/vultimail-mcp` without arguments or credentials. Discover tools and inspect `capabilities(check_services=true)`. These checks do not exercise writes.
 
-An existing Bridge configuration must grant INBOX. Its blocked sender filters carry over. An active pilot or earlier read-write installation keeps its existing grants. To adopt new permissions use `vultimail-setup --restore` before running the wizard again. Hybrid mode remains available via `vultimail-setup --hybrid` on configured legacy hosts. It prefixes the native tools with `protonlite_`. Never switch providers on failure or exchange handles between them.
+Use `vultimail-setup --reset` before changing grants. Never exchange account handles or switch providers on failure.
 
 ## Read-write smoke test
 
@@ -34,15 +36,15 @@ The fully enabled native registry includes every original MCP tool name. Inputs 
 
 Mail copy adds a label to the same message. Plain-text forwards reject bodies over 12,000 characters. EML reconstruction does not preserve original transport headers. The iCalendar editor preserves existing series and supports text edits. Use typed operations for timing and RSVP. Complex new components or ambiguous edits may be refused. Directory copies are bounded to 100 descendants. File transfers are limited to 5 MiB each. Replacing a file moves the old link into Versions and uploads a new link. Inspect both locations if the operation fails. The service has a 40-second operation deadline.
 
-The encrypted session is stored under `~/.config/vultimail/protonlite-session.FINGERPRINT.gpg`. A legacy JSON session is removed only after a verified encryption round trip. Protect backups and the owner's GPG keyring. The SDK depends on a prerelease PGPy13 library. The worker receives a local token and grants. The owner process independently checks authorization.
+The encrypted session is stored under `~/.config/vultimail/protonlite-session.FINGERPRINT.gpg`. Protect backups and the owner's GPG keyring. The SDK depends on a prerelease PGPy13 library. The worker receives a local token and grants. The owner process independently checks authorization.
 
-## Restart and rollback
+## Restart and reset
 
-Run `vultimail-login` again to restart with the saved session or decline reuse for a fresh sign-in. The account and approved senders must match. If probing fails, the previous encrypted file is restored. Older setups without a stable account ID need restoration and fresh setup first.
+Run `vultimail-login` again to restart with the saved session or decline reuse for a fresh sign-in. The account and approved senders must match. If probing fails, the previous encrypted file is restored.
 
 The systemd user service starts at owner login. On standalone hosts run `vultimail-setup --start` after reboot and start the listener with `sudo vultimail-ctl start` if needed. If the key is locked or a service is unavailable, stop and ask the owner to check setup.
 
-To change modes or end the test, disconnect clients and privately run `vultimail-setup --restore`. It stops the adapter and restores the prior configuration and permissions. A fresh installation returns to an unconfigured state. The encrypted session remains available for reuse. To revoke it after stopping the adapter, the owner can run the following privately.
+To disconnect the account, close clients and privately run `vultimail-setup --reset`. This stops the Proton provider and removes the active connector grants. It never reactivates an older backend. The encrypted session remains available for reuse. To revoke it after stopping the adapter, the owner can run the following privately.
 
     state="$HOME/.config/vultimail"
     fingerprint=$(cat "$state/protonlite-recipient")

@@ -1,4 +1,0 @@
-#!/bin/sh
-set -eu
-cd /opt/vultimail
-exec /opt/vultimail/venv/bin/python -I -B -c 'import sys, runpy; sys.path.insert(0,"/opt/vultimail"); runpy.run_module("configure",run_name="__main__")'
