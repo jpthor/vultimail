@@ -173,6 +173,10 @@ def permissions(cfg, operations=None):
     }
 
 
+CONTACT_ERRORS = (
+    "ContactCreateError", "APIError", "ProtonError", "ValueError",
+    "KeyError", "ReadTimeout", "ConnectionError",
+)
 BASE = frozenset({"mail", "probe", *SERVICES})
 OPERATIONS = BASE.union(TOOLS)
 
@@ -232,11 +236,23 @@ def register(host, provider: Provider, scope: dict, *, aliases=None):
                 raise ValueError()
             if not isinstance(result, dict):
                 raise ValueError()
-            return result
         except Exception:  # Provider failures can contain private account data.
             raise Denied(
                 "Provider unavailable or request outside scope. Stop and ask the owner. Verify state before retrying writes."
             ) from None
+
+        if operation == "save_contact" and "contact_error" in result:
+            kind = result["contact_error"]
+            if kind not in CONTACT_ERRORS:
+                kind = "Unknown"
+            detail = f"Contact write unconfirmed ({kind}"
+            status, code = result.get("http"), result.get("code")
+            if type(status) is int and 100 <= status <= 599:
+                detail += f", HTTP {status}"
+            if type(code) is int and 0 <= code <= 999999:
+                detail += f", Proton code {code}"
+            raise Denied(detail + "). Inspect before retrying.")
+        return result
 
     sl = aliases
     if sl:

@@ -431,6 +431,16 @@ class Pilot(unittest.TestCase):
         self.assertEqual(self.client.apply_label.call_count, 1)
         self.assertFalse(self.client.empty_folder.called)
 
+    def test_contact_write_error_redaction(self):
+        self.expanded()
+        error = type("APIError", (Exception,), {"status": 422, "code": 2001})
+        self.client.save_vcard.side_effect = error("private provider message")
+        with self.assertRaises(ToolError) as caught:
+            self.call("save_contact", vcard="private vcard")
+        self.assertIn("APIError, HTTP 422, Proton code 2001", str(caught.exception))
+        self.assertNotIn("private", str(caught.exception))
+        self.client.save_vcard.assert_called_once()
+
     def test_complete_contact_index(self):
         with self.assertRaises(PermissionError):
             service.contact_records(self.reader)
