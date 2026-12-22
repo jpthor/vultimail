@@ -6,7 +6,7 @@ Connect a local agent to Proton Mail, Calendar, Contacts and Drive through one o
 
 ## Phone sync
 
-The optional [CardDAV and CalDAV gateway](DAV.md) connects iPhone and DAVx⁵ to email-indexed contacts and selected calendars. It requires separate device pairing and private HTTPS. Review the sync limits before enabling it.
+The optional [CardDAV and CalDAV gateway](DAV.md) connects iPhone and DAVx⁵ to email-indexed contacts and selected calendars. For [managed contacts-only sync](DAV.md#managed-contacts-only-setup), enable read-write Contacts during enrollment. On an older install, first run `sudo ./install.sh box --dav-only` with the existing bot username. Then choose `sudo vultimail-setup --dav --funnel` for a public Tailscale HTTPS endpoint or `sudo vultimail-setup --dav --private --url https://dav.example.org` for your existing private proxy. Both issue a private five-minute pairing QR. Review the sync limits before enabling either option.
 
 ## Agent-triggered setup
 

@@ -85,12 +85,14 @@ PROFILE
   [[ $before == "$(sha256sum /etc/vultimail/config.json "$owner_state/protonlite.json" "$owner_state/agent.json")" ]]
   delegated --reset-lite
 fi
+bash tests/dav_linux.sh
 python=/opt/vultimail/venv/bin/python
 # Use a copy accessible to the unprivileged test account on both runners.
 work=$(mktemp -d)
 cp -R tests vendor deploy install.sh install-ubuntu.sh vultimail_dav.py vultimail.py lite.py providers.py native.py suite.py simplelogin.py "$work/"
 chmod 755 "$work"
 cd "$work"
+runuser -u box -- /opt/vultimail/dav-venv/bin/python -B -m unittest discover -s tests -p "test_dav*.py" -v
 "$python" -I -c 'import importlib.util; assert importlib.util.find_spec("protonlite") is None; assert importlib.util.find_spec("protonlite_provider.provider") is None'
 runuser -u box -- env VULTIMAIL_TEST_LITE_PYTHON=/opt/vultimail/lite-venv/bin/python "$python" -B -m unittest discover -s tests -v
 # Discover native grants through the same relay, without contacting the owner service.

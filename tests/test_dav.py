@@ -138,6 +138,22 @@ class Protocol(unittest.TestCase):
             with self.assertRaises(ValueError):
                 dav.origin(url)
 
+    def test_throttle_bad_device_and_ticket_guesses(self):
+        for _ in range(30):
+            self.assertEqual(
+                self.client.get("/", auth=("vulti", "x" * 43)).status_code, 401
+            )
+            self.assertEqual(
+                self.client.get("/pair/" + "x" * 43 + ".json", auth=None).status_code,
+                404,
+            )
+        self.assertEqual(self.client.get("/", auth=None).status_code, 429)
+        with patch.object(
+            dav.time, "monotonic", return_value=dav.time.monotonic() + 61
+        ):
+            self.assertEqual(self.client.get("/", auth=None).status_code, 401)
+        self.assertFalse(self.calls)
+
     def test_discovery(self):
         self.assertEqual(self.client.get("/", auth=None).status_code, 401)
         self.assertEqual(

@@ -13,6 +13,7 @@ import logging
 import os
 import re
 import secrets
+import socket
 import sqlite3
 import sys
 import threading
@@ -394,9 +395,7 @@ def show_setup(uri, url, username, private):
         print("Private QR. Scan once within 5 minutes. Do not share or save it.")
     segno.make_qr(uri).terminal(compact=True)
     if private:
-        print(
-            "1. Connect the Pixel to your private network. Open DAVx⁵ → + → QR code / connection profile."
-        )
+        print("1. Open DAVx⁵ → + → QR code / connection profile.")
         print(
             "2. Scan above and log in. This pairs the Pixel without your Proton password."
         )
@@ -487,7 +486,25 @@ def application(call, db, calendars, devices, allow_delete=False):
     )
     app = Application(cfg)
 
+    # Proxies can collapse every client onto one address. Do not trust forwarded
+    # IP headers. Bound credential checks globally, including ticket guesses.
+    failures = []
+    lock = threading.Lock()
+    instance = secrets.token_hex(16)
+
     def gateway(env, respond):
+        now = time.monotonic()
+        with lock:
+            if failures and now - failures[0] >= 60:
+                failures.clear()
+            if len(failures) >= 60:
+                respond("429 Too Many Requests", [("Retry-After", "60")])
+                return [b""]
+
+        def failed():
+            with lock:
+                failures.append(now)
+
         ticket = re.fullmatch(r"/pair/([A-Za-z0-9_-]{43})[.]json", env["PATH_INFO"])
         if ticket:
             headers = [
@@ -498,12 +515,14 @@ def application(call, db, calendars, devices, allow_delete=False):
                 devices.match(ticket[1]) if env["REQUEST_METHOD"] == "GET" else None
             )
             if not profile:
+                failed()
                 respond("404 Not Found", headers)
                 return [b""]
             respond("200 OK", headers)
             return [json.dumps(profile).encode()]
+        encoded_auth = env.pop("HTTP_AUTHORIZATION", "")
         try:
-            scheme, encoded = env.pop("HTTP_AUTHORIZATION", "").split()
+            scheme, encoded = encoded_auth.split()
             user, secret = (
                 base64.b64decode(encoded, validate=True).decode("ascii").split(":", 1)
             )
@@ -511,8 +530,15 @@ def application(call, db, calendars, devices, allow_delete=False):
         except (ValueError, UnicodeError):
             valid = False
         if not valid:
+            if encoded_auth:
+                failed()
             respond(
-                "401 Unauthorized", [("WWW-Authenticate", 'Basic realm="VultiMail"')]
+                "401 Unauthorized",
+                [
+                    ("WWW-Authenticate", 'Basic realm="VultiMail"'),
+                    ("X-VultiMail-DAV", instance),
+                    ("Cache-Control", "no-store"),
+                ],
             )
             return [b""]
         env["REMOTE_USER"] = PRINCIPAL
@@ -563,7 +589,7 @@ async def checked(session, allow_delete=False, contacts_only=False):
     return call
 
 
-async def run(state, calendars, allow_delete):
+async def run(state, calendars, allow_delete, listener=None):
     devices = Devices(state)
     params = StdioServerParameters(command="/usr/local/bin/vultimail-mcp")
     async with stdio_client(params) as streams, ClientSession(*streams) as session:
@@ -601,7 +627,14 @@ async def run(state, calendars, allow_delete):
             await asyncio.to_thread(
                 serve,
                 guarded,
-                listen="127.0.0.1:5232",
+                **(
+                    {"sockets": [listener]}
+                    if listener
+                    else {"listen": "127.0.0.1:5232"}
+                ),
+                max_request_header_size=16384,
+                connection_limit=64,
+                channel_timeout=60,
                 max_request_body_size=2**20,
                 expose_tracebacks=False,
             )
@@ -610,6 +643,7 @@ async def run(state, calendars, allow_delete):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--state", type=Path, required=True)
+    parser.add_argument("--listen-fd", type=int, help=argparse.SUPPRESS)
     parser.add_argument("--allow-delete", action="store_true")
     scope = parser.add_mutually_exclusive_group()
     scope.add_argument("--calendar", action="append")
@@ -674,6 +708,9 @@ def main():
                 state,
                 [] if args.contacts_only else args.calendar or ["default"],
                 args.allow_delete,
+                socket.socket(fileno=args.listen_fd)
+                if args.listen_fd is not None
+                else None,
             )
         )
     except Exception:  # noqa: BLE001 - never print private connector errors

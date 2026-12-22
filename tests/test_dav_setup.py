@@ -1,0 +1,161 @@
+"""No live services, network changes, or credentials."""
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import call, patch
+
+from deploy import dav_setup as setup
+
+
+class Managed(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.config = self.root / "dav.json"
+        self.source = self.root / "config.json"
+        self.source.write_text(
+            json.dumps(
+                {
+                    "backend": "protonlite",
+                    "protonlite": {
+                        "services": ["contacts"],
+                        "token": "test",
+                        "grants": ["contact_details", "contact_create", "contact_edit"],
+                    },
+                    "simplelogin": {"token": "synthetic"},
+                }
+            )
+        )
+        self.url = "https://box.test.ts.net"
+        self.args = SimpleNamespace(
+            username="test@example.org", funnel=True, private=False, url=None
+        )
+        self.mock("CONFIG", self.config)
+        self.mock("bot").return_value = SimpleNamespace(
+            pw_uid=123, pw_gid=456, pw_name="box", pw_dir="/home/box"
+        )
+        self.mock("dependencies")
+        self.command = self.mock("command")
+        self.start = self.mock("start")
+        self.ready = self.mock("ready")
+        self.ts = self.mock("tailscale")
+        self.ts.return_value = self.url
+
+    def mock(self, name, *args):
+        p = patch.object(setup, name, *args)
+        self.addCleanup(p.stop)
+        return p.start()
+
+    def test_attach_then_rerun_preserves_existing_services(self):
+        before = self.source.read_bytes()
+        route = self.mock("has_route")
+        route.side_effect = [False, False, True, True, True]
+        cfg = setup.setup(self.args, None)
+        self.assertEqual(
+            self.ready.call_args_list, [call(cfg, False, 30), call(cfg, True, 45)]
+        )
+        self.assertEqual(json.loads(self.config.read_text()), cfg)
+        self.assertNotIn("synthetic", self.config.read_text())
+        self.assertEqual(setup.setup(self.args, cfg), cfg)
+        self.command.assert_called_once_with(
+            setup.TS, "funnel", "--bg", "--https=443", setup.TARGET
+        )
+        self.assertEqual(before, self.source.read_bytes())
+
+    def test_no_contacts_no_publication(self):
+        self.source.write_text('{"backend":"protonlite","protonlite":{}}')
+        with self.assertRaises(SystemExit):
+            setup.setup(self.args, None)
+        self.assertFalse(self.config.exists())
+        self.ts.assert_not_called()
+
+    def test_private_never_touches_tailscale(self):
+        self.args.private, self.args.funnel = True, False
+        self.args.url = "https://dav.example.org/"
+        cfg = setup.setup(self.args, None)
+        self.assertEqual(cfg["url"], self.args.url.rstrip("/"))
+        self.ts.assert_not_called()
+        self.command.assert_not_called()
+        self.args.url = "http://dav.example.org"
+        with self.assertRaises(SystemExit):
+            setup.setup(self.args, None)
+
+    def test_local_failure_cannot_publish(self):
+        self.mock("has_route").return_value = False
+        self.ready.side_effect = SystemExit("unavailable")
+        with self.assertRaises(SystemExit):
+            setup.setup(self.args, None)
+        self.command.assert_not_called()
+
+    def test_rollback_only_new_route(self):
+        route = self.mock("has_route")
+        for existing in (True, False):
+            route.side_effect = [existing, existing, True, True]
+            self.ready.side_effect = [None, SystemExit("wrong https endpoint")]
+            with self.assertRaises(SystemExit):
+                setup.setup(self.args, None)
+            if existing:
+                self.command.assert_not_called()
+            else:
+                self.command.assert_called_with(
+                    setup.TS, "funnel", "--https=443", "off"
+                )
+
+    def test_route_ownership(self):
+        host = "box.test.ts.net:443"
+        handlers = {"/": {"Proxy": setup.TARGET}}
+        data = {"Web": {host: {"Handlers": handlers}}, "AllowFunnel": {host: True}}
+        with patch.object(
+            setup.subprocess, "check_output", side_effect=lambda *_: json.dumps(data)
+        ):
+            self.assertTrue(setup.has_route(self.url))
+            handlers["/other"] = {"Proxy": "http://localhost:1234"}
+            with self.assertRaises(SystemExit):
+                setup.has_route(self.url)
+            handlers.clear()
+            handlers["/"] = {"Proxy": "http://localhost:5232"}
+            with self.assertRaises(SystemExit):
+                setup.has_route(self.url)
+
+    def test_worker_is_unprivileged_and_pairing_is_isolated(self):
+        with patch.object(setup.os, "getgrouplist", return_value=[456]):
+            cfg = {"uid": 123, "account": "example", "funnel": False}
+            args, settings = setup.worker(cfg, "--contacts-only")
+            self.assertEqual(settings["user"], 123)
+            self.assertNotIn("--allow-delete", args)
+            other, _ = setup.worker(dict(cfg, funnel=True), "--contacts-only")
+            self.assertNotEqual(args, other)
+
+
+class Health(unittest.TestCase):
+    def test_managers(self):
+        with (
+            patch.object(setup, "SYSTEMD", True),
+            patch.object(setup, "command") as run,
+        ):
+            setup.start()
+            run.assert_called_with("systemctl", "enable", "--now", setup.UNIT)
+        with (
+            patch.object(setup, "SYSTEMD", False),
+            patch.object(setup, "running", return_value=False),
+            patch.object(setup, "daemon") as run,
+        ):
+            setup.start()
+            run.assert_called_once_with(setup.CLI, "--run")
+
+    def test_probe_must_match_every_path(self):
+        cfg = {"url": "https://dav.example.org", "funnel": True}
+        with (
+            patch.object(setup, "running", return_value=True),
+            patch.object(setup, "probe") as probe,
+        ):
+            probe.side_effect = ["abc", "abc", "wrong"]
+            with self.assertRaises(SystemExit):
+                setup.ready(cfg, True)
+            probe.side_effect = ["abc"] * 4
+            setup.ready(cfg, True)
+            probe.assert_called_with(cfg["url"], path="/.well-known/caldav")

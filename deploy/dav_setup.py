@@ -1,0 +1,443 @@
+"""Administrator bootstrap. Only the unprivileged enrolled bot runs DAV or MCP."""
+
+import argparse
+import contextlib
+import fcntl
+import hashlib
+import http.client
+import json
+import os
+import pwd
+import re
+import signal
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+from urllib.parse import urlsplit
+
+BASE = Path("/opt/vultimail")
+PYTHON = BASE / "dav-venv/bin/python"
+CONFIG = Path("/etc/vultimail/dav.json")
+RUNTIME = Path("/run/vultimail-dav")
+SOCKET = RUNTIME / "gateway.sock"
+TARGET = "unix:" + str(SOCKET)
+UNIT = "vultimail-dav-managed.service"
+CLI = "/usr/local/bin/vultimail-dav"
+TS = "/usr/bin/tailscale"
+SYSTEMD = Path("/run/systemd/system").is_dir()
+LOCAL = ("127.0.0.1", 5232)
+
+
+def require(ok, message):
+    if not ok:
+        raise SystemExit(message)
+
+
+def command(*args):
+    subprocess.run(args, check=True)
+
+
+def account():
+    require(
+        CONFIG.with_name("config.json").exists(),
+        "Enroll ProtonLite with read-write Contacts first, then rerun DAV setup.",
+    )
+    cfg = json.loads(CONFIG.with_name("config.json").read_text())
+    local = cfg.get("protonlite", {})
+    require(
+        cfg.get("backend") == "protonlite"
+        and "contacts" in local.get("services", [])
+        and {"contact_details", "contact_create", "contact_edit"}
+        <= set(local.get("grants", [])),
+        "The owner must enable read-write Contacts first. No grants were changed.",
+    )
+    return hashlib.sha256(local["token"].encode()).hexdigest()
+
+
+def bot():
+    user = pwd.getpwuid(int((BASE / "dav-bot").read_text()))
+    require(user.pw_uid > 0, "Refusing root as DAV user.")
+    return user
+
+
+def worker(cfg, *args):
+    user = bot()
+    require(user.pw_uid == cfg["uid"], "Configured bot changed.")
+    # Device grants never cross accounts, transport modes, or origins.
+    scope = hashlib.sha256(json.dumps(cfg, sort_keys=True).encode()).hexdigest()
+    state = Path(user.pw_dir) / ".local/state/vultimail-dav-managed" / scope
+    return [
+        str(PYTHON),
+        "-I",
+        "-B",
+        str(BASE / "vultimail_dav.py"),
+        "--state",
+        str(state),
+        *args,
+    ], {
+        "user": user.pw_uid,
+        "group": user.pw_gid,
+        "extra_groups": os.getgrouplist(user.pw_name, user.pw_gid),
+        "env": {"HOME": user.pw_dir, "PATH": "/usr/local/bin:/usr/bin:/bin"},
+        "cwd": "/",
+        "umask": 0o077,
+    }
+
+
+def supervise(cfg):
+    # Retain the listener across worker restarts. Root never handles HTTP or
+    # loads bot-writable code, state or QR data.
+    with (RUNTIME / "running").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        (RUNTIME / "pid").write_text(str(os.getpid()))
+        with socket.socket(
+            socket.AF_UNIX if cfg["funnel"] else socket.AF_INET
+        ) as server:
+            if cfg["funnel"]:
+                SOCKET.unlink(missing_ok=True)
+                server.bind(str(SOCKET))
+            else:
+                server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                server.bind(LOCAL)
+            fd = server.fileno()
+            args, opts = worker(cfg, "--contacts-only", "--listen-fd", str(fd))
+            signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+            while CONFIG.exists() and json.loads(CONFIG.read_text()) == cfg:
+                require(account() == cfg["account"], "Enrollment changed.")
+                with subprocess.Popen(args, pass_fds=(fd,), **opts) as process:
+                    try:
+                        while process.poll() is None:
+                            try:
+                                process.wait(timeout=3)
+                            except subprocess.TimeoutExpired:
+                                require(
+                                    account() == cfg["account"], "Enrollment changed."
+                                )
+                    finally:
+                        if process.poll() is None:
+                            process.terminate()
+                            try:
+                                process.wait(5)
+                            except subprocess.TimeoutExpired:
+                                process.kill()
+                time.sleep(10)
+
+
+def running():
+    with (RUNTIME / "running").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        return False
+
+
+def daemon(*args):
+    return subprocess.Popen(
+        args,
+        start_new_session=True,
+        cwd="/",
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+def start():
+    if SYSTEMD:
+        command("install", "-m", "0644", BASE / UNIT, "/etc/systemd/system/")
+        command("systemctl", "daemon-reload")
+        command("systemctl", "enable", "--now", UNIT)
+    elif not running():
+        daemon(CLI, "--run")
+        print(
+            "Standalone host: add sudo vultimail-dav --start to the host startup hook after VultiMail."
+        )
+
+
+def tailscale(interactive):
+    if not Path(TS).exists():
+        require(interactive, "Tailscale is missing.")
+        command("/bin/bash", BASE / "install-tailscale.sh")
+    help_text = subprocess.run(
+        [TS, "funnel", "--help"], capture_output=True, check=False
+    )
+    require(
+        b"unix:" in help_text.stdout + help_text.stderr,
+        "Upgrade Tailscale to a release supporting Funnel Unix sockets.",
+    )
+    if SYSTEMD:
+        command("systemctl", "enable", "--now", "tailscaled")
+    elif not Path("/run/tailscale/tailscaled.sock").exists():
+        daemon("/usr/sbin/tailscaled", "--tun=userspace-networking")
+        for _ in range(50):
+            if Path("/run/tailscale/tailscaled.sock").exists():
+                break
+            time.sleep(0.2)
+    status = subprocess.run([TS, "status", "--json"], capture_output=True, check=False)
+    if json.loads(status.stdout or b"{}").get("BackendState") != "Running":
+        require(
+            interactive and sys.stdout.isatty(),
+            "Sign in privately using sudo tailscale up.",
+        )
+        command(TS, "up")
+    data = json.loads(subprocess.check_output([TS, "status", "--json"]))
+    host = data["Self"]["DNSName"].rstrip(".")
+    require(
+        data["BackendState"] == "Running"
+        and re.fullmatch(r"[a-z0-9.-]+\.ts\.net", host),
+        "Enable MagicDNS and HTTPS in Tailscale.",
+    )
+    return "https://" + host
+
+
+def has_route(url):
+    data = json.loads(subprocess.check_output([TS, "funnel", "status", "--json"])) or {}
+    if not any(value for key, value in data.items() if key != "ETag"):
+        return False
+    host = urlsplit(url).hostname + ":443"
+    handlers = data.get("Web", {}).get(host, {}).get("Handlers", {})
+    require(
+        set(handlers) == {"/"}
+        and handlers["/"].get("Proxy") == TARGET
+        and data.get("AllowFunnel", {}).get(host) is True
+        and not data.get("Foreground"),
+        "Existing Tailscale Serve/Funnel configuration. Refusing to overwrite it.",
+    )
+    return True
+
+
+def probe(url=None, unix=False, path="/"):
+    if url:
+        conn = http.client.HTTPSConnection(urlsplit(url).netloc, timeout=5)
+    else:
+        conn = http.client.HTTPConnection(*LOCAL, timeout=2)
+    with contextlib.closing(conn):
+        if unix:
+            conn.sock = socket.socket(socket.AF_UNIX)
+            conn.sock.settimeout(2)
+            conn.sock.connect(str(SOCKET))
+        conn.request("GET", path)
+        response = conn.getresponse()
+        marker = response.getheader("X-VultiMail-DAV")
+        if response.status != 401 or not marker:
+            raise OSError("Unexpected DAV endpoint")
+        return marker
+
+
+def ready(cfg, remote, attempts=1):
+    for attempt in range(attempts):
+        try:
+            if not running():
+                raise OSError("Not running")
+            marker = probe(unix=cfg["funnel"])
+            if remote:
+                for path in ("/", "/.well-known/carddav", "/.well-known/caldav"):
+                    if probe(cfg["url"], path=path) != marker:
+                        raise OSError("Wrong gateway")
+            return
+        except (OSError, http.client.HTTPException):
+            if attempt + 1 < attempts:
+                time.sleep(1)
+    require(
+        False,
+        "HTTPS verification failed. Check DNS, certificate, proxy and discovery paths."
+        if remote
+        else "DAV unavailable. Check Contacts grants, connector, and existing listeners.",
+    )
+
+
+def connect(cfg):
+    start()
+    ready(cfg, False, 30)
+    created = False
+    try:
+        if cfg["funnel"] and not has_route(cfg["url"]):
+            print(
+                "Publishing authenticated contacts-only DAV on the public internet.",
+                flush=True,
+            )
+            created = True
+            command(TS, "funnel", "--bg", "--https=443", TARGET)
+            require(has_route(cfg["url"]), "Funnel route was not installed.")
+        ready(cfg, True, 45)
+    except BaseException:
+        if created and has_route(cfg["url"]):
+            command(TS, "funnel", "--https=443", "off")
+        raise
+    print("Contacts-only DAV ready at", cfg["url"])
+
+
+def stop(cfg):
+    if SYSTEMD:
+        command("systemctl", "disable", "--now", UNIT)
+    elif running():
+        pid = int((RUNTIME / "pid").read_text())
+        require(
+            pid > 1
+            and b"/opt/vultimail/dav_setup.py"
+            in Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0"),
+            "Cannot verify running DAV supervisor.",
+        )
+        os.kill(pid, signal.SIGTERM)
+    for _ in range(80):
+        if not running():
+            if cfg["funnel"] and has_route(cfg["url"]):
+                command(TS, "funnel", "--https=443", "off")
+            return
+        time.sleep(0.1)
+    raise SystemExit("Supervisor is still stopping.")
+
+
+def dependencies():
+    os.umask(0o022)
+    try:
+        command("/usr/bin/python3", "-I", "-m", "venv", BASE / "dav-venv")
+        command(
+            PYTHON,
+            "-Im",
+            "pip",
+            "--isolated",
+            "install",
+            "--only-binary=:all:",
+            "--require-hashes",
+            "-r",
+            BASE / "requirements-dav.txt",
+        )
+    finally:
+        os.umask(0o077)
+
+
+def setup(args, previous):
+    require(args.funnel != args.private, "Choose --funnel or --private.")
+    require(not args.funnel or not args.url, "Funnel chooses its own HTTPS origin.")
+
+    username = args.username or (previous or {}).get("username", "vulti")
+    require(re.fullmatch(r"[a-zA-Z0-9@._+-]{1,128}", username), "Invalid DAV username.")
+    cfg = {
+        "account": account(),
+        "uid": bot().pw_uid,
+        "username": username,
+        "funnel": args.funnel,
+    }
+    if args.private:
+        url = args.url or (previous or {}).get("url") or input("Private HTTPS origin: ")
+        require(
+            re.fullmatch(r"https://[a-zA-Z0-9.-]+(:[0-9]{1,5})?/?", url)
+            and urlsplit(url).port != 0,
+            "Expected an HTTPS origin.",
+        )
+        cfg["url"] = url.rstrip("/")
+    if previous:
+        require(
+            all(previous[k] == v for k, v in cfg.items()),
+            "Different managed configuration. Use --stop before setting up again.",
+        )
+    dependencies()
+    if args.funnel:
+        cfg["url"] = tailscale(True)
+        require(
+            not previous or previous == cfg, "Tailscale hostname changed. Stop first."
+        )
+        has_route(cfg["url"])
+    tmp = CONFIG.with_suffix(".tmp")
+    tmp.write_text(json.dumps(cfg))
+    tmp.replace(CONFIG)
+    connect(cfg)
+    return cfg
+
+
+def main():
+    parser = argparse.ArgumentParser(allow_abbrev=False)
+    actions = parser.add_mutually_exclusive_group()
+    for flag in ("setup", "start", "stop", "run", "status"):
+        actions.add_argument("--" + flag, action="store_true")
+    actions.add_argument("--revoke")
+    parser.add_argument("--pair")
+    parser.add_argument("--no-pair", action="store_true")
+    parser.add_argument("--private", action="store_true")
+    parser.add_argument("--funnel", action="store_true")
+    parser.add_argument("--url")
+    parser.add_argument("--username")
+    args = parser.parse_args()
+    if not args.setup:
+        if any((args.private, args.funnel, args.no_pair, args.url, args.username)):
+            parser.error("Transport and user options require --setup")
+        if bool(args.pair) == any(
+            (args.start, args.stop, args.status, args.run, args.revoke)
+        ):
+            parser.error("Choose one DAV operation")
+    elif args.pair and args.no_pair:
+        parser.error("Choose --pair or --no-pair")
+    label = args.pair if args.pair is not None else args.revoke
+    if label is not None and not re.fullmatch(r"[A-Za-z0-9_-]{1,48}", label):
+        parser.error("Invalid device label")
+    if args.pair or (args.setup and not args.no_pair):
+        require(
+            sys.stdout.isatty(),
+            "Use a private terminal for QR pairing or specify --no-pair.",
+        )
+    require(os.geteuid() == 0, "Use sudo from a private administrator terminal.")
+    os.umask(0o077)
+    os.chdir("/")
+    os.environ["PATH"] = "/usr/sbin:/usr/bin:/sbin:/bin"
+    RUNTIME.mkdir(mode=0o700, exist_ok=True)
+    cfg = json.loads(CONFIG.read_text()) if CONFIG.exists() else None
+    if args.run:
+        require(cfg, "Set up DAV first.")
+        supervise(cfg)
+        return
+    with (RUNTIME / "setup").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if args.setup:
+            cfg = setup(args, cfg)
+            if args.no_pair:
+                return
+        else:
+            require(cfg, "Run sudo vultimail-setup --dav first.")
+            if args.stop:
+                stop(cfg)
+                CONFIG.unlink()
+                return
+            if not args.revoke:
+                require(
+                    account() == cfg["account"],
+                    "Enrollment changed. Stop and reconfigure DAV.",
+                )
+            if args.start:
+                if cfg["funnel"]:
+                    require(
+                        tailscale(False) == cfg["url"], "Tailscale hostname changed."
+                    )
+                connect(cfg)
+                return
+            if args.status:
+                if cfg["funnel"]:
+                    require(has_route(cfg["url"]), "Funnel is not active.")
+                ready(cfg, True)
+                print("Contacts-only DAV ready at", cfg["url"])
+                return
+        if args.revoke:
+            cmd = ["--revoke", args.revoke]
+        else:
+            require(sys.stdout.isatty(), "Use a private terminal for QR pairing.")
+            ready(cfg, True)
+            cmd = [
+                "--pair",
+                args.pair or "pixel",
+                "--url",
+                cfg["url"],
+                "--username",
+                cfg["username"],
+            ]
+        argv, opts = worker(cfg, *cmd)
+        subprocess.run(argv, check=True, **opts)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, KeyError, subprocess.CalledProcessError):
+        sys.exit("DAV setup failed. Check the local installation and service status.")
