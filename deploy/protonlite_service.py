@@ -20,7 +20,7 @@ POLICY = Path("protonlite.json")
 def session_path():
     from protonlite import __version__
 
-    if __version__ != "0.4.0+jpthor.6":
+    if __version__ != "0.4.0+jpthor.7":
         raise PermissionError(
             "Installed ProtonLite version does not match the service."
         )
@@ -92,7 +92,7 @@ def enroll():
         timeout=15,
         verification_prompt=verification.prompt,
         verification_method="captcha",
-        verification_rounds=1,
+        verification_rounds=2,
         totp_prompt=second_factor if allow_totp else None,
     )
     print(json.dumps(provider.identity(client, calendars=calendars)), flush=True)

@@ -226,19 +226,26 @@ async def authenticate(cfg, stage, helper, notify=None):
             + b"\n"
         )
         await proc.stdin.drain()
-        line = await proc.stdout.readline()
-        if line == b"CAPTCHA\n":
-            if notify:
-                notify(b"captcha\n")
+        challenges = 0
+        while True:
             line = await proc.stdout.readline()
-        if line == b"TOTP\n" and cfg["totp"]:
+            if line == b"CAPTCHA\n":
+                challenges += 1
+                if challenges > 2:
+                    raise PermissionError()
+                if notify:
+                    notify(b"captcha\n")
+                continue
+            if line != b"TOTP\n":
+                break
+            if totp_requested or not cfg["totp"]:
+                raise PermissionError()
             totp_requested = True
             code = await credential("proton-totp", helper)
             if not code.isascii() or not code.isdecimal() or len(code) != 6:
                 raise PermissionError()
             proc.stdin.write(json.dumps(code).encode() + b"\n")
             await proc.stdin.drain()
-            line = await proc.stdout.readline()
         proc.stdin.close()
         if not await proc.wait():
             return json.loads(line)
@@ -589,9 +596,9 @@ def arm(*, headless=None):
 
 def read_status(stream):
     line = stream.readline(65537)
-    if line == b"captcha\n":
+    while line == b"captcha\n":
         print(
-            "Proton CAPTCHA required. Leave this running. The login owner must run "
+            "New Proton CAPTCHA required. Leave this running. The login owner must run "
             "vultimail-setup --verify privately within 10 minutes.",
             file=sys.stderr,
             flush=True,
