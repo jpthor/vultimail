@@ -217,6 +217,7 @@ async def authenticate(cfg, stage, helper, notify=None):
         stderr=asyncio.subprocess.PIPE,
     )
     errors = asyncio.create_task(proc.stderr.read())
+    totp_requested = False
     try:
         proc.stdin.write(
             json.dumps(
@@ -231,6 +232,7 @@ async def authenticate(cfg, stage, helper, notify=None):
                 notify(b"captcha\n")
             line = await proc.stdout.readline()
         if line == b"TOTP\n" and cfg["totp"]:
+            totp_requested = True
             code = await credential("proton-totp", helper)
             if not code.isascii() or not code.isdecimal() or len(code) != 6:
                 raise PermissionError()
@@ -251,7 +253,12 @@ async def authenticate(cfg, stage, helper, notify=None):
         report = (await errors).decode("utf-8", "replace")
     marker = "VultiMail enrollment diagnostic\n"
     if report.startswith(marker) and len(report) <= 6100:
-        raise EnrollmentDiagnostic(report.removeprefix(marker).rstrip())
+        factor = "TOTP disabled in profile."
+        if cfg["totp"]:
+            factor = (
+                "SDK requested TOTP." if totp_requested else "SDK did not request TOTP."
+            )
+        raise EnrollmentDiagnostic(f"{factor}\n{report.removeprefix(marker).rstrip()}")
     raise ValueError()
 
 

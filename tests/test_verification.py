@@ -15,7 +15,7 @@ from deploy import enrollment as e, verification as v
 SDK = """
 import sys, time
 from types import SimpleNamespace
-__version__ = '0.4.0+jpthor.5'
+__version__ = '0.4.0+jpthor.6'
 class ProtonMail:
     @staticmethod
     def login(user, password, **kwargs):
@@ -31,6 +31,11 @@ class ProtonMail:
             expires_at=time.time() + (-1 if user == "expired" else 60))
         assert kwargs["verification_prompt"](challenge) == "session-token"
         assert kwargs["totp_prompt"]() == "123456"
+        if user == "salts":
+            class APIError(Exception):
+                status = 400
+                code = 2001
+            raise APIError("session-token")
 """
 
 
@@ -95,11 +100,18 @@ class Verification(unittest.TestCase):
                 )
             finally:
                 self.assertFalse((self.root / "verification.sock").exists())
-                if user != "ok" or answer != "y":
+                if user not in ("ok", "salts") or answer != "y":
                     self.assertNotIn("proton-totp", calls)
 
     def test_owner_completion_then_totp(self):
         self.assertEqual(self.attempt("ok"), {"ok": True})
+
+    def test_api_failure_after_totp(self):
+        with self.assertRaises(e.EnrollmentDiagnostic) as error:
+            self.attempt("salts")
+        self.assertIn("SDK requested TOTP.", str(error.exception))
+        self.assertIn("HTTP 400, Proton code 2001", str(error.exception))
+        self.assertNotIn("session-token", str(error.exception))
 
     def test_failure_diagnostics(self):
         for user, answer, expected in [
@@ -111,6 +123,7 @@ class Verification(unittest.TestCase):
                 self.attempt(user, answer)
             report = str(error.exception)
             self.assertIn(expected, report)
+            self.assertIn("SDK did not request TOTP.", report)
             self.assertIn("protonlite_service.py:", report)
             for secret in (
                 "synthetic-",
