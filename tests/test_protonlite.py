@@ -441,6 +441,27 @@ class Pilot(unittest.TestCase):
         self.assertNotIn("private", str(caught.exception))
         self.client.save_vcard.assert_called_once()
 
+    def test_contact_deadlines_and_partial_results_are_distinct(self):
+        self.expanded()
+        partial = type("ContactBatchError", (Exception,), {
+            "failure": "ReadTimeout", "acknowledged": 9, "total": 10,
+        })
+        for exc, expected in (
+            (service.Deadline(), "Deadline"),
+            (partial("private card"), "ReadTimeout, 9/10 requests acknowledged"),
+        ):
+            self.client.create_vcards.side_effect = exc
+            with self.assertRaises(ToolError) as caught:
+                self.call("create_contacts", vcards=["private card"] * 100)
+            self.assertIn(expected, str(caught.exception))
+            self.assertNotIn("private", str(caught.exception))
+        self.assertEqual(self.client.create_vcards.call_count, 2)
+        with patch.object(lite, "call", side_effect=TimeoutError("private card")):
+            with self.assertRaisesRegex(ToolError, "SocketTimeout"):
+                self.call("create_contacts", vcards=["one"])
+        self.assertEqual(lite.operation_timeout("create_contacts", {}), 210)
+        self.assertEqual(lite.operation_timeout("mail", {}), 40)
+
     def test_create_contacts_requires_all_import_grants(self):
         self.expanded()
         self.client.create_vcards.return_value = ["first", "second"]

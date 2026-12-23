@@ -81,7 +81,7 @@ install -d -o root -g root -m 0755 "$base"
 install -d -o root -g root -m 0700 /etc/vultimail
 python3 -m venv "$base/lite-venv"
 "$base/lite-venv/bin/python" -Im pip --isolated install --only-binary=:all: --require-hashes -r requirements-protonlite.txt
-"$base/lite-venv/bin/python" -I -c 'import protonlite; assert protonlite.__version__ == "0.4.0+jpthor.10"'
+"$base/lite-venv/bin/python" -I -c 'import protonlite; assert protonlite.__version__ == "0.4.0+jpthor.11"'
 # SimpleLogin runs under the owner's HTTP environment. Copy only its standalone
 # client from the verified SDK, keeping Proton session code out of the MCP venv.
 sdk=$("$base/lite-venv/bin/python" -I -c 'from pathlib import Path; import protonlite_provider as p; print(Path(p.__file__).parent)')

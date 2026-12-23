@@ -177,7 +177,8 @@ def permissions(cfg, operations=None):
 
 CONTACT_ERRORS = (
     "ContactCreateError", "APIError", "ProtonError", "ValueError",
-    "KeyError", "ReadTimeout", "ConnectionError",
+    "KeyError", "ReadTimeout", "ConnectTimeout", "ConnectionError",
+    "Deadline", "SocketTimeout", "MissingReply",
 )
 BASE = frozenset({"mail", "probe", *SERVICES})
 OPERATIONS = BASE.union(TOOLS)
@@ -253,6 +254,9 @@ def register(host, provider: Provider, scope: dict, *, aliases=None):
                 detail += f", HTTP {status}"
             if type(code) is int and 0 <= code <= 999999:
                 detail += f", Proton code {code}"
+            done, total = result.get("acknowledged"), result.get("total")
+            if type(done) is int and type(total) is int and 0 <= done < total <= 10:
+                detail += f", {done}/{total} requests acknowledged"
             raise Denied(detail + "). Inspect before retrying.")
         return result
 
