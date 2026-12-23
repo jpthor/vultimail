@@ -34,7 +34,16 @@ from waitress import serve
 
 UTC = dt.timezone.utc  # noqa: UP017 - Ubuntu 22.04 uses Python 3.10
 PRINCIPAL = "vulti"
-CONTACTS_ONLY = ContextVar("contacts_only", default=False)
+# None is the unmanaged service. Managed credentials carry a fixed set of
+# collection paths, so adding a calendar never expands an old device grant.
+DEVICE_COLLECTIONS = ContextVar("device_collections", default=None)
+
+
+def visible(path):
+    allowed = DEVICE_COLLECTIONS.get()
+    return allowed is None or "/" not in path or path.split("/")[1] in allowed
+
+
 TOOLS = {
     "list_contact_records",
     "read_contact",
@@ -447,7 +456,13 @@ class Bridge(storage.BaseStorage):
             if not re.fullmatch(r"default|calendar-[1-9][0-9]*", alias):
                 raise ValueError("Invalid calendar alias")
             path = PRINCIPAL + "/" + alias
-            self.collections[path] = Collection(self, path, "event", alias)
+            col = Collection(self, path, "event", alias)
+            if isinstance(calendars, dict):
+                color, name = calendars[alias]
+                col.meta.update(
+                    {"D:displayname": name, "ICAL:calendar-color": "#" + color + "FF"}
+                )
+            self.collections[path] = col
 
     def href(self, path, uid, kind):
         key = digest(uid)
@@ -469,14 +484,14 @@ class Bridge(storage.BaseStorage):
         path = path.strip("/")
         # Enforce the scope inside discovery as well as on direct requests.
         # REPORT can resolve resource URLs independently of the request path.
-        if CONTACTS_ONLY.get() and "/" in path and path.split("/")[1] != "contacts":
+        if not visible(path):
             return
         if path in self.collections:
             col = self.collections[path]
             yield col
             if depth != "0":
                 for key, child in self.collections.items():
-                    if CONTACTS_ONLY.get() and child.kind == "event":
+                    if not visible(child.path):
                         continue
                     if key and key.rpartition("/")[0] == path:
                         yield child
@@ -513,7 +528,7 @@ def setup_uri(url, username, ticket=None):
     return "davx5://" + quote(username, safe="") + "@" + urlsplit(base).netloc + "/"
 
 
-def show_setup(uri, url, username, private, calendar=False):
+def show_setup(uri, url, username, private, calendar=False, profiles=None):
     import segno
 
     print(f"DAVx⁵ · {url}/ · {username}")
@@ -531,7 +546,14 @@ def show_setup(uri, url, username, private, calendar=False):
         )
         print("2. Enter the Pixel device password from private pairing.")
     if calendar:
-        print("3. Select Proton Contacts and Proton default. Allow Contacts and Calendar access and tap Sync.")
+        names = (
+            ", ".join(name for _, name in profiles.values())
+            if profiles
+            else "Proton default"
+        )
+        print(
+            f"3. Select {names}. Select Proton Contacts only once across accounts. Allow Calendar and Contacts access and tap Sync."
+        )
     else:
         print("3. Select Proton Contacts only. Allow Contacts access and tap Sync.")
 
@@ -543,11 +565,13 @@ class Devices:
         self.state = state
         self.managed = managed
 
-    def enroll(self, label, username, url=None, *, calendar=False):
+    def enroll(self, label, username, url=None, *, calendar=False, aliases=()):
         secret = secrets.token_urlsafe(32)
         record = {"user": username}
         if calendar:
             record["calendar"] = True
+            if aliases:
+                record["aliases"] = list(aliases)
         if url:
             record.update(
                 ticket=digest(secret), expires=time.time() + 300, base=origin(url)
@@ -580,7 +604,14 @@ class Devices:
                 if user is not None:
                     if user != record["user"]:
                         return None
-                    result = "contacts" if self.managed and record.get("calendar") is not True else True
+                    result = True
+                    if self.managed:
+                        aliases = (
+                            record.get("aliases", ["default"])
+                            if record.get("calendar") is True
+                            else []
+                        )
+                        result = frozenset(["contacts", *aliases])
                     if "expires" not in record:
                         return result
                     del record["expires"]
@@ -647,7 +678,7 @@ class GatewayApplication(Application):
 
     def dispatch(self, env, respond):
         path = pathutils.sanitize_path(env["PATH_INFO"]).strip("/")
-        if CONTACTS_ONLY.get() and "/" in path and path.split("/")[1] != "contacts":
+        if not visible(path):
             respond("403 Forbidden", [])
             return [b""]
         if not self.contacts.background:
@@ -655,7 +686,7 @@ class GatewayApplication(Application):
         method = env["REQUEST_METHOD"]
         with self._storage.lock:
             for col in self._storage.collections.values():
-                if not col.background or (CONTACTS_ONLY.get() and col.kind == "event"):
+                if not col.background or not visible(col.path):
                     continue
                 col.start_refresh()
                 if path != col.path and not path.startswith(col.path + "/"):
@@ -766,11 +797,11 @@ def application(call, db, calendars, devices, allow_delete=False, *, background=
         ):
             respond("403 Forbidden", [])
             return [b""]
-        token = CONTACTS_ONLY.set(valid == "contacts")
+        token = DEVICE_COLLECTIONS.set(None if valid is True else valid)
         try:
             return app.dispatch(env, respond)
         finally:
-            CONTACTS_ONLY.reset(token)
+            DEVICE_COLLECTIONS.reset(token)
 
     return gateway
 
@@ -790,7 +821,9 @@ class ContactWriteFailure(RuntimeError):
     """Only a fixed error category and optional numeric codes may be displayed."""
 
 
-async def checked(session, allow_delete=False, contacts_only=False, *, account=None):
+async def checked(
+    session, allow_delete=False, contacts_only=False, *, account=None, profiles=None
+):
     allowed = TOOLS | (DELETES if allow_delete else set())
     required = GRANTS
     services = ("calendar", "contacts")
@@ -798,6 +831,8 @@ async def checked(session, allow_delete=False, contacts_only=False, *, account=N
         allowed = {tool for tool in allowed if "contact" in tool}
         required = {grant for grant in GRANTS if grant.startswith("contact_")}
         services = ("contacts",)
+    if profiles:
+        allowed = allowed | {"list_calendars"}
     if account is not None:
         allowed = allowed | {"check_contact_account", "create_contacts"}
     await session.initialize()
@@ -809,10 +844,16 @@ async def checked(session, allow_delete=False, contacts_only=False, *, account=N
         if name not in allowed | {"capabilities"}:
             raise PermissionError()
         response = await session.call_tool(name, args)
-        if response.isError and name in ("list_contact_records", "read_contact", "check_contact_account"):
+        if response.isError and name in (
+            "list_contact_records",
+            "read_contact",
+            "check_contact_account",
+        ):
             for block in response.content:
-                match = re.search(r"Contact read throttled \(retry after ([0-9]{1,3})s\)\.",
-                                  getattr(block, "text", ""))
+                match = re.search(
+                    r"Contact read throttled \(retry after ([0-9]{1,3})s\)\.",
+                    getattr(block, "text", ""),
+                )
                 if match and int(match[1]) <= 300:
                     raise ContactReadThrottle(int(match[1]))
         if response.isError and name in ("save_contact", "create_contacts"):
@@ -841,6 +882,27 @@ async def checked(session, allow_delete=False, contacts_only=False, *, account=N
         or any(caps["status"][s] != "connected" for s in services)
     ):
         raise PermissionError("DAV services unavailable")
+    if profiles:
+        # Check enrollment and the actual calendar ACL before taking traffic.
+        inventory = await call("list_calendars", {})
+        if inventory.get("connected") is not True or not set(profiles) <= set(
+            inventory["calendars"]
+        ):
+            raise PermissionError("Calendar alias unavailable")
+        start = dt.datetime.now(UTC)
+        for alias in profiles:
+            page = await call(
+                "list_events",
+                {
+                    "calendar": alias,
+                    "start": stamp(start),
+                    "end": stamp(start + dt.timedelta(days=1)),
+                    "limit": 1,
+                    "offset": 0,
+                },
+            )
+            if not isinstance(page.get("items"), list):
+                raise PermissionError("Calendar unavailable")
     if account is not None:
         attempt = 0
         while True:
@@ -859,7 +921,12 @@ async def run(state, calendars, allow_delete, listener=None):
     devices = Devices(state, managed=listener is not None)
     params = StdioServerParameters(command="/usr/local/bin/vultimail-mcp")
     async with stdio_client(params) as streams, ClientSession(*streams) as session:
-        invoke = await checked(session, allow_delete, contacts_only=not calendars)
+        invoke = await checked(
+            session,
+            allow_delete,
+            contacts_only=not calendars,
+            profiles=calendars if isinstance(calendars, dict) else None,
+        )
         loop = asyncio.get_running_loop()
         stopped = threading.Event()
 
@@ -926,6 +993,12 @@ def main():
     scope = parser.add_mutually_exclusive_group()
     scope.add_argument("--calendar", action="append")
     scope.add_argument("--contacts-only", action="store_true")
+    scope.add_argument(
+        "--calendar-profile",
+        action="append",
+        nargs=3,
+        metavar=("ALIAS", "RRGGBB", "NAME"),
+    )
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--pair")
     mode.add_argument("--revoke")
@@ -937,6 +1010,17 @@ def main():
         "--url", type=origin, help="Private HTTPS origin for DAVx⁵ QR setup"
     )
     args = parser.parse_args()
+    profiles = {}
+    for alias, color, name in args.calendar_profile or []:
+        if (
+            not re.fullmatch(r"default|calendar-[1-9][0-9]*", alias)
+            or alias in profiles
+            or not re.fullmatch("[0-9a-fA-F]{6}", color)
+            or not name.isprintable()
+            or not name.strip()
+        ):
+            parser.error("Invalid calendar profile")
+        profiles[alias] = (color.upper(), name)
     os.umask(0o077)
     if not re.fullmatch("[a-zA-Z0-9@._+-]{1,128}", args.username):
         parser.error("Invalid DAV username")
@@ -964,7 +1048,13 @@ def main():
             path.unlink()
         else:
             try:
-                secret = Devices(state).enroll(label, args.username, args.url, calendar=args.grant_calendar)
+                secret = Devices(state).enroll(
+                    label,
+                    args.username,
+                    args.url,
+                    calendar=args.grant_calendar,
+                    aliases=profiles,
+                )
             except FileExistsError:
                 parser.error(
                     "Label already paired or pending. Revoke it first to replace it."
@@ -976,6 +1066,7 @@ def main():
                     args.username,
                     True,
                     calendar=args.grant_calendar,
+                    profiles=profiles,
                 )
             else:
                 print(secret)
@@ -985,7 +1076,7 @@ def main():
         asyncio.run(
             run(
                 state,
-                [] if args.contacts_only else args.calendar or ["default"],
+                [] if args.contacts_only else profiles or args.calendar or ["default"],
                 args.allow_delete,
                 socket.socket(fileno=args.listen_fd)
                 if args.listen_fd is not None

@@ -62,13 +62,56 @@ def account(calendar=False):
     return hashlib.sha256(local["token"].encode()).hexdigest()
 
 
+def calendar_profiles(rows):
+    profiles = {}
+    for alias, color, name in rows:
+        require(
+            re.fullmatch(r"default|calendar-[1-9][0-9]*", alias)
+            and alias not in profiles,
+            "Use unique enrolled calendar aliases.",
+        )
+        require(
+            re.fullmatch(r"[0-9a-fA-F]{6}", color),
+            "Use a six-digit RGB color without #.",
+        )
+        require(
+            name.isprintable()
+            and name.strip() == name
+            and 0 < len(name) <= 100
+            and not name.startswith("-"),
+            "Use a printable calendar name of up to 100 characters.",
+        )
+        profiles[alias] = [color.upper(), name]
+    require("default" in profiles, "Include the default calendar profile.")
+    return profiles
+
+
+def profile_flags(cfg):
+    return [
+        part
+        for alias, (color, name) in cfg.get("profiles", {}).items()
+        for part in ("--calendar-profile", alias, color, name)
+    ]
+
+
 def services(cfg):
+    if cfg.get("profiles"):
+        return (
+            "CardDAV + CalDAV ("
+            + ", ".join(
+                f"{alias} = {name} #{color}"
+                for alias, (color, name) in cfg["profiles"].items()
+            )
+            + ")"
+        )
     return (
         "CardDAV + CalDAV (default calendar)" if cfg.get("calendar") else "CardDAV only"
     )
 
 
 def worker_flags(cfg):
+    if cfg.get("calendar") and cfg.get("profiles"):
+        return profile_flags(cfg)
     return ["--calendar", "default"] if cfg.get("calendar") else ["--contacts-only"]
 
 
@@ -84,7 +127,7 @@ def worker(cfg, *args):
     # Device grants never cross accounts, transport modes, or origins.
     # Calendar access is granted per credential. Keep the original state path
     # so adding CalDAV neither invalidates nor expands old device credentials.
-    identity = {k: v for k, v in cfg.items() if k != "calendar"}
+    identity = {k: v for k, v in cfg.items() if k not in ("calendar", "profiles")}
     scope = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
     state = Path(user.pw_dir) / ".local/state/vultimail-dav-managed" / scope
     return [
@@ -336,7 +379,7 @@ def save_config(cfg):
     tmp.replace(CONFIG)
 
 
-def switch_calendar(cfg, enable):
+def switch_calendar(cfg, enable, profiles=None):
     """Restart the managed worker in place without changing the HTTPS route."""
     require(account(enable) == cfg["account"], "Enrollment changed.")
     require(bot().pw_uid == cfg["uid"], "Configured bot changed.")
@@ -346,8 +389,11 @@ def switch_calendar(cfg, enable):
     updated = dict(cfg)
     if enable:
         updated["calendar"] = True
+        if profiles:
+            updated["profiles"] = calendar_profiles(profiles)
     else:
         updated.pop("calendar", None)
+        updated.pop("profiles", None)
     stop(cfg, keep_route=True)
     try:
         save_config(updated)
@@ -372,6 +418,7 @@ def pair_command(cfg, label, password, calendar):
         cmd.extend(["--url", cfg["url"]])
     if calendar:
         cmd.append("--grant-calendar")
+        cmd.extend(profile_flags(cfg))
     return cmd
 
 
@@ -411,6 +458,8 @@ def setup(args, previous):
     }
     if calendar:
         cfg["calendar"] = True
+        if previous and previous.get("profiles"):
+            cfg["profiles"] = previous["profiles"]
     if args.private:
         url = args.url or (previous or {}).get("url") or input("Private HTTPS origin: ")
         require(
@@ -451,9 +500,16 @@ def main():
     )
     actions.add_argument("--revoke")
     parser.add_argument(
+        "--calendar-profile",
+        action="append",
+        nargs=3,
+        metavar=("ALIAS", "RRGGBB", "NAME"),
+        help="Repeat with --enable-calendar for each enrolled calendar, including default",
+    )
+    parser.add_argument(
         "--with-calendar",
         action="store_true",
-        help="Include the default calendar in setup or grant a new device calendar access",
+        help="Include the default calendar in setup or grant a new device all configured calendars",
     )
     parser.add_argument(
         "--password",
@@ -467,6 +523,8 @@ def main():
     parser.add_argument("--url")
     parser.add_argument("--username")
     args = parser.parse_args()
+    if args.calendar_profile and not args.enable_calendar:
+        parser.error("--calendar-profile requires --enable-calendar")
     if args.password and not args.pair:
         parser.error("--password requires --pair LABEL")
     if args.with_calendar and not (args.pair or args.setup):
@@ -515,7 +573,7 @@ def main():
         else:
             require(cfg, "Run sudo vultimail-setup --dav first.")
             if args.enable_calendar or args.disable_calendar:
-                switch_calendar(cfg, args.enable_calendar)
+                switch_calendar(cfg, args.enable_calendar, args.calendar_profile)
                 return
             if args.stop:
                 stop(cfg)

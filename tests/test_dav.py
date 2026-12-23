@@ -175,6 +175,75 @@ class Protocol(unittest.TestCase):
         self.assertIn("/vulti/default/", r.text)
         self.assertIn("/vulti/contacts/", r.text)
 
+    def test_managed_calendar_profiles(self):
+        import xml.etree.ElementTree as ET
+
+        profiles = {
+            "default": ("273EB2", "Owner's Calendar"),
+            "calendar-7": ("8080FF", "Shared Calendar"),
+        }
+        devices = dav.Devices(self.devices.state, managed=True)
+        owner = ("vulti", devices.enroll("old", "vulti", calendar=True))
+        ticket = devices.enroll(
+            "family", "vulti", "https://dav.example", calendar=True, aliases=profiles
+        )
+        family = ("vulti", devices.match(ticket)["basicAuth"]["password"])
+        app = dav.application(self.call, self.db, profiles, devices, background=False)
+        with httpx.Client(
+            transport=httpx.WSGITransport(app=app), base_url="https://dav.example"
+        ) as client:
+
+            def discover(auth):
+                response = client.request(
+                    "PROPFIND",
+                    "/vulti/",
+                    auth=auth,
+                    headers={"Depth": "1", "Content-Type": "application/xml"},
+                    content='<D:propfind xmlns:D="DAV:" xmlns:A="http://apple.com/ns/ical/"><D:prop><D:displayname/><A:calendar-color/></D:prop></D:propfind>',
+                )
+                self.assertEqual(response.status_code, 207)
+                return {
+                    row.findtext("{DAV:}href"): (
+                        row.findtext(".//{DAV:}displayname"),
+                        row.findtext(".//{http://apple.com/ns/ical/}calendar-color"),
+                    )
+                    for row in ET.fromstring(response.content).findall("{DAV:}response")
+                }
+
+            path = "/vulti/calendar-7/"
+            self.assertNotIn(path, discover(owner))
+            self.assertNotIn("/vulti/default/", discover(("vulti", "p" * 43)))
+            result = discover(family)
+            for alias, (color, name) in profiles.items():
+                self.assertEqual(result[f"/vulti/{alias}/"], (name, "#" + color + "FF"))
+            self.assertNotIn(path, discover(owner))
+            url = path + "meeting.ics"
+            for verb in ("GET", "REPORT", "PUT", "PROPFIND"):
+                self.assertEqual(client.request(verb, url, auth=owner).status_code, 403)
+            response = client.put(
+                url,
+                auth=family,
+                content=EVENT,
+                headers={"Content-Type": "text/calendar"},
+            )
+            self.assertEqual(response.status_code, 201)
+            create = next(args for name, args in self.calls if name == "save_event")
+            self.assertEqual(create["calendar"], "calendar-7")
+            before = client.get(url, auth=family)
+            self.assertIn("SUMMARY:Meet", before.text)
+            updated = client.put(
+                url,
+                auth=family,
+                content=EVENT.replace("Meet", "Updated"),
+                headers={
+                    "If-Match": before.headers["etag"],
+                    "Content-Type": "text/calendar",
+                },
+            )
+            self.assertEqual(updated.status_code, 204)
+            self.assertIn("SUMMARY:Updated", client.get(url, auth=family).text)
+            self.assertEqual(client.get(url, auth=owner).status_code, 403)
+
     def test_managed_device_grants(self):
         self.devices = dav.Devices(self.devices.state, managed=True)
         user = "owner@example.org"
@@ -636,6 +705,43 @@ class Protocol(unittest.TestCase):
 
 
 class Access(unittest.IsolatedAsyncioTestCase):
+    async def test_calendar_profile_preflight(self):
+        session = AsyncMock()
+        session.list_tools.return_value.tools = [
+            SimpleNamespace(name=n)
+            for n in dav.TOOLS | {"capabilities", "list_calendars"}
+        ]
+        selected = ["default"]
+        probes = []
+
+        async def respond(name, args):
+            if name == "capabilities":
+                data = {
+                    "backend": "protonlite",
+                    "grants": list(dav.GRANTS),
+                    "read_only": False,
+                    "status": {"contacts": "connected", "calendar": "connected"},
+                }
+            elif name == "list_calendars":
+                data = {"calendars": selected, "connected": True}
+            else:
+                self.assertEqual(name, "list_events")
+                probes.append(args["calendar"])
+                data = {"items": [], "more": False}
+            return SimpleNamespace(isError=False, structuredContent=data)
+
+        session.call_tool.side_effect = respond
+        profiles = {
+            "default": ("273EB2", "Primary"),
+            "calendar-7": ("8080FF", "Shared"),
+        }
+        with self.assertRaises(PermissionError):
+            await dav.checked(session, profiles=profiles)
+        self.assertFalse(probes)
+        selected.append("calendar-7")
+        await dav.checked(session, profiles=profiles)
+        self.assertEqual(probes, selected)
+
     async def test_scopes(self):
         session = AsyncMock()
         session.list_tools.return_value.tools = [

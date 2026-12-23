@@ -28,12 +28,14 @@ for line in sys.stdin:
     if req["method"]=="initialize":
         data=dict(protocolVersion="2025-06-18", serverInfo=dict(name="fixture",version="1"), capabilities=dict(tools={}))
     elif req["method"]=="tools/list":
-        data=dict(tools=[dict(name=n,inputSchema=dict(type="object")) for n in ("capabilities","list_contact_records","read_contact","save_contact","list_events","read_event","save_event","update_event")])
+        data=dict(tools=[dict(name=n,inputSchema=dict(type="object")) for n in ("capabilities","list_contact_records","read_contact","save_contact","list_calendars","list_events","read_event","save_event","update_event")])
     elif req["method"]=="tools/call" and req["params"]["name"]=="list_contact_records":
         assert req["params"]["arguments"]==dict(page=0)
         data=dict(content=[], structuredContent=dict(items=[], total=0, more=False))
+    elif req["method"]=="tools/call" and req["params"]["name"]=="list_calendars":
+        data=dict(content=[],structuredContent=dict(connected=True,calendars=["default","calendar-7"]))
     elif req["method"]=="tools/call" and req["params"]["name"]=="list_events":
-        assert req["params"]["arguments"]["calendar"]=="default"
+        assert req["params"]["arguments"]["calendar"] in ("default","calendar-7")
         data=dict(content=[], structuredContent=dict(items=[],more=False))
     else:
         assert req["params"]["name"]=="capabilities"
@@ -53,7 +55,7 @@ def pair(cfg,calendar):
     argv,opts=d.worker(cfg,*d.pair_command(cfg,uuid.uuid4().hex,True,calendar))
     return subprocess.check_output(argv,**opts).strip()
 
-def discover(password,calendar):
+def discover(password,calendar,shared=False):
     conn=http.client.HTTPConnection("127.0.0.1",5232,timeout=10)
     auth=base64.b64encode(b"test:"+password).decode()
     conn.request("PROPFIND","/vulti/",headers={"Depth":"1","Authorization":"Basic "+auth})
@@ -62,6 +64,8 @@ def discover(password,calendar):
     conn.close()
     assert response.status==207 and b"/vulti/contacts/" in body
     assert (b"/vulti/default/" in body)==calendar
+    assert (b"/vulti/calendar-7/" in body)==shared
+    assert (b"Shared calendar" in body)==shared
 
 d.dependencies()
 d.RUNTIME.mkdir(mode=0o700,exist_ok=True)
@@ -70,6 +74,8 @@ for funnel in (False,True):
     if not funnel:
         old=pair(cfg,False)
         cfg["calendar"]=True
+        original=pair(cfg,True)
+        cfg["profiles"]=d.calendar_profiles([["default","273EB2","Primary"],["calendar-7","8080FF","Shared calendar"]])
     d.CONFIG.write_text(json.dumps(cfg))
     d.start()
     try:
@@ -77,7 +83,8 @@ for funnel in (False,True):
         assert d.probe(unix=funnel,path="/.well-known/carddav")
         if not funnel:
             discover(old,False)
-            discover(pair(cfg,True),True)
+            discover(original,True)
+            discover(pair(cfg,True),True,True)
     finally:
         # Only the local listener was started. No public route to remove.
         d.stop(dict(cfg,funnel=False))

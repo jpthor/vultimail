@@ -83,6 +83,48 @@ class Managed(unittest.TestCase):
         self.start.assert_not_called()
         stop.assert_not_called()
 
+    def test_manage_multiple_calendars(self):
+        self.calendar_config()
+        self.mock("has_route").return_value = True
+        self.mock("running").return_value = True
+        stop = self.mock("stop")
+        cfg = setup.setup(self.args, None)
+        one = ["default", "273eb2", "Primary"]
+        two = ["calendar-7", "8080FF", "Shared"]
+        for invalid in (
+            [two],
+            [one, one],
+            [one, ["contacts", "123456", "Invalid"]],
+            [["default", "red", "Name"]],
+            [["default", "123456", "Bad\nline"]],
+        ):
+            with self.assertRaises(SystemExit):
+                setup.switch_calendar(cfg, True, invalid)
+        stop.assert_not_called()
+        setup.switch_calendar(cfg, True, [one, two])
+        updated = json.loads(self.config.read_text())
+        with patch.object(setup.os, "getgrouplist", return_value=[]):
+            self.assertEqual(setup.worker(cfg), setup.worker(updated))
+        flags = setup.worker_flags(updated)
+        self.assertEqual(
+            flags,
+            [
+                "--calendar-profile",
+                "default",
+                "273EB2",
+                "Primary",
+                "--calendar-profile",
+                *two,
+            ],
+        )
+        self.assertEqual(setup.pair_command(updated, "phone", True, True)[-8:], flags)
+        self.assertNotIn(
+            "--calendar-profile", setup.pair_command(updated, "old", False, False)
+        )
+        self.assertIn("Shared #8080FF", setup.services(updated))
+        setup.switch_calendar(updated, False)
+        self.assertEqual(json.loads(self.config.read_text()), cfg)
+
     def test_upgrade_preserves_origin_and_device_directory(self):
         self.calendar_config()
         self.mock("has_route").return_value = True
