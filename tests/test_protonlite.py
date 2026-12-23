@@ -441,6 +441,21 @@ class Pilot(unittest.TestCase):
         self.assertNotIn("private", str(caught.exception))
         self.client.save_vcard.assert_called_once()
 
+    def test_contact_throttle_diagnostics(self):
+        self.expanded()
+        error = type("APIError", (Exception,), {"status": 429, "retry_after": 45})
+        self.client.api.get.side_effect = error("private data")
+        with self.assertRaisesRegex(ToolError, "Contact read throttled .*45s") as caught:
+            self.call("list_contact_records", page=37, export=True)
+        self.assertNotIn("private", str(caught.exception))
+        partial = type("ContactBatchError", (Exception,), {
+            "failure": "APIError", "acknowledged": 9, "total": 10, "unconfirmed": [7],
+            "status": 429, "retry_after": 42,
+        })
+        self.client.create_vcards.side_effect = partial("private data")
+        with self.assertRaisesRegex(ToolError, "retry after 42s, 9/10 requests acknowledged, unconfirmed 7"):
+            self.call("create_contacts", vcards=["private card"] * 100)
+
     def test_contact_deadlines_and_partial_results_are_distinct(self):
         self.expanded()
         partial = type("ContactBatchError", (Exception,), {

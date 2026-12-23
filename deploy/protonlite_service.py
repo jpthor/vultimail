@@ -20,7 +20,7 @@ POLICY = Path("protonlite.json")
 def session_path():
     from protonlite import __version__
 
-    if __version__ != "0.4.0+jpthor.11":
+    if __version__ != "0.4.0+jpthor.12":
         raise PermissionError(
             "Installed ProtonLite version does not match the service."
         )
@@ -74,11 +74,18 @@ def contact_failure(exc):
         done, total = exc.acknowledged, exc.total
         if type(done) is int and type(total) is int and 0 <= done < total <= 10:
             result.update(acknowledged=done, total=total)
+            positions = getattr(exc, "unconfirmed", None)
+            if (isinstance(positions, list) and len(positions) == total - done
+                    and all(type(i) is int and 1 <= i <= total for i in positions)):
+                result["unconfirmed"] = positions
     result["contact_error"] = kind if kind in lite.providers.CONTACT_ERRORS else "Unknown"
     status = getattr(exc, "status", None)
     code = getattr(exc, "code", None)
     if type(status) is int and 100 <= status <= 599:
         result["http"] = status
+        delay = getattr(exc, "retry_after", None)
+        if status == 429 and type(delay) is int and 0 <= delay <= 300:
+            result["retry_after"] = delay
     if type(code) is int and 0 <= code <= 999999:
         result["code"] = code
     return result
@@ -104,7 +111,9 @@ class Handler(socketserver.StreamRequestHandler):
                 else:
                     result = reader.dispatch(name, args)
             except (Exception, Deadline) as exc:
-                if name not in ("save_contact", "create_contacts"):
+                read_throttle = (name in ("contacts", "read_contact", "check_contact_account")
+                                 and getattr(exc, "status", None) == 429)
+                if not read_throttle and name not in ("save_contact", "create_contacts"):
                     raise
                 result = contact_failure(exc)
             finally:

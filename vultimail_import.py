@@ -10,6 +10,7 @@ import logging
 import quopri
 import re
 import sys
+import time
 import uuid
 from collections import Counter
 from pathlib import Path
@@ -21,7 +22,14 @@ from radicale.item import Item
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from vultimail_dav import ContactWriteFailure, checked, contact_inventory
+from vultimail_dav import (
+    ContactReadThrottle,
+    ContactWriteFailure,
+    checked,
+    contact_inventory,
+)
+
+WRITE_RETRIES = 3
 
 
 def android_fields(raw):
@@ -158,9 +166,24 @@ def signature(card):
 
 
 def plan(call, cards, created=None):
+    def read(name, **kwargs):
+        # Sleep outside MCP and the serialized owner service. Retain all prior pages.
+        attempt = 0
+        while True:
+            try:
+                return call(name, **kwargs)
+            except ContactReadThrottle as exc:
+                delay = exc.backoff(attempt)
+                attempt += 1
+                print(
+                    f"Contact read throttled. Retrying the same read in {delay}s.",
+                    flush=True,
+                )
+                time.sleep(delay)
+
     existing = set()
     confirmed = set()
-    for handle, content in contact_inventory(call, bulk=True):
+    for handle, content in contact_inventory(read, bulk=True):
         ids = re.findall(r"(?im)^UID:([^\r\n]+)", re.sub(r"\r?\n[ \t]", "", content))
         if len(ids) != 1:
             raise ValueError("Unidentifiable contact")
@@ -196,6 +219,72 @@ def batches(cards, pending, batch_size):
         yield group
 
 
+def recovery_policy(error, group):
+    """Allow only known transient failures. Acknowledged chunks are never replayed."""
+    message = str(error)
+    transient = re.match(
+        r"Contact write unconfirmed \((ReadTimeout|ConnectTimeout|ConnectionError|"
+        r"SocketTimeout|Deadline|MCPTimeout)(?:,|\))",
+        message,
+    )
+    throttle = re.search(
+        r"APIError, HTTP 429(?:, Proton code [0-9]+)?, retry after ([0-9]+)s", message
+    )
+    if not transient and not throttle:
+        return None
+    delay = int(throttle[1]) if throttle else 0
+    if delay > 300:
+        return None
+    counts = re.search(r"(\d+)/(\d+) requests acknowledged", message)
+    if not counts:
+        return delay, set(group)
+    done, total = map(int, counts.groups())
+    positions = re.search(r"unconfirmed ([0-9/]+)", message)
+    if not positions or total != (len(group) + 9) // 10:
+        return None
+    uncertain = set(map(int, positions[1].split("/")))
+    if len(uncertain) != total - done or not uncertain <= set(range(1, total + 1)):
+        return None
+    return delay, {uid for i, uid in enumerate(group) if i // 10 + 1 in uncertain}
+
+
+def reconcile(call, cards, created, group, later, eligible, delay):
+    # A late commit can appear after a timeout. Require two matching inventories
+    # before sending any absent UID, and never re-send a previously observed UID.
+    previous = None
+    for scan in range(4):
+        time.sleep(delay if scan == 0 else 5 * 2 ** (scan - 1))
+        remaining = set(plan(call, cards, created))
+        missing = remaining.intersection(group)
+        if remaining - missing != later or (
+            previous is not None and not missing <= previous
+        ):
+            raise RuntimeError("Inventory changed during recovery")
+        if not missing:
+            return []
+        if missing == previous and missing <= eligible:
+            return [uid for uid in group if uid in missing]
+        previous = missing
+    raise RuntimeError("Could not confirm missing contacts")
+
+
+def submit(call, cards, group, created):
+    vcards = [cards[uid] for uid in group]
+    if len(group) == 1 and len(vcards[0].encode()) > 2 * 1024 * 1024:
+        paths = [call("save_contact", vcard=vcards[0])["path"]]
+    else:
+        paths = call("create_contacts", vcards=vcards)["paths"]
+    if (
+        not isinstance(paths, list)
+        or len(paths) != len(group)
+        or any(not isinstance(path, str) or not path for path in paths)
+        or len(set(paths)) != len(paths)
+        or created.keys() & set(paths)
+    ):
+        raise RuntimeError("Unconfirmed contact batch")
+    created.update(dict.fromkeys(paths, frozenset(group)))
+
+
 def migrate(call, cards, apply=False, limit=None, batch_size=100):
     pending = plan(call, cards)
     print(
@@ -208,29 +297,41 @@ def migrate(call, cards, apply=False, limit=None, batch_size=100):
     if not batch:
         return
     created = {}
-    for number, group in enumerate(batches(cards, batch, batch_size), 1):
-        vcards = [cards[uid] for uid in group]
-        try:
-            if len(group) == 1 and len(vcards[0].encode()) > 2 * 1024 * 1024:
-                paths = [call("save_contact", vcard=vcards[0])["path"]]
-            else:
-                paths = call("create_contacts", vcards=vcards)["paths"]
-        except ContactWriteFailure as exc:
-            raise ContactWriteFailure(
-                f"Group {number} ({len(group)} contacts). {exc}"
-            ) from None
-        if (
-            not isinstance(paths, list)
-            or len(paths) != len(group)
-            or any(not isinstance(path, str) or not path for path in paths)
-            or len(set(paths)) != len(paths)
-            or created.keys() & set(paths)
-        ):
-            raise RuntimeError("Unconfirmed contact batch")
-        # Proton can return batch entries in a different order.
-        expected = frozenset(group)
-        created.update(dict.fromkeys(paths, expected))
-        print(f"Accepted {len(created)} of {len(batch)}, readback pending", flush=True)
+    later = set(pending)
+    for number, original in enumerate(batches(cards, batch, batch_size), 1):
+        later.difference_update(original)
+        group = original
+        for attempt in range(WRITE_RETRIES + 1):
+            try:
+                submit(call, cards, group, created)
+                break
+            except ContactWriteFailure as exc:
+                policy = recovery_policy(exc, group)
+                if policy is None:
+                    raise ContactWriteFailure(
+                        f"Group {number} ({len(group)} contacts). {exc}"
+                    ) from None
+                delay, eligible = policy
+                delay = max(delay, 5 * 2**attempt)
+                print(
+                    f"Group {number} unconfirmed. Checking inventory in {delay}s.",
+                    flush=True,
+                )
+                group = reconcile(call, cards, created, group, later, eligible, delay)
+                if not group:
+                    break
+                if attempt == WRITE_RETRIES:
+                    raise ContactWriteFailure(
+                        f"Group {number} retry budget exhausted. {exc}"
+                    ) from None
+                print(
+                    f"Group {number} retrying {len(group)} verified missing contacts.",
+                    flush=True,
+                )
+        print(
+            f"Processed {len(pending) - len(later)} of {len(batch)}, final readback pending",
+            flush=True,
+        )
     remaining = plan(call, cards, created)
     if remaining != pending[len(batch) :]:
         raise RuntimeError("Inventory verification failed")
@@ -278,7 +379,7 @@ async def run(args, cards):
             await asyncio.to_thread(
                 migrate, call, cards, args.apply, args.limit, args.batch_size
             )
-        except ContactWriteFailure as exc:
+        except (ContactReadThrottle, ContactWriteFailure) as exc:
             failure = exc
     if failure is not None:
         raise failure
@@ -325,7 +426,7 @@ def main():
     if not args.offline:
         try:
             asyncio.run(run(args, cards))
-        except ContactWriteFailure as exc:
+        except (ContactReadThrottle, ContactWriteFailure) as exc:
             raise SystemExit(
                 f"Stopped. {exc} Inspect the last change and run preview before resuming."
             ) from None
