@@ -22,10 +22,11 @@ from email.utils import formatdate
 from functools import partial
 from pathlib import Path
 from urllib.parse import quote, urlsplit
+from xml.etree import ElementTree as ET
 
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
-from radicale import config, storage
+from radicale import config, pathutils, storage, xmlutils
 from radicale.app import Application
 from radicale.item import Item
 from waitress import serve
@@ -193,6 +194,10 @@ class Collection(storage.BaseCollection):
         self.rows = {}
         self.history = {}
         self.expires = 0
+        self.background = False
+        self.ready = False
+        self.loading = False
+        self.retry_at = 0
         self.modified = formatdate(usegmt=True)
         self.meta = {}
         if kind:
@@ -255,7 +260,7 @@ class Collection(storage.BaseCollection):
             raise RuntimeError("Invalid snapshot")
         return self.record(handle, result["content"], result["etag"], href, expected)
 
-    def record(self, handle, content, tag=None, href=None, expected=None):
+    def record(self, handle, content, tag=None, href=None, expected=None, names=None):
         item = Item(
             collection=self,
             text=content,
@@ -264,17 +269,29 @@ class Collection(storage.BaseCollection):
         if not item.uid or (expected and item.uid != expected):
             raise RuntimeError("Invalid UID")
         if href is None:
-            href = self.bridge.href(self.path, item.uid, self.kind)
+            if names is None:
+                href = self.bridge.href(self.path, item.uid, self.kind)
+            else:
+                key = digest(item.uid)
+                href = names.get(key, key + ".vcf")
         item.href = href
         return item, handle, tag
 
-    def refresh(self):
-        if not self.kind or time.monotonic() < self.expires:
-            return
+    def load_rows(self, names=None):
         rows = {}
         if self.kind == "contact":
+            def read(name, **args):
+                attempt = 0
+                while True:
+                    try:
+                        return self.bridge.call(name, **args)
+                    except ContactReadThrottle as exc:
+                        time.sleep(exc.backoff(attempt))
+                        attempt += 1
+
             records = (
-                self.record(h, c) for h, c in contact_inventory(self.bridge.call)
+                self.record(h, c, href=None, names=names)
+                for h, c in contact_inventory(read)
             )
         else:
             records = (self.read(handle) for handle in self.handles())
@@ -283,9 +300,43 @@ class Collection(storage.BaseCollection):
             if href in rows:
                 raise RuntimeError("Ambiguous UID")
             rows[href] = row
+        return rows
+
+    def publish(self, rows):
         self.rows = rows
         self.modified = formatdate(usegmt=True)
         self.expires = time.monotonic() + 600
+        self.ready = True
+
+    def refresh(self):
+        if not self.background and self.kind and time.monotonic() >= self.expires:
+            self.publish(self.load_rows())
+
+    def start_refresh(self):
+        """Called under the storage lock. The loader never holds it during MCP I/O."""
+        if self.loading or time.monotonic() < max(self.expires, self.retry_at):
+            return
+        # Snapshot phone-chosen resource names on the SQLite connection's thread.
+        names = dict(self.bridge.db.execute(
+            "SELECT uid, href FROM names WHERE collection=?", (self.path,)
+        ))
+        self.loading = True
+
+        def load():
+            try:
+                rows = self.load_rows(names)
+            except Exception:
+                # Never replace a good snapshot with an incomplete or ambiguous scan.
+                with self.bridge.lock:
+                    self.loading = False
+                    self.retry_at = time.monotonic() + 60
+                print("Contact refresh incomplete. Retaining prior snapshot.", file=sys.stderr, flush=True)
+                return
+            with self.bridge.lock:
+                self.publish(rows)
+                self.loading = False
+
+        threading.Thread(target=load, name="dav-contacts", daemon=True).start()
 
     def get_all(self):
         self.refresh()
@@ -296,6 +347,9 @@ class Collection(storage.BaseCollection):
         return [(h, self.rows[h][0] if h in self.rows else None) for h in hrefs]
 
     def sync(self, old_token=""):
+        if self.background and not self.ready:
+            # Only metadata PROPFIND reaches this branch. Do not issue a token.
+            return "", []
         current = {i.href: i.etag for i in self.get_all()}
         token = "https://vultimail.invalid/sync/" + self.etag.strip('"')
         if old_token and old_token != token and old_token not in self.history:
@@ -378,7 +432,7 @@ class Bridge(storage.BaseStorage):
     def __init__(self, configuration, call, db, calendars):
         super().__init__(configuration)
         self.call = call
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
         self.db = db
         db.execute(
             "CREATE TABLE IF NOT EXISTS names (collection TEXT, uid TEXT, href TEXT, "
@@ -531,7 +585,81 @@ class Devices:
         return None
 
 
-def application(call, db, calendars, devices, allow_delete=False):
+class GatewayApplication(Application):
+    @property
+    def contacts(self):
+        return self._storage.collections[PRINCIPAL + "/contacts"]
+
+    def _xml_response(self, xml_content):
+        # Radicale includes computed properties even in an empty allprop request.
+        # Mark those unavailable during discovery instead of advertising an empty
+        # address book, a bogus change token or a zero content length.
+        col = self.contacts
+        if col.background and not col.ready:
+            dynamic = {
+                xmlutils.make_clark(key)
+                for key in (
+                    "D:getetag",
+                    "D:sync-token",
+                    "CS:getctag",
+                    "D:getcontentlength",
+                    "D:getlastmodified",
+                    "RADICALE:getcontentcount",
+                )
+            }
+            for response in xml_content.findall("{DAV:}response"):
+                href = response.findtext("{DAV:}href", "")
+                if not href.rstrip("/").endswith("/" + col.path):
+                    continue
+                pending = ET.Element("{DAV:}prop")
+                for part in response.findall("{DAV:}propstat"):
+                    props = part.find("{DAV:}prop")
+                    if props is None:
+                        continue
+                    for prop in list(props):
+                        if prop.tag in dynamic:
+                            props.remove(prop)
+                            ET.SubElement(pending, prop.tag)
+                    if not len(props):
+                        response.remove(part)
+                if len(pending):
+                    part = ET.SubElement(response, "{DAV:}propstat")
+                    part.append(pending)
+                    ET.SubElement(
+                        part, "{DAV:}status"
+                    ).text = "HTTP/1.1 503 Service Unavailable"
+        return super()._xml_response(xml_content)
+
+    def dispatch(self, env, respond):
+        col = self.contacts
+        if not col.background:
+            return self(env, respond)
+        path = pathutils.sanitize_path(env["PATH_INFO"]).strip("/")
+        method = env["REQUEST_METHOD"]
+        contact_path = path == col.path or path.startswith(col.path + "/")
+        discovery = method == "OPTIONS" or (
+            method == "PROPFIND"
+            and path == col.path
+            and env.get("HTTP_DEPTH", "0") == "0"
+        )
+        with col.bridge.lock:
+            col.start_refresh()
+            writing = method in ("DELETE", "PUT")
+            if contact_path and not discovery:
+                if not col.ready or (writing and time.monotonic() >= col.expires):
+                    respond(
+                        "503 Service Unavailable",
+                        [("Retry-After", "30"), ("Cache-Control", "no-store")],
+                    )
+                    return [b""]
+            # Serialize writes with refresh scheduling so a stale scan can never
+            # overwrite an accepted phone edit. Reads use Radicale's storage lock.
+            if contact_path and writing:
+                return self(env, respond)
+        return self(env, respond)
+
+
+def application(call, db, calendars, devices, allow_delete=False, *, background=True):
     cfg = config.load([])
     cfg.update(
         {
@@ -548,7 +676,11 @@ def application(call, db, calendars, devices, allow_delete=False):
             "web": {"type": "none"},
         }
     )
-    app = Application(cfg)
+    app = GatewayApplication(cfg)
+    if background:
+        with app.contacts.bridge.lock:
+            app.contacts.background = True
+            app.contacts.start_refresh()
 
     # Proxies can collapse every client onto one address. Do not trust forwarded
     # IP headers. Bound credential checks globally, including ticket guesses.
@@ -616,7 +748,7 @@ def application(call, db, calendars, devices, allow_delete=False):
         ):
             respond("403 Forbidden", [])
             return [b""]
-        return app(env, respond)
+        return app.dispatch(env, respond)
 
     return gateway
 
@@ -714,7 +846,10 @@ async def run(state, calendars, allow_delete, listener=None):
                 raise RuntimeError("Connector unavailable")
             future = asyncio.run_coroutine_threadsafe(invoke(name, kwargs), loop)
             try:
-                return future.result(timeout=60)
+                return future.result(timeout=140 if kwargs.get("export") else 60)
+            except ContactReadThrottle:
+                # The loader retries just this page outside the request lock.
+                raise
             except Exception:
                 stopped.set()
                 future.cancel()

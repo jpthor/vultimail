@@ -29,6 +29,9 @@ for line in sys.stdin:
         data=dict(protocolVersion="2025-06-18", serverInfo=dict(name="fixture",version="1"), capabilities=dict(tools={}))
     elif req["method"]=="tools/list":
         data=dict(tools=[dict(name=n,inputSchema=dict(type="object")) for n in ("capabilities","list_contact_records","read_contact","save_contact")])
+    elif req["method"]=="tools/call" and req["params"]["name"]=="list_contact_records":
+        assert req["params"]["arguments"]==dict(page=0)
+        data=dict(content=[], structuredContent=dict(items=[], total=0, more=False))
     else:
         assert req["params"]["name"]=="capabilities"
         assert req["params"]["arguments"]==dict(check_services=True)
