@@ -4,7 +4,7 @@ Save contacts in the VultiMail address book on iPhone or the DAVx⁵ account on 
 
 ## Review the existing address book
 
-First make an [encrypted snapshot](BACKUP.md). Pause competing syncs. After the [connector check](CONNECTOR.md#check-and-connect-the-bot), the enrolled bot can build a private review file, using the active address and chosen countries. The review uses the local MCP connector. It needs contact details access, and applying decisions needs contact editing permission.
+First make an [encrypted snapshot](BACKUP.md). Pause competing syncs. After the [connector check](CONNECTOR.md#check-and-connect-the-bot), the enrolled bot can build a private review file using the active account address. The review uses the local MCP connector. It needs contact details access, and applying decisions needs contact editing permission.
 
 ```sh
 umask 077
