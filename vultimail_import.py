@@ -2,6 +2,7 @@
 
 import argparse
 import asyncio
+import concurrent.futures
 import base64
 import hashlib
 import json
@@ -207,12 +208,17 @@ def migrate(call, cards, apply=False, limit=None, batch_size=100):
     if not batch:
         return
     created = {}
-    for group in batches(cards, batch, batch_size):
+    for number, group in enumerate(batches(cards, batch, batch_size), 1):
         vcards = [cards[uid] for uid in group]
-        if len(group) == 1 and len(vcards[0].encode()) > 2 * 1024 * 1024:
-            paths = [call("save_contact", vcard=vcards[0])["path"]]
-        else:
-            paths = call("create_contacts", vcards=vcards)["paths"]
+        try:
+            if len(group) == 1 and len(vcards[0].encode()) > 2 * 1024 * 1024:
+                paths = [call("save_contact", vcard=vcards[0])["path"]]
+            else:
+                paths = call("create_contacts", vcards=vcards)["paths"]
+        except ContactWriteFailure as exc:
+            raise ContactWriteFailure(
+                f"Group {number} ({len(group)} contacts). {exc}"
+            ) from None
         if (
             not isinstance(paths, list)
             or len(paths) != len(group)
@@ -235,6 +241,7 @@ def migrate(call, cards, apply=False, limit=None, batch_size=100):
 
 
 async def run(args, cards):
+    failure = None
     params = StdioServerParameters(command="/usr/local/bin/vultimail-mcp")
     async with stdio_client(params) as streams, ClientSession(*streams) as session:
         invoke = await checked(session, contacts_only=True, account=args.account)
@@ -248,13 +255,33 @@ async def run(args, cards):
                 "create_contacts",
             }:
                 raise PermissionError()
-            return asyncio.run_coroutine_threadsafe(invoke(name, kwargs), loop).result(
-                timeout=140 if name == "create_contacts" or kwargs.get("export") else 60
+            timeout = (
+                235
+                if name == "create_contacts"
+                else 140
+                if kwargs.get("export")
+                else 60
             )
+            future = asyncio.run_coroutine_threadsafe(invoke(name, kwargs), loop)
+            try:
+                return future.result(timeout=timeout)
+            except concurrent.futures.TimeoutError:
+                future.cancel()
+                if name in ("save_contact", "create_contacts"):
+                    raise ContactWriteFailure(
+                        "Contact write unconfirmed (MCPTimeout)."
+                    ) from None
+                raise
 
-        await asyncio.to_thread(
-            migrate, call, cards, args.apply, args.limit, args.batch_size
-        )
+        # Keep sanitized errors out of the MCP task group's ExceptionGroup.
+        try:
+            await asyncio.to_thread(
+                migrate, call, cards, args.apply, args.limit, args.batch_size
+            )
+        except ContactWriteFailure as exc:
+            failure = exc
+    if failure is not None:
+        raise failure
 
 
 def main():

@@ -20,7 +20,7 @@ POLICY = Path("protonlite.json")
 def session_path():
     from protonlite import __version__
 
-    if __version__ != "0.4.0+jpthor.10":
+    if __version__ != "0.4.0+jpthor.11":
         raise PermissionError(
             "Installed ProtonLite version does not match the service."
         )
@@ -65,6 +65,25 @@ def contact_records(reader, page=0, export=False):
     return result
 
 
+def contact_failure(exc):
+    # Only known exception categories and bounded numeric codes cross IPC.
+    kind = type(exc).__name__
+    result = {}
+    if kind == "ContactBatchError":
+        kind = exc.failure
+        done, total = exc.acknowledged, exc.total
+        if type(done) is int and type(total) is int and 0 <= done < total <= 10:
+            result.update(acknowledged=done, total=total)
+    result["contact_error"] = kind if kind in lite.providers.CONTACT_ERRORS else "Unknown"
+    status = getattr(exc, "status", None)
+    code = getattr(exc, "code", None)
+    if type(status) is int and 100 <= status <= 599:
+        result["http"] = status
+    if type(code) is int and 0 <= code <= 999999:
+        result["code"] = code
+    return result
+
+
 class Handler(socketserver.StreamRequestHandler):
     timeout = 3
 
@@ -83,22 +102,11 @@ class Handler(socketserver.StreamRequestHandler):
                 if name == "contacts" and args.pop("records", False) is True:
                     result = contact_records(reader, **args)
                 else:
-                    try:
-                        result = reader.dispatch(name, args)
-                    except Exception as exc:
-                        if name not in ("save_contact", "create_contacts"):
-                            raise
-                        # Only allow known exception categories and bounded numeric codes.
-                        kind = type(exc).__name__
-                        if kind not in lite.providers.CONTACT_ERRORS:
-                            kind = "Unknown"
-                        status = getattr(exc, "status", None)
-                        code = getattr(exc, "code", None)
-                        result = {"contact_error": kind}
-                        if type(status) is int and 100 <= status <= 599:
-                            result["http"] = status
-                        if type(code) is int and 0 <= code <= 999999:
-                            result["code"] = code
+                    result = reader.dispatch(name, args)
+            except (Exception, Deadline) as exc:
+                if name not in ("save_contact", "create_contacts"):
+                    raise
+                result = contact_failure(exc)
             finally:
                 if self.server.timed:
                     signal.alarm(0)

@@ -51,8 +51,10 @@ def validate(cfg):
 
 
 def operation_timeout(operation, args):
-    # Allow two 30s HTTP attempts, a bounded throttle wait and local card crypto.
-    if operation == "create_contacts" or (operation == "contacts" and args.get("export")):
+    # Allow signing, two 10s connect + 45s read attempts and a 30s throttle wait.
+    if operation == "create_contacts":
+        return 210
+    if operation == "contacts" and args.get("export"):
         return 120
     return 40
 
@@ -79,6 +81,8 @@ def call(cfg, operation, **args):
     if not line.endswith(b"\n") or len(line) > LIMIT:
         raise ValueError()
     result = json.loads(line)
+    if result is None and operation in ("save_contact", "create_contacts"):
+        return {"contact_error": "MissingReply"}
     if not isinstance(result, dict):
         raise ValueError()  # noqa: TRY004 - protocol rejection
     return result
@@ -95,4 +99,9 @@ class ProtonLite:
         self.cfg = cfg
 
     def dispatch(self, operation, args):
-        return call(self.cfg, operation, **args)
+        try:
+            return call(self.cfg, operation, **args)
+        except TimeoutError:
+            if operation not in ("save_contact", "create_contacts"):
+                raise
+            return {"contact_error": "SocketTimeout"}

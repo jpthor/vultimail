@@ -648,8 +648,10 @@ async def checked(session, allow_delete=False, contacts_only=False, *, account=N
             for block in response.content:
                 match = re.search(
                     r"Contact write unconfirmed \((?:ContactCreateError|APIError|ProtonError|"
-                    r"ValueError|KeyError|ReadTimeout|ConnectionError|Unknown)"
-                    r"(?:, HTTP [1-5][0-9]{2})?(?:, Proton code [0-9]{1,6})?\)\.",
+                    r"ValueError|KeyError|ReadTimeout|ConnectTimeout|ConnectionError|"
+                    r"Deadline|SocketTimeout|MissingReply|Unknown)"
+                    r"(?:, HTTP [1-5][0-9]{2})?(?:, Proton code [0-9]{1,6})?"
+                    r"(?:, [0-9]/(?:10|[1-9]) requests acknowledged)?\)\.",
                     getattr(block, "text", ""),
                 )
                 if match:

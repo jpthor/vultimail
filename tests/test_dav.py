@@ -417,6 +417,28 @@ class Access(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(PermissionError):
             await dav.checked(session)
 
+    async def test_timeout_diagnostic_survives_mcp_teardown(self):
+        from contextlib import asynccontextmanager
+        import anyio
+        import vultimail_import as importer
+
+        @asynccontextmanager
+        async def streams(*args):
+            async with anyio.create_task_group():
+                yield ()
+
+        async def invoke(name, args):
+            if name == "list_contact_records":
+                return {"total": 0, "more": False, "items": []}
+            raise dav.ContactWriteFailure("Contact write unconfirmed (Deadline).")
+
+        args = SimpleNamespace(account="fixture@example.org", apply=True, limit=None, batch_size=100)
+        with patch.object(importer, "stdio_client", streams), patch.object(
+            importer, "ClientSession", streams
+        ), patch.object(importer, "checked", AsyncMock(return_value=invoke)):
+            with self.assertRaisesRegex(dav.ContactWriteFailure, "Group 1 .*Deadline"):
+                await importer.run(args, {"c1": CARD})
+
     async def test_registered_mcp_tools(self):
         from mcp.server.fastmcp import FastMCP
         from mcp.shared.memory import create_connected_server_and_client_session
@@ -430,6 +452,11 @@ class Access(unittest.IsolatedAsyncioTestCase):
             def dispatch(self, name, args):
                 if name == "probe":
                     return {"ok": True}
+                if name == "check_contact_account":
+                    return {"matches": True}
+                if name == "create_contacts":
+                    return {"contact_error": "ReadTimeout", "acknowledged": 9, "total": 10,
+                            "message": "private provider message"}
                 if name == "save_contact":
                     if args["vcard"] == "reject":
                         return {"contact_error": "ContactCreateError", "code": 2001,
@@ -454,6 +481,11 @@ class Access(unittest.IsolatedAsyncioTestCase):
                 await call("save_contact", {"vcard": "reject"})
             self.assertEqual(str(failure.exception),
                              "Contact write unconfirmed (ContactCreateError, Proton code 2001).")
+            invoke = await dav.checked(session, contacts_only=True, account="test@example.org")
+            with self.assertRaises(dav.ContactWriteFailure) as failure:
+                await invoke("create_contacts", {"vcards": [CARD]})
+            self.assertEqual(str(failure.exception),
+                             "Contact write unconfirmed (ReadTimeout, 9/10 requests acknowledged).")
 
 
 class AndroidMigration(unittest.TestCase):
@@ -550,6 +582,39 @@ class AndroidMigration(unittest.TestCase):
             migrate(call, cards, True)
         self.assertEqual(sizes, [100] * 29 + [41])
         self.assertEqual(db, cards)
+
+    def test_preview_after_uncertain_group(self):
+        from vultimail_import import migrate, plan
+        from contextlib import redirect_stdout
+        from io import StringIO
+
+        cards = {str(i): CARD.replace("UID:c1", f"UID:{i}") for i in range(1801)}
+        for saved in (90, 97, 100):
+            db = {}
+            writes = []
+
+            def call(name, **args):
+                if name == "list_contact_records":
+                    size = 50 if args.get("export") else 500
+                    start = size * args["page"]
+                    rows = [{"contact_id": i, "content": db[i]}
+                            for i in list(db)[start:start + size]]
+                    return {"total": len(db), "items": rows, "more": start + size < len(db)}
+                self.assertEqual(name, "create_contacts")
+                writes.append(len(args["vcards"]))
+                handles = []
+                for card in args["vcards"][:saved if len(writes) == 18 else 100]:
+                    handle = str(len(db))
+                    db[handle] = card
+                    handles.append(handle)
+                if len(writes) == 18:
+                    raise dav.ContactWriteFailure("Contact write unconfirmed (ReadTimeout).")
+                return {"paths": handles}
+
+            with redirect_stdout(StringIO()), self.assertRaisesRegex(dav.ContactWriteFailure, "Group 18"):
+                migrate(call, cards, True)
+            self.assertEqual(writes, [100] * 18)
+            self.assertEqual(plan(call, cards), list(cards)[1700 + saved:])
 
     def test_stop_on_unverified_write(self):
         from vultimail_import import migrate, batches
