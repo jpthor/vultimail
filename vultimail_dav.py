@@ -621,6 +621,17 @@ def application(call, db, calendars, devices, allow_delete=False):
     return gateway
 
 
+class ContactReadThrottle(RuntimeError):
+    def backoff(self, attempt):
+        if attempt >= 5 or not 0 <= self.delay <= 300:
+            raise self
+        return max(self.delay, 2 ** (attempt + 1))
+
+    def __init__(self, delay):
+        self.delay = delay
+        super().__init__("Contact read rate limit reached.")
+
+
 class ContactWriteFailure(RuntimeError):
     """Only a fixed error category and optional numeric codes may be displayed."""
 
@@ -644,6 +655,12 @@ async def checked(session, allow_delete=False, contacts_only=False, *, account=N
         if name not in allowed | {"capabilities"}:
             raise PermissionError()
         response = await session.call_tool(name, args)
+        if response.isError and name in ("list_contact_records", "read_contact", "check_contact_account"):
+            for block in response.content:
+                match = re.search(r"Contact read throttled \(retry after ([0-9]{1,3})s\)\.",
+                                  getattr(block, "text", ""))
+                if match and int(match[1]) <= 300:
+                    raise ContactReadThrottle(int(match[1]))
         if response.isError and name in ("save_contact", "create_contacts"):
             for block in response.content:
                 match = re.search(
@@ -651,7 +668,9 @@ async def checked(session, allow_delete=False, contacts_only=False, *, account=N
                     r"ValueError|KeyError|ReadTimeout|ConnectTimeout|ConnectionError|"
                     r"Deadline|SocketTimeout|MissingReply|Unknown)"
                     r"(?:, HTTP [1-5][0-9]{2})?(?:, Proton code [0-9]{1,6})?"
-                    r"(?:, [0-9]/(?:10|[1-9]) requests acknowledged)?\)\.",
+                    r"(?:, retry after [0-9]{1,3}s)?"
+                    r"(?:, [0-9]/(?:10|[1-9]) requests acknowledged"
+                    r"(?:, unconfirmed (?:10|[1-9])(?:/(?:10|[1-9])){0,9})?)?\)\.",
                     getattr(block, "text", ""),
                 )
                 if match:
@@ -669,7 +688,14 @@ async def checked(session, allow_delete=False, contacts_only=False, *, account=N
     ):
         raise PermissionError("DAV services unavailable")
     if account is not None:
-        result = await call("check_contact_account", {"address": account})
+        attempt = 0
+        while True:
+            try:
+                result = await call("check_contact_account", {"address": account})
+                break
+            except ContactReadThrottle as exc:
+                await asyncio.sleep(exc.backoff(attempt))
+                attempt += 1
         if result.get("matches") is not True:
             raise PermissionError("Address is not active on the connected Proton account")
     return call

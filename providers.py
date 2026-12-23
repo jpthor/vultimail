@@ -244,6 +244,12 @@ def register(host, provider: Provider, scope: dict, *, aliases=None):
                 "Provider unavailable or request outside scope. Stop and ask the owner. Verify state before retrying writes."
             ) from None
 
+        delay = result.get("retry_after")
+        timed = result.get("http") == 429 and type(delay) is int and 0 <= delay <= 300
+        if operation in ("contacts", "read_contact", "check_contact_account") and "contact_error" in result:
+            if timed:
+                raise Denied(f"Contact read throttled (retry after {delay}s).")
+            raise Denied("Contact read throttled. Check the connector before resuming.")
         if operation in ("save_contact", "create_contacts") and "contact_error" in result:
             kind = result["contact_error"]
             if kind not in CONTACT_ERRORS:
@@ -254,9 +260,15 @@ def register(host, provider: Provider, scope: dict, *, aliases=None):
                 detail += f", HTTP {status}"
             if type(code) is int and 0 <= code <= 999999:
                 detail += f", Proton code {code}"
+            if timed:
+                detail += f", retry after {delay}s"
             done, total = result.get("acknowledged"), result.get("total")
             if type(done) is int and type(total) is int and 0 <= done < total <= 10:
                 detail += f", {done}/{total} requests acknowledged"
+                positions = result.get("unconfirmed")
+                if (isinstance(positions, list) and len(positions) == total - done
+                        and all(type(i) is int and 1 <= i <= total for i in positions)):
+                    detail += ", unconfirmed " + "/".join(map(str, positions))
             raise Denied(detail + "). Inspect before retrying.")
         return result
 

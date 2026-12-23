@@ -435,7 +435,7 @@ class Access(unittest.IsolatedAsyncioTestCase):
         args = SimpleNamespace(account="fixture@example.org", apply=True, limit=None, batch_size=100)
         with patch.object(importer, "stdio_client", streams), patch.object(
             importer, "ClientSession", streams
-        ), patch.object(importer, "checked", AsyncMock(return_value=invoke)):
+        ), patch.object(importer, "checked", AsyncMock(return_value=invoke)), patch.object(importer.time, "sleep"):
             with self.assertRaisesRegex(dav.ContactWriteFailure, "Group 1 .*Deadline"):
                 await importer.run(args, {"c1": CARD})
 
@@ -452,10 +452,13 @@ class Access(unittest.IsolatedAsyncioTestCase):
             def dispatch(self, name, args):
                 if name == "probe":
                     return {"ok": True}
+                if name == "contacts":
+                    return {"contact_error": "APIError", "http": 429, "retry_after": 42}
                 if name == "check_contact_account":
                     return {"matches": True}
                 if name == "create_contacts":
-                    return {"contact_error": "ReadTimeout", "acknowledged": 9, "total": 10,
+                    return {"contact_error": "APIError", "http": 429, "retry_after": 33,
+                            "acknowledged": 9, "total": 10, "unconfirmed": [4],
                             "message": "private provider message"}
                 if name == "save_contact":
                     if args["vcard"] == "reject":
@@ -485,7 +488,12 @@ class Access(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(dav.ContactWriteFailure) as failure:
                 await invoke("create_contacts", {"vcards": [CARD]})
             self.assertEqual(str(failure.exception),
-                             "Contact write unconfirmed (ReadTimeout, 9/10 requests acknowledged).")
+                             "Contact write unconfirmed (APIError, HTTP 429, retry after 33s, 9/10 requests acknowledged, unconfirmed 4).")
+            from vultimail_import import recovery_policy
+            self.assertEqual(recovery_policy(failure.exception, list(range(100))), (33, set(range(30, 40))))
+            with self.assertRaises(dav.ContactReadThrottle) as throttle:
+                await invoke("list_contact_records", {"page": 40, "export": True})
+            self.assertEqual(throttle.exception.delay, 42)
 
 
 class AndroidMigration(unittest.TestCase):
@@ -583,7 +591,7 @@ class AndroidMigration(unittest.TestCase):
         self.assertEqual(sizes, [100] * 29 + [41])
         self.assertEqual(db, cards)
 
-    def test_preview_after_uncertain_group(self):
+    def test_continue_after_uncertain_group(self):
         from vultimail_import import migrate, plan
         from contextlib import redirect_stdout
         from io import StringIO
@@ -608,13 +616,121 @@ class AndroidMigration(unittest.TestCase):
                     db[handle] = card
                     handles.append(handle)
                 if len(writes) == 18:
-                    raise dav.ContactWriteFailure("Contact write unconfirmed (ReadTimeout).")
+                    raise dav.ContactWriteFailure("Contact write unconfirmed (ReadTimeout, 9/10 requests acknowledged, unconfirmed 10).")
                 return {"paths": handles}
 
-            with redirect_stdout(StringIO()), self.assertRaisesRegex(dav.ContactWriteFailure, "Group 18"):
+            with redirect_stdout(StringIO()), patch("vultimail_import.time.sleep"):
                 migrate(call, cards, True)
-            self.assertEqual(writes, [100] * 18)
-            self.assertEqual(plan(call, cards), list(cards)[1700 + saved:])
+            self.assertEqual(writes, [100] * 18 + ([100 - saved] if saved < 100 else []) + [1])
+            self.assertEqual(plan(call, cards), [])
+            self.assertEqual(db, cards)
+
+    def test_rate_limit_and_late_commit_on_resume(self):
+        from vultimail_import import migrate, plan
+
+        cards = {str(i): CARD.replace("UID:c1", f"UID:{i}") for i in range(2941)}
+        db = {str(i): CARD.replace("UID:c1", f"UID:{i}") for i in range(-28, 1987)}
+        writes = []
+        throttled = False
+        scans = 0
+
+        def call(name, **args):
+            nonlocal scans, throttled
+            if name == "list_contact_records":
+                page = args["page"]
+                export = args.get("export", False)
+                if not export and page == 0:
+                    scans += 1
+                    if scans == 3:
+                        db["2083"] = cards["2083"]  # delayed commit after first readback
+                if export and page == 40 and not throttled:
+                    throttled = True
+                    raise dav.ContactReadThrottle(16)
+                size = 50 if export else 500
+                start = page * size
+                rows = [{"contact_id": i, "content": db[i]}
+                        for i in list(db)[start:start + size]]
+                return {"items": rows, "total": len(db), "more": start + size < len(db)}
+            self.assertEqual(name, "create_contacts")
+            group = args["vcards"]
+            writes.append(len(group))
+            ids = []
+            for card in group[:96 if len(writes) == 1 else len(group)]:
+                uid = card.split("UID:")[1].splitlines()[0]
+                self.assertNotIn(uid, db)
+                ids.append(uid)
+                db[uid] = card
+            if len(writes) == 1:
+                raise dav.ContactWriteFailure(
+                    "Contact write unconfirmed (APIError, HTTP 429, retry after 38s, "
+                    "9/10 requests acknowledged, unconfirmed 10)."
+                )
+            return {"paths": ids}
+
+        with patch("vultimail_import.time.sleep") as wait:
+            migrate(call, cards, True)
+        self.assertEqual([c.args[0] for c in wait.call_args_list], [16, 38, 5, 10])
+        self.assertEqual(writes, [100, 3] + [100] * 8 + [54])
+        self.assertEqual(plan(call, cards), [])
+
+    def test_throttled_export_retries_only_current_page(self):
+        from vultimail_import import plan
+
+        pages = []
+
+        def call(name, **args):
+            self.assertEqual(name, "list_contact_records")
+            page = args["page"]
+            size = 500
+            if args.get("export"):
+                size = 50
+                pages.append(page)
+                if page == 37 and pages.count(page) <= 2:
+                    raise dav.ContactReadThrottle(3)
+            start = page * size
+            rows = [{"contact_id": str(i), "content": CARD.replace("UID:c1", f"UID:{i}")}
+                    for i in range(start, min(start + size, 2015))]
+            return {"total": 2015, "items": rows, "more": start + size < 2015}
+
+        with patch("vultimail_import.time.sleep") as wait:
+            self.assertEqual(plan(call, {"0": CARD.replace("UID:c1", "UID:0")}), [])
+        self.assertEqual([c.args[0] for c in wait.call_args_list], [3, 4])
+        self.assertEqual(pages, list(range(38)) + [37, 37] + [38, 39, 40])
+
+    def test_permanent_failure_and_retry_limits(self):
+        from vultimail_import import migrate, plan, WRITE_RETRIES
+        from unittest.mock import Mock
+
+        with patch("vultimail_import.time.sleep") as wait:
+            with self.assertRaises(dav.ContactReadThrottle):
+                plan(Mock(side_effect=dav.ContactReadThrottle(15)), {})
+            self.assertEqual(wait.call_count, 5)
+        for error, expected in (("APIError, HTTP 403", 1), ("APIError, HTTP 429", 1),
+                                ("Deadline", WRITE_RETRIES + 1)):
+            writes = []
+
+            def call(name, **args):
+                if name == "list_contact_records":
+                    return {"total": 0, "items": [], "more": False}
+                writes.append(name)
+                raise dav.ContactWriteFailure(f"Contact write unconfirmed ({error}).")
+
+            with patch("vultimail_import.time.sleep"), self.assertRaises(dav.ContactWriteFailure):
+                migrate(call, {"c1": CARD}, True)
+            self.assertEqual(writes, ["create_contacts"] * expected)
+
+    def test_late_commit_conflict_and_stale_acknowledgement(self):
+        from vultimail_import import reconcile
+        cards = {"c1": CARD}
+        with patch("vultimail_import.time.sleep"), patch("vultimail_import.plan") as scan:
+            scan.side_effect = [["c1"], []]
+            self.assertEqual(reconcile(None, cards, {}, ["c1"], set(), {"c1"}, 5), [])
+            scan.side_effect = [["c1"]] * 4
+            with self.assertRaises(RuntimeError):
+                reconcile(None, cards, {}, ["c1"], set(), set(), 5)
+            scan.side_effect = ValueError("Conflicting imported UID")
+            with self.assertRaises(ValueError):
+                reconcile(None, cards, {}, ["c1"], set(), {"c1"}, 5)
 
     def test_stop_on_unverified_write(self):
         from vultimail_import import migrate, batches

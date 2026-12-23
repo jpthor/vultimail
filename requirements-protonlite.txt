@@ -398,8 +398,8 @@ pgpy13==0.6.1rc1 \
     --hash=sha256:398d71b8c5b0852c79c7b4598c0c98f7458f39b439b62068cfb49b19caaf5912 \
     --hash=sha256:c8d6cf3dea0cc23373ff1c4ed79a6a4bf39216bf54970bae7cca656003d1aa4f
     # via protonlite
-./vendor/protonlite-0.4.0+jpthor.11-py3-none-any.whl \
-    --hash=sha256:565bbd9e8e5ef00b134520524ca2093c217ddbb8d75788517eeb11d59dc944e6
+./vendor/protonlite-0.4.0+jpthor.12-py3-none-any.whl \
+    --hash=sha256:38579e254d121daff388a2fe27d1f0a27557c9115879bf555169d484f07c5a8f
     # via -r requirements-protonlite.in
 pyasn1==0.6.5 \
     --hash=sha256:4017b0fce125096b8573b39c989fdb1a4b19cf761e683398184550fea0e66587 \
