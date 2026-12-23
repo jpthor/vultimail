@@ -270,7 +270,21 @@ def register(host, provider: Provider, scope: dict, *, aliases=None):
         if operation in ("contacts", "read_contact", "check_contact_account") and "contact_error" in result:
             if timed:
                 raise Denied(f"Contact read throttled (retry after {delay}s).")
-            raise Denied("Contact read throttled. Check the connector before resuming.")
+            status = result.get("http")
+            kind = result["contact_error"]
+            if type(status) is int and 400 <= status <= 599:
+                reason = f"http-{status}"
+            elif kind in ("Deadline", "SocketTimeout", "ReadTimeout", "ConnectTimeout"):
+                reason = "timeout"
+            elif kind == "ConnectionError":
+                reason = "connection"
+            elif kind == "OversizedReply":
+                reason = "oversized-reply"
+            elif kind == "MissingReply":
+                reason = "missing-reply"
+            else:
+                reason = "provider"
+            raise Denied(f"Contact read failed ({reason}).")
         if operation in ("save_contact", "create_contacts") and "contact_error" in result:
             kind = result["contact_error"]
             if kind not in CONTACT_ERRORS:

@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
 
@@ -391,6 +391,10 @@ class Protocol(unittest.TestCase):
             page = args["page"]
             export = args.get("export", False)
             requests.append((export, page))
+            if not export and page == 4 and requests.count((False, 4)) == 1:
+                raise dav.ConnectorFailure("private")
+            if export and page == 57 and requests.count((True, 57)) == 1:
+                raise TimeoutError("private")
             if export and page == 38 and requests.count((True, 38)) == 1:
                 raise dav.ContactReadThrottle(1)
             if export and page == 59:
@@ -410,12 +414,10 @@ class Protocol(unittest.TestCase):
             ]
             return {"items": items, "total": total, "more": start + size < total}
 
-        with patch.object(
-            dav.ContactReadThrottle, "backoff", return_value=0
-        ) as backoff:
+        with patch.object(dav.time, "sleep") as sleep:
             client = self.background_client(slow)
             self.assertTrue(blocked.wait(5))
-            backoff.assert_called_once_with(0)
+            self.assertEqual([c.args[0] for c in sleep.call_args_list], [30, 2, 30])
         path = "/vulti/contacts/"
         headers = {"Depth": "0", "Content-Type": "application/xml"}
         props = (
@@ -478,7 +480,9 @@ class Protocol(unittest.TestCase):
         self.assertEqual(r.status_code, 207)
         self.assertEqual(r.text.count("BEGIN:VCARD"), 50)
         self.assertEqual(requests.count((True, 38)), 2)
-        self.assertEqual(len(requests), 6 + 60 + 1)
+        self.assertEqual(requests.count((False, 4)), 2)
+        self.assertEqual(requests.count((True, 57)), 2)
+        self.assertEqual(len(requests), 6 + 60 + 3)
         self.assertIn("UID:c2968", client.get(path + dav.digest("c2968") + ".vcf").text)
 
     def test_dav_write_faults_are_local(self):
@@ -577,6 +581,51 @@ class Protocol(unittest.TestCase):
             self.assertFalse(col.health()["error"])
             self.assertNotIn("previous", col.rows)
             self.assertEqual(len(col.rows), 1)
+
+    def test_scan_retry_health_and_individual_read(self):
+        requests = []
+
+        def read(name, **args):
+            requests.append(name)
+            if name == "list_contact_records":
+                if len(requests) == 1:
+                    raise dav.DAVFailure(503, "http-502", 30)
+                return dict(total=1, items=[dict(contact_id="private-id")], more=False)
+            if len(requests) == 3:
+                raise TimeoutError("private-data")
+            return dict(path=args["path"], content=CARD, etag="tag")
+
+        bridge = dav.Bridge(None, read, self.db, [])
+        bridge.health_path = self.devices.state / "health.json"
+        bridge.instance = "current"
+        col = bridge.collections["vulti/contacts"]
+        col.background = col.loading = True
+        reports = []
+
+        def pause(delay):
+            reports.append(dav.health_report(self.devices.state, "current"))
+            self.assertEqual(col.health()["records"], 0)
+
+        with patch.object(dav.time, "sleep", pause):
+            col.publish(col.load_rows())
+        self.assertEqual(requests, ["list_contact_records"] * 2 + ["read_contact"] * 2)
+        self.assertIn("Reading index page 1", reports[0])
+        self.assertIn("Scan error http-502", reports[0])
+        self.assertIn("Reading individual", reports[1])
+        self.assertIn("Scan error timeout", reports[1])
+        self.assertNotIn("private", str(reports))
+        self.assertFalse(col.health()["step"])
+        self.assertEqual(col.health()["records"], 1)
+
+    def test_scan_retry_budget_and_permanent_error(self):
+        for reason, delay, calls in (("timeout", 30, 6), ("http-403", 0, 1)):
+            with patch.object(dav.time, "sleep") as sleep:
+                call = Mock(side_effect=dav.DAVFailure(503, reason, delay))
+                col = dav.Bridge(None, call, self.db, []).collections["vulti/contacts"]
+                with self.assertRaises(dav.DAVFailure):
+                    col.load_rows()
+                self.assertEqual(call.call_count, calls)
+                self.assertEqual(sleep.call_count, calls - 1)
 
     def test_snapshot_swap_during_refresh(self):
         import threading
@@ -979,6 +1028,44 @@ class Access(unittest.IsolatedAsyncioTestCase):
             await asyncio.to_thread(call, "list_contact_records")
         self.assertEqual(await asyncio.to_thread(call, "list_events"), {"items": []})
         self.assertEqual(invoke.await_count, 3)
+
+    async def test_read_diagnostics_survive_relay(self):
+        import asyncio
+
+        session = AsyncMock()
+        session.list_tools.return_value.tools = [
+            SimpleNamespace(name=n) for n in dav.TOOLS | {"capabilities"}
+        ]
+        session.call_tool.return_value = SimpleNamespace(
+            isError=False,
+            structuredContent={
+                "backend": "protonlite",
+                "grants": list(dav.GRANTS),
+                "read_only": False,
+                "status": {"calendar": "connected", "contacts": "connected"},
+            },
+        )
+        call = dav.relay_call(await dav.checked(session), asyncio.get_running_loop())
+        for reason in (
+            "http-503",
+            "timeout",
+            "http-401",
+            "missing-reply",
+            "private-data",
+        ):
+            session.call_tool.return_value = SimpleNamespace(
+                isError=True,
+                content=[
+                    SimpleNamespace(text=f"Error: Contact read failed ({reason}).")
+                ],
+            )
+            with self.assertRaises((dav.DAVFailure, dav.ConnectorFailure)) as caught:
+                await asyncio.to_thread(call, "list_contact_records", page=4)
+            error = dav.dav_error(caught.exception)
+            self.assertEqual(
+                error.category, "connector" if reason == "private-data" else reason
+            )
+            self.assertEqual(error.retry, 0 if reason == "http-401" else 30)
 
     async def test_scopes(self):
         session = AsyncMock()

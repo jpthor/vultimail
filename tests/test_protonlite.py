@@ -534,6 +534,20 @@ class Pilot(unittest.TestCase):
             self.assertNotIn(reason, str(caught.exception))
             self.assertNotIn("private", str(caught.exception))
 
+    def test_contact_inventory_diagnostics(self):
+        self.expanded()
+        for exc, reason in (
+            (type("APIError", (Exception,), {"status": 503})("private"), "http-503"),
+            (service.Deadline("private"), "timeout"),
+            (TimeoutError("private"), "timeout"),
+            (ConnectionError("private"), "connection"),
+            (ValueError("private"), "provider"),
+        ):
+            self.client.api.get.side_effect = exc
+            with self.assertRaisesRegex(ToolError, reason) as caught:
+                self.call("list_contact_records", page=37, export=True)
+            self.assertNotIn("private", str(caught.exception))
+
     def test_contact_throttle_diagnostics(self):
         self.expanded()
         error = type("APIError", (Exception,), {"status": 429, "retry_after": 45})
