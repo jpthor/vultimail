@@ -122,18 +122,30 @@ def supervise(cfg):
                 server.bind(LOCAL)
             fd = server.fileno()
             args, opts = worker(cfg, *worker_flags(cfg), "--listen-fd", str(fd))
-            signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
-            while CONFIG.exists() and json.loads(CONFIG.read_text()) == cfg:
+            # Never unwind subprocess internals from a signal handler.
+            stopping = False
+
+            def shutdown(*_):
+                nonlocal stopping
+                stopping = True
+
+            signal.signal(signal.SIGTERM, shutdown)
+            while (
+                not stopping
+                and CONFIG.exists()
+                and json.loads(CONFIG.read_text()) == cfg
+            ):
                 require(
                     account(cfg.get("calendar", False)) == cfg["account"],
                     "Enrollment changed.",
                 )
                 with subprocess.Popen(args, pass_fds=(fd,), **opts) as process:
                     try:
-                        while process.poll() is None:
-                            try:
-                                process.wait(timeout=3)
-                            except subprocess.TimeoutExpired:
+                        check_at = time.monotonic() + 3
+                        while not stopping and process.poll() is None:
+                            time.sleep(0.2)
+                            if time.monotonic() >= check_at:
+                                check_at = time.monotonic() + 3
                                 require(
                                     account(cfg.get("calendar", False))
                                     == cfg["account"],
@@ -146,7 +158,10 @@ def supervise(cfg):
                                 process.wait(5)
                             except subprocess.TimeoutExpired:
                                 process.kill()
-                time.sleep(10)
+                for _ in range(50):
+                    if stopping:
+                        return
+                    time.sleep(0.2)
 
 
 def running():
@@ -306,7 +321,7 @@ def stop(cfg, *, keep_route=False):
             "Cannot verify running DAV supervisor.",
         )
         os.kill(pid, signal.SIGTERM)
-    for _ in range(80):
+    for _ in range(150):
         if not running():
             if not keep_route and cfg["funnel"] and has_route(cfg["url"]):
                 command(TS, "funnel", "--https=443", "off")
