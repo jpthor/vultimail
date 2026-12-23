@@ -23,9 +23,17 @@ else
   python3 - <<'PYTEST' | delegated --activate-lite
 import json, pwd
 print(json.dumps([{"uid": pwd.getpwnam("protonbridge").pw_uid, "token": "a"*64,
-                   "services": []}, ["@example.invalid"]]))
+                   "services": [], "grants": ["send"], "senders": ["old@example.invalid"]}, ["@example.invalid"]]))
 PYTEST
   grep -q '"backend": "protonlite"' /etc/vultimail/config.json
+  python3 - <<'PYTEST' | delegated --save-senders
+import json
+with open("/etc/vultimail/config.json") as file:
+    local = json.load(file)["protonlite"]
+print(json.dumps(dict(expected=local, senders=["new@example.invalid"])))
+PYTEST
+  grep -q 'new@example.invalid' /etc/vultimail/config.json
+  if runuser -u protonbridge -- sudo -n -l "$setup" --save-senders extra; then exit 1; fi
   delegated --reset-lite
   test ! -e /etc/vultimail/config.json
   grep -q '@example.invalid' /etc/vultimail/retired-config.json

@@ -456,6 +456,12 @@ def main():
             switch_config(activate_lite, CONFIG, local, blocked, *aliases)
         elif action == ["--reset-lite"]:
             switch_config(reset_lite, CONFIG, uid)
+        elif action == ["--save-senders"]:
+            data = json.load(sys.stdin)
+            if set(data) != {"expected", "senders"}:
+                raise ValueError()
+            check_senders(CONFIG, uid, **data)
+            switch_config(save_senders, CONFIG, uid, data["expected"], data["senders"])
         elif action == ["--save-simplelogin"]:
             data = json.load(sys.stdin)
             if isinstance(data, dict) and set(data) == {"expected", "attach"}:
@@ -509,9 +515,9 @@ def calendar_selection(policy, rows, numbers):
     )
 
 
-def calendar_inventory(policy):
+def owner_inventory(policy, flag):
     # The existing adapter owns the session lock. Release it briefly to read
-    # calendar metadata, then bring it back before the owner reviews anything.
+    # account metadata, then bring it back before the owner reviews anything.
     stop_lite()
     try:
         data = json.loads(
@@ -521,7 +527,7 @@ def calendar_inventory(policy):
                     "-I",
                     "-B",
                     str(BASE / "protonlite_service.py"),
-                    "--calendar-inventory",
+                    flag,
                 ],
                 cwd=STATE,
                 timeout=90,
@@ -530,8 +536,12 @@ def calendar_inventory(policy):
     finally:
         start(names=("protonlite",))
     if data.get("user_id") != policy["user_id"]:
-        raise SystemExit("Different Proton account. No calendar changes made.")
-    rows = data["calendars"]
+        raise SystemExit("Different Proton account. No changes made.")
+    return data
+
+
+def calendar_inventory(policy):
+    rows = owner_inventory(policy, "--calendar-inventory")["calendars"]
     ids = [row["id"] for row in rows]
     if (
         not ids
@@ -540,6 +550,81 @@ def calendar_inventory(policy):
     ):
         raise SystemExit("Missing or ambiguous calendar inventory.")
     return rows
+
+
+def validate_senders(local, uid, senders):
+    lite.validate(local)
+    if local["uid"] != uid or "send" not in local.get("grants", []):
+        raise ValueError("Requires the enrolled owner and an existing send grant.")
+    lite.validate(dict(local, senders=senders))
+    if len({address.casefold() for address in senders}) != len(senders):
+        raise ValueError("Ambiguous sender list.")
+
+
+def check_senders(path, uid, expected, senders):
+    validate_senders(expected, uid, senders)
+    cfg = json.loads(path.read_text())
+    if cfg.get("backend") != "protonlite" or cfg.get("protonlite") != expected:
+        raise ValueError("Connector configuration changed.")
+    return cfg
+
+
+def save_senders(path, uid, expected, senders):
+    # Recheck after stopping existing workers. Preserve all unrelated root settings.
+    cfg = check_senders(path, uid, expected, senders)
+    cfg["protonlite"]["senders"] = senders
+    save(path, json.dumps(cfg, indent=2) + "\n")
+
+
+def refresh_senders():
+    path = STATE / "protonlite.json"
+    original = path.read_text()
+    policy = json.loads(original)
+    local = {k: policy[k] for k in lite.LOCAL_KEYS if k in policy}
+    lite.validate(local)
+    if (local["uid"] != os.getuid() or not policy.get("user_id")
+            or "send" not in local.get("grants", [])):
+        raise SystemExit("Requires the enrolled owner and an existing send grant.")
+    print("Pause sync, finish writes and disconnect clients. This restarts ProtonLite.")
+    if input("Read available sending addresses? [y/N] ") != "y":
+        return
+    addresses = owner_inventory(policy, "--identity")["senders"]
+    validate_senders(local, os.getuid(), addresses)
+    for number, address in enumerate(addresses, 1):
+        print(number, ascii(address))
+    print("Select all senders to keep. Omitted addresses lose sending access for all clients.")
+    raw = input("Sender numbers separated by spaces, or Enter to cancel: ").split()
+    if not raw:
+        return
+    choices = {str(i): address for i, address in enumerate(addresses, 1)}
+    if len(set(raw)) != len(raw) or any(n not in choices for n in raw):
+        raise SystemExit("Choose distinct listed numbers. No changes made.")
+    selected = [choices[n] for n in raw]
+    print("Current", ascii(local["senders"]))
+    print("Proposed", ascii(selected))
+    if selected == local["senders"]:
+        print("Already selected. No changes made.")
+        return
+    if input("Replace the approved senders? Type APPLY to confirm: ") != "APPLY":
+        return
+    authorize_setup()
+    if path.read_text() != original:
+        raise SystemExit("Configuration changed. No changes made.")
+    stop_lite()
+    try:
+        save(path, json.dumps(dict(policy, senders=selected)))
+        start(names=("protonlite",))
+        probe_lite(dict(local, senders=selected))
+        run("sudo", "-n", "/usr/local/bin/vultimail-setup", "--save-senders",
+            input=json.dumps({"expected": local, "senders": selected}), text=True)
+    except BaseException:
+        stop_lite()
+        save(path, original)
+        start(names=("protonlite",))
+        raise SystemExit(
+            "Sender refresh failed. Previous owner policy restored. Verify connector status."
+        ) from None
+    print("Approved senders updated. Reconnect clients and verify from_addresses.")
 
 
 def check_calendar_service(local, expected):
@@ -641,6 +726,9 @@ def owner_action():
         import enrollment
         enrollment.arm(headless=sys.argv[2])
         return
+    if private and sys.argv[1:] == ["--refresh-senders"]:
+        refresh_senders()
+        return
     if private and sys.argv[1:] == ["--refresh-calendars"]:
         refresh_calendars()
         return
@@ -685,7 +773,7 @@ def owner_action():
         save(STATE / "protonlite.json", json.dumps(policy))
         print("SimpleLogin configured. Reconnect MCP clients.")
     else:
-        raise SystemExit("Run vultimail-setup [--arm-agent|--disarm-agent|--start|--simplelogin|--refresh-calendars|--read-only|--reset] in a private terminal.")
+        raise SystemExit("Run vultimail-setup [--arm-agent|--disarm-agent|--start|--simplelogin|--refresh-senders|--refresh-calendars|--read-only|--reset] in a private terminal.")
 
 
 if __name__ == "__main__":
