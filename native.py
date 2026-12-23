@@ -85,7 +85,7 @@ class Native:
         ...
 
     @operation("event_edit", read=True)
-    def read_event(self, path: str) -> dict[str, object]:
+    def read_event(self, path: str, calendar_identity: str = "") -> dict[str, object]:
         """Read the selected calendar record as iCalendar, with recurrence, attendees and snapshot."""
         ...
 
@@ -95,8 +95,10 @@ class Native:
         attendees: list[str] | None = None,
         sender: str = "",
         confirmation: str = "",
+        remove_attendees: list[str] | None = None,
+        calendar_identity: str = "",
     ) -> dict[str, object]:
-        """Create or edit a reviewed iCalendar event. Use RSVP to change attendee responses. No mail by default. Use simple UTC iCalendar to invite. To invite, supply sender and all attendees for a preview. Only after explicit owner approval repeat with confirmation. Single timed meetings only."""
+        """Create or edit a reviewed iCalendar event. Use RSVP to change attendee responses. No mail by default. Use simple UTC iCalendar to invite. To invite, supply sender and all attendees for a preview. Only after explicit owner approval repeat with confirmation. Use remove_attendees explicitly to cancel. Timed meetings and supported series masters only."""
         ...
 
     @operation("tree_write")

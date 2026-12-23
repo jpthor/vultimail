@@ -319,7 +319,7 @@ def ready(cfg, remote, attempts=1):
                 for path in ("/", "/.well-known/carddav", "/.well-known/caldav"):
                     if probe(cfg["url"], path=path) != marker:
                         raise OSError("Wrong gateway")
-            return
+            return marker
         except (OSError, http.client.HTTPException):
             if attempt + 1 < attempts:
                 time.sleep(1)
@@ -329,6 +329,15 @@ def ready(cfg, remote, attempts=1):
         if remote
         else "DAV unavailable. Check service grants, connector, and existing listeners.",
     )
+
+
+def show_health(cfg):
+    # Read bot-owned data only as the enrolled bot. Reject reports from a
+    # previous worker, even if the stale file survived a service restart.
+    marker = ready(cfg, False)
+    require(re.fullmatch("[0-9a-f]{32}", marker), "Invalid local DAV worker.")
+    argv, opts = worker(cfg, "--report-health", marker)
+    subprocess.run(argv, check=True, timeout=15, **opts)
 
 
 def connect(cfg):
@@ -491,6 +500,10 @@ def main():
     for flag in ("setup", "start", "stop", "run", "status"):
         actions.add_argument("--" + flag, action="store_true")
     actions.add_argument(
+        "--health", action="store_true",
+        help="Show local DAV scan, conflict and write health for each collection",
+    )
+    actions.add_argument(
         "--enable-calendar",
         action="store_true",
         help="Add the enrolled default calendar to a running gateway",
@@ -498,6 +511,8 @@ def main():
     actions.add_argument(
         "--disable-calendar", action="store_true", help="Return to CardDAV only"
     )
+    actions.add_argument("--phone-regions", nargs="+", metavar="COUNTRY",
+                         help="Normalize new local phone numbers for these regions, or off")
     actions.add_argument("--revoke")
     actions.add_argument(
         "--device-calendars",
@@ -554,6 +569,8 @@ def main():
                 args.start,
                 args.stop,
                 args.status,
+                args.health,
+                args.phone_regions,
                 args.run,
                 args.revoke,
                 args.enable_calendar,
@@ -613,11 +630,25 @@ def main():
                     )
                 connect(cfg)
                 return
+            if args.phone_regions:
+                if args.phone_regions != ["off"]:
+                    require(all(re.fullmatch("[a-zA-Z]{2}", c) for c in args.phone_regions),
+                            "Choose two-letter country codes or off.")
+                    if subprocess.run([PYTHON, "-I", "-c", "import phonenumbers"],
+                                      stderr=subprocess.DEVNULL).returncode:
+                        dependencies()
+                argv, opts = worker(cfg, "--set-phone-regions", *args.phone_regions)
+                subprocess.run(argv, check=True, **opts)
+                return
+            if args.health:
+                show_health(cfg)
+                return
             if args.status:
                 if cfg["funnel"]:
                     require(has_route(cfg["url"]), "Funnel is not active.")
                 ready(cfg, True)
                 print(services(cfg), "ready at", cfg["url"])
+                print("For local sync health run sudo vultimail-dav --health")
                 return
         if device:
             if args.device_calendars:
@@ -649,5 +680,5 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (OSError, ValueError, KeyError, subprocess.CalledProcessError):
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError):
         sys.exit("DAV setup failed. Check the local installation and service status.")

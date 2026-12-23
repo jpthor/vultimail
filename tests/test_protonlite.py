@@ -98,7 +98,7 @@ class Pilot(unittest.TestCase):
 
         self.assertEqual(actions(), [])
         self.expanded()
-        self.assertEqual(actions(), ["create_event", "update_event", "save_event"])
+        self.assertEqual(actions(), ["create_event", "update_event", "save_event", "delete_event"])
         common = dict(attendees=["guest@example.org"], sender="owner@example.org")
         times = dict(title="Test", start="20261222T100000Z", end="20261222T110000Z")
         schedule = Mock(return_value={"requires_confirmation": True})
@@ -108,6 +108,7 @@ class Pilot(unittest.TestCase):
                 ("create_event", times),
                 ("update_event", dict(event_id="reviewed", snapshot="current")),
                 ("save_event", dict(icalendar="content")),
+                ("delete_event", dict(event_id="reviewed", snapshot="current")),
             ):
                 reply = self.call(tool, **required, **common)
                 self.assertTrue(reply["requires_confirmation"])
@@ -118,7 +119,7 @@ class Pilot(unittest.TestCase):
             self.client.create_event.return_value = {"id": "event"}
             self.assertTrue(self.call("create_event", **times)["created"])
             self.assertNotIn("attendees", self.client.create_event.call_args.kwargs)
-            self.assertEqual(schedule.call_count, 3)
+            self.assertEqual(schedule.call_count, 4)
             self.client.send.assert_not_called()
 
     def test_native_poll_and_forward(self):
@@ -238,6 +239,41 @@ class Pilot(unittest.TestCase):
             self.call("download_file", path="one/test")
         with self.assertRaises(ToolError):
             self.call("list_files", folder="one")
+
+    def test_bound_calendars_and_account(self):
+        self.expanded()
+        self.policy.update(user_id="account", calendars={"calendar-2": "shared"})
+        self.client.list_calendars.return_value.append({"ID": "shared"})
+        inventory = self.call("list_calendars")
+        primary = inventory["identities"]["default"]
+        shared = inventory["identities"]["calendar-2"]
+        self.assertNotEqual(primary, shared)
+        self.assertNotIn("selected", str(inventory["identities"]))
+        self.assertNotIn("identities", lite.call(self.cfg, "list_calendars"))
+        self.client.api.get.return_value = {"Addresses": [{"Status": 1, "Email": "owner@example.org"}]}
+        check = self.call("check_contact_account", address="owner@example.org")
+        self.assertEqual(check["account_identity"], inventory["account_identity"])
+        handle = self.reader.handle(("calendar", "calendar-2", "shared"), "sample")
+        self.client.read_ical.return_value = "event", "tag"
+        self.assertEqual(self.call("read_event", path=handle, calendar_identity=shared)["etag"], "tag")
+        with self.assertRaises(ToolError):
+            self.call("read_event", path=handle, calendar_identity=primary)
+        self.policy["calendar_id"] = "replacement"
+        self.client.list_calendars.return_value.append({"ID": "replacement"})
+        with self.assertRaises(ToolError):
+            self.call("save_event", icalendar="sample", calendar_identity=primary)
+        self.client.save_ical.assert_not_called()
+
+    def test_contact_revisions_are_opaque_and_optional(self):
+        self.expanded()
+        raw = {"ID": "sample", "ModifyTime": 1, "Name": "private"}
+        self.client.api.get.return_value = {"Total": 1, "Contacts": [raw]}
+        first = self.call("list_contact_records")["items"][0]
+        self.assertNotIn("private", str(first))
+        raw["ModifyTime"] += 1
+        self.assertNotEqual(first["revision"], self.call("list_contact_records")["items"][0]["revision"])
+        del raw["ModifyTime"]
+        self.assertNotIn("revision", self.call("list_contact_records")["items"][0])
 
     def test_index_search(self):
         self.expanded()

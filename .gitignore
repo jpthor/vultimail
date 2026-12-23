@@ -12,3 +12,6 @@ VultiMail-ubuntu.tar.gz
 *.device
 names.sqlite*
 *.vcf
+*.ics
+*.review.json
+*.vmb

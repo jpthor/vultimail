@@ -17,6 +17,7 @@ import secrets
 import socket
 import sqlite3
 import sys
+import tempfile
 import threading
 import time
 from contextvars import ContextVar
@@ -33,8 +34,41 @@ from radicale.app import Application
 from radicale.item import Item
 from waitress import serve
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
 UTC = dt.timezone.utc  # noqa: UP017 - Ubuntu 22.04 uses Python 3.10
 PRINCIPAL = "vulti"
+PHONE_TRANSFORMED = ContextVar("phone_transformed", default=False)
+
+
+def phone_regions(state):
+    if state is None:
+        return ()
+    try:
+        values = json.loads((state / "phone-regions.json").read_text())
+    except FileNotFoundError:
+        return ()
+    if not isinstance(values, list) or not all(re.fullmatch("[A-Z]{2}", v) for v in values):
+        raise ValueError("Invalid phone regions")
+    return values
+
+
+def configure_regions(state, codes):
+    if codes == ["off"]:
+        (state / "phone-regions.json").unlink(missing_ok=True)
+        return
+    from phone_regions import region
+    regions = sorted({region(value) for value in codes})
+    if not 1 <= len(regions) <= 10:
+        raise ValueError("Expected 1 to 10 regions")
+    with tempfile.NamedTemporaryFile(mode="w", dir=state, delete=False) as out:
+        json.dump(regions,out)
+        out.flush()
+        os.fsync(out.fileno())
+    os.replace(out.name, state / "phone-regions.json")
+
+
+
 # None is the unmanaged service. Managed credentials carry a fixed set of
 # collection paths, so adding a calendar never expands an old device grant.
 DEVICE_COLLECTIONS = ContextVar("device_collections", default=None)
@@ -151,9 +185,13 @@ def event_changes(item, previous):
     return changes
 
 
-def contact_inventory(call, *, bulk=False):
+def contact_inventory(call, *, bulk=False, previous=None, cache=None):
     """Index by contact ID, then use batch exports only as a read optimization."""
     records = {}
+    revisions = {}
+    reused = {}
+    previous = previous or {}
+    now = time.monotonic()
     total = None
     page = 0
     while True:
@@ -167,6 +205,13 @@ def contact_inventory(call, *, bulk=False):
             if not handle or handle in records:
                 raise RuntimeError("Duplicate contact handle")
             records[handle] = None
+            revision = row.get("revision")
+            if isinstance(revision, str) and re.fullmatch("[0-9a-f]{64}", revision):
+                revisions[handle] = revision
+                old = previous.get(handle)
+                if old and old[0] == revision and now - old[1] < 3600:
+                    records[handle] = old[2]
+                    reused[handle] = old[1]
         if not response["more"]:
             break
         if not response["items"]:
@@ -176,7 +221,11 @@ def contact_inventory(call, *, bulk=False):
         raise RuntimeError("Incomplete contact inventory")
     # Export order is independent of the contact index. Some servers return
     # one row per email on export. Never use that response to infer deletion.
-    if bulk or total >= 50:
+    # Compare fresh exports only to each other, never to a cached body.
+    missing = sum(content is None for content in records.values())
+    if bulk or (total >= 50 and missing >= (total + 49) // 50):
+        reused.clear()
+        records = dict.fromkeys(records)
         for page in range((total + 49) // 50):
             rows = call("list_contact_records", page=page, export=True)["items"]
             for row in rows:
@@ -194,7 +243,37 @@ def contact_inventory(call, *, bulk=False):
             if record["path"] != handle or not record["etag"]:
                 raise RuntimeError("Invalid contact snapshot")
             content = record["content"]
+        if cache is not None and handle in revisions:
+            cache[handle] = (revisions[handle], reused.get(handle, now), content)
         yield handle, content
+
+
+class Snapshot(dict):
+    """One complete scan, including the write guards for any UID collisions."""
+
+    def __init__(self, rows=()):
+        super().__init__(rows)
+        self.source_cache = {}
+        self.blocked = {}
+        self.blocked_uids = set()
+
+    def add(self, row, previous):
+        item = row[0]
+        href = item.href
+        if href not in self:
+            self[href] = row
+            return
+        # Never merge, edit or remove either source. Keep a previously synced
+        # resource visible so phones won't infer a deletion. On cold start
+        # serve one deterministic read-only view, independent of export order.
+        current = self[href]
+        self.blocked[href] = self.blocked.get(href, 1) + 1
+        self.blocked_uids.update((item.uid, current[0].uid))
+        old = previous.get(href)
+        if old and old[0].uid in (item.uid, current[0].uid):
+            self[href] = old
+        elif item.etag < current[0].etag:
+            self[href] = row
 
 
 class Collection(storage.BaseCollection):
@@ -203,7 +282,12 @@ class Collection(storage.BaseCollection):
         self._path = path
         self.kind = kind
         self.calendar = calendar
-        self.rows = {}
+        self.rows = Snapshot()
+        self.last_scan = self.last_report = self.last_write = 0
+        self.retry_at = 0
+        self.scan_error = ""
+        self.failed_writes = {}
+        self.overflow = False
         self.history = {}
         self.expires = 0
         self.background = False
@@ -232,6 +316,13 @@ class Collection(storage.BaseCollection):
     def get_meta(self, key=None):
         return self.meta if key is None else self.meta.get(key)
 
+    def call(self, name, **args):
+        if self.kind == "event":
+            pins = getattr(self.bridge.call, "calendar_pins", None)
+            if pins:
+                args["calendar_identity"] = pins[self.calendar]
+        return self.bridge.call(name, **args)
+
     def handles(self):
         ranges = [{}]
         if self.kind == "event":
@@ -251,7 +342,7 @@ class Collection(storage.BaseCollection):
         for args in ranges:
             offset = 0
             while True:
-                page = self.bridge.call(
+                page = self.call(
                     "list_" + self.kind + "s", offset=offset, limit=50, **args
                 )
                 for row in page["items"]:
@@ -266,7 +357,7 @@ class Collection(storage.BaseCollection):
                 offset += len(page["items"])
 
     def read(self, handle, href=None, expected=None, names=None):
-        result = self.bridge.call("read_" + self.kind, path=handle)
+        result = self.call("read_" + self.kind, path=handle)
         if not result["etag"] or result["path"] != handle:
             raise RuntimeError("Invalid snapshot")
         return self.record(handle, result["content"], result["etag"], href, expected, names)
@@ -289,35 +380,90 @@ class Collection(storage.BaseCollection):
         return item, handle, tag
 
     def load_rows(self, names=None):
-        rows = {}
+        rows = Snapshot()
         if self.kind == "contact":
             def read(name, **args):
                 attempt = 0
                 while True:
                     try:
-                        return self.bridge.call(name, **args)
+                        return self.call(name, **args)
                     except ContactReadThrottle as exc:
                         time.sleep(exc.backoff(attempt))
                         attempt += 1
 
             records = (
                 self.record(h, c, href=None, names=names)
-                for h, c in contact_inventory(read)
+                for h, c in contact_inventory(read, previous=self.rows.source_cache, cache=rows.source_cache)
             )
         else:
             records = (self.read(handle, names=names) for handle in self.handles())
         for row in records:
-            href = row[0].href
-            if href in rows:
-                raise RuntimeError("Ambiguous UID")
-            rows[href] = row
+            rows.add(row, self.rows)
         return rows
 
     def publish(self, rows):
-        self.rows = rows
+        self.rows = rows if isinstance(rows, Snapshot) else Snapshot(rows)
         self.modified = formatdate(usegmt=True)
         self.expires = time.monotonic() + 600
         self.ready = True
+        self.loading = False
+        self.last_scan = int(time.time())
+        self.scan_error = ""
+        self.retry_at = 0
+        self.bridge.save_health()
+
+    def activity(self, method, href, status):
+        """Record only the outcome. A successful REPORT is not a phone receipt."""
+        now = int(time.time())
+        if method == "REPORT":
+            if status // 100 != 2 or self.last_report == now:
+                return
+            self.last_report = now
+        elif method in ("PUT", "DELETE") and href:
+            key = digest(href)
+            if status // 100 == 2:
+                self.last_write = now
+                self.failed_writes.pop(key, None)
+            elif status >= 400:
+                # Bound memory even for an authenticated client retrying
+                # arbitrary filenames. A later success clears that resource.
+                self.failed_writes.pop(key, None)
+                if len(self.failed_writes) >= 256:
+                    self.failed_writes.pop(next(iter(self.failed_writes)))
+                    self.overflow = True
+                self.failed_writes[key] = (status, now)
+            else:
+                return
+        else:
+            return
+        self.bridge.save_health()
+
+    def health(self):
+        phase = "ready" if self.ready else "loading"
+        if self.scan_error:
+            phase = "retrying"
+        elif self.loading and self.ready:
+            phase = "refreshing"
+        elif self.rows.blocked:
+            phase = "quarantine"
+        return {
+            "phase": phase,
+            "records": len(self.rows),
+            "scan": self.last_scan,
+            "report": self.last_report,
+            "write": self.last_write,
+            "error": self.scan_error,
+            "retry": self.retry_at,
+            "blocked": sum(self.rows.blocked.values()),
+            "groups": len(self.rows.blocked),
+            "conflicts": [digest(href)[:12] for href in list(self.rows.blocked)[:5]],
+            "failed": len(self.failed_writes),
+            "overflow": self.overflow,
+            "recent": [
+                [key[:12], status, when]
+                for key, (status, when) in list(self.failed_writes.items())[-5:]
+            ],
+        }
 
     def refresh(self):
         if not self.background and self.kind and time.monotonic() >= self.expires:
@@ -332,6 +478,7 @@ class Collection(storage.BaseCollection):
             "SELECT uid, href FROM names WHERE collection=?", (self.path,)
         ))
         self.loading = True
+        self.bridge.save_health()
 
         def load():
             delay = 30
@@ -344,12 +491,15 @@ class Collection(storage.BaseCollection):
                     # One loader per collection, no storage/relay lock during backoff.
                     error = dav_error(exc)
                     wait = max(delay, error.retry)
+                    with self.bridge.lock:
+                        self.scan_error = error.category
+                        self.retry_at = int(time.time()) + wait
+                        self.bridge.save_health()
                     report_failure(self.kind, "refresh", error, wait)
                     time.sleep(wait)
                     delay = min(600, delay * 2)
             with self.bridge.lock:
                 self.publish(rows)
-                self.loading = False
 
         threading.Thread(target=load, name="dav-" + self.kind, daemon=True).start()
 
@@ -378,11 +528,14 @@ class Collection(storage.BaseCollection):
         )
 
     def reviewed(self, href):
+        if href in self.rows.blocked:
+            raise DAVFailure(409, "duplicate")
         item, handle, tag = self.rows[href]
         if tag is None:
             # Export records may not have the same snapshot as a single GET.
             current, _, tag = self.read(handle, href, item.uid)
             if current.etag != item.etag:
+                self.rows.source_cache.pop(handle, None)
                 self.expires = 0
                 raise DAVFailure(412, "conflict")
         return item, handle, tag
@@ -392,7 +545,8 @@ class Collection(storage.BaseCollection):
             raise PermissionError()
         _, handle, tag = self.reviewed(href)
         self.expires = 0
-        result = self.bridge.call(
+        self.rows.source_cache.pop(handle, None)
+        result = self.call(
             "delete_" + self.kind, **{self.kind + "_id": handle, "snapshot": tag}
         )
         if result.get("deleted") is not True:
@@ -402,6 +556,8 @@ class Collection(storage.BaseCollection):
 
     def upload(self, href, item):
         self.refresh()
+        if item.uid in self.rows.blocked_uids:
+            raise DAVFailure(409, "duplicate")
         old, handle, tag = self.reviewed(href) if href in self.rows else (None, "", "")
         if not item.uid or not re.fullmatch(r"[a-zA-Z0-9_.@+-]{1,240}", href):
             raise ValueError("Invalid resource")
@@ -412,9 +568,18 @@ class Collection(storage.BaseCollection):
             if len(card.contents.get("uid", [])) != 1 or not card.contents.get("fn"):
                 raise ValueError("Missing contact name or unique ID")
 
+            text = item.serialize()
+            regions = phone_regions(self.bridge.phone_state)
+            if regions:
+                from phone_regions import normalize_changes
+
+                updated = normalize_changes(text, old.serialize() if old else None, regions)
+                if updated != text:
+                    PHONE_TRANSFORMED.set(True)
+                    text = updated
             method, args = (
                 "save_contact",
-                {"vcard": item.serialize(), "path": handle, "etag": tag},
+                {"vcard": text, "path": handle, "etag": tag},
             )
         elif self.kind == "event":
             changes = event_changes(item, old)
@@ -434,9 +599,10 @@ class Collection(storage.BaseCollection):
             raise ValueError("No collection")
         if not old:
             self.bridge.reserve(self.path, item.uid, href)
+        self.rows.source_cache.pop(handle, None)
         expires, self.expires = self.expires, 0
         try:
-            result = self.bridge.call(method, **args)
+            result = self.call(method, **args)
         except Exception as exc:
             error = dav_error(exc)
             if error.status in (400, 422):
@@ -458,7 +624,9 @@ class Bridge(storage.BaseStorage):
     def __init__(self, configuration, call, db, calendars):
         super().__init__(configuration)
         self.call = call
+        self.phone_state = None
         self.lock = threading.RLock()
+        self.health_path = None
         self.db = db
         db.execute(
             "CREATE TABLE IF NOT EXISTS names (collection TEXT, uid TEXT, href TEXT, "
@@ -478,6 +646,32 @@ class Bridge(storage.BaseStorage):
                     {"D:displayname": name, "ICAL:calendar-color": "#" + color + "FF"}
                 )
             self.collections[path] = col
+
+    def save_health(self):
+        """Atomic private snapshot, written under the storage lock by the bot."""
+        if not self.health_path:
+            return
+        data = {
+            "instance": self.instance,
+            "collections": {
+                col.path.split("/")[1]: col.health()
+                for col in self.collections.values() if col.kind
+            },
+        }
+        temp = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w", dir=self.health_path.parent, delete=False
+            ) as out:
+                temp = out.name
+                json.dump(data, out)
+            os.replace(out.name, self.health_path)
+        except OSError:
+            # An unwritable status directory must never abort a phone write.
+            if temp:
+                with contextlib.suppress(OSError):
+                    os.unlink(temp)
+            print("DAV health snapshot unavailable", file=sys.stderr, flush=True)
 
     def href(self, path, uid, kind):
         key = digest(uid)
@@ -579,11 +773,38 @@ class Devices:
     def __init__(self, state, *, managed=False):
         self.state = state
         self.managed = managed
+        self.pins = None
+
+    def bind(self, pins):
+        """Baseline old pairings once. New grants record their own calendar identities."""
+        path = self.state / "calendar-pins.json"
+        legacy = json.loads(path.read_text())["legacy"] if path.exists() else {}
+        for alias, identity in pins.items():
+            if legacy.setdefault(alias, identity) != identity:
+                if not self.managed:
+                    raise PermissionError("Unmanaged calendar binding changed")
+                print("Calendar binding changed. Review device grants.", file=sys.stderr)
+        self.pins = {"legacy": legacy, "active": pins}
+        with tempfile.NamedTemporaryFile(mode="w", dir=self.state, delete=False) as out:
+            json.dump(self.pins, out)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(out.name, path)
+
+    def pin_grant(self, record, aliases):
+        record.pop("pins", None)
+        path = self.state / "calendar-pins.json"
+        if aliases and path.exists():
+            active = json.loads(path.read_text())["active"]
+            if not set(aliases) <= active.keys():
+                raise ValueError("Verify configured calendars before granting access")
+            record["pins"] = {alias: active[alias] for alias in aliases}
 
     def enroll(self, label, username, url=None, *, calendar=False, aliases=()):
         secret = secrets.token_urlsafe(32)
         record = {"user": username}
         if calendar:
+            self.pin_grant(record, aliases or ["default"])
             record["calendar"] = True
             if aliases:
                 record["aliases"] = list(aliases)
@@ -617,6 +838,7 @@ class Devices:
                 or not re.fullmatch("[0-9a-f]{64}", record.get("key", ""))
             ):
                 raise ValueError("No confirmed pairing for this username")
+            self.pin_grant(record, aliases)
             record.pop("aliases", None)
             record.pop("calendar", None)
             if aliases:
@@ -660,6 +882,13 @@ class Devices:
                             if record.get("calendar") is True
                             else []
                         )
+                        if self.pins is not None:
+                            granted = record.get("pins", self.pins["legacy"])
+                            aliases = [
+                                alias for alias in aliases
+                                if alias in self.pins["active"]
+                                and granted.get(alias) == self.pins["active"][alias]
+                            ]
                         result = frozenset(["contacts", *aliases])
                     if "expires" not in record:
                         return result
@@ -726,8 +955,17 @@ def report_failure(kind, action, error, retry):
 
 class GatewayApplication(Application):
     def _handle_request(self, environ):
+        token = PHONE_TRANSFORMED.set(False)
         try:
-            return super()._handle_request(environ)
+            try:
+                status, headers, result = super()._handle_request(environ)
+                if PHONE_TRANSFORMED.get():
+                    # A transformed PUT must not assert the submitted representation
+                    # has the saved ETag. Clients can fetch the canonical contact.
+                    headers = [(k, v) for k, v in headers if k.lower() != "etag"]
+                return status, headers, result
+            finally:
+                PHONE_TRANSFORMED.reset(token)
         except (
             DAVFailure,
             ContactWriteFailure,
@@ -793,9 +1031,22 @@ class GatewayApplication(Application):
         if not visible(path):
             respond("403 Forbidden", [])
             return [b""]
+        method = env["REQUEST_METHOD"]
+        storage = self._storage
+        if storage.health_path and method in ("PUT", "DELETE", "REPORT"):
+            parent, _, href = path.rpartition("/")
+            target = storage.collections.get(path if method == "REPORT" else parent)
+            if target and target.kind:
+                original = respond
+
+                def track(status, headers, *args):
+                    with storage.lock:
+                        target.activity(method, href, int(status[:3]))
+                    return original(status, headers, *args)
+
+                respond = track
         if not self.contacts.background:
             return self(env, respond)
-        method = env["REQUEST_METHOD"]
         with self._storage.lock:
             for col in self._storage.collections.values():
                 if not col.background or not visible(col.path):
@@ -836,6 +1087,11 @@ def application(call, db, calendars, devices, allow_delete=False, *, background=
         }
     )
     app = GatewayApplication(cfg)
+    instance = secrets.token_hex(16)
+    app.contacts.bridge.phone_state = devices.state
+    if devices.managed:
+        app.contacts.bridge.instance = instance
+        app.contacts.bridge.health_path = devices.state / "health.json"
     if background:
         with app.contacts.bridge.lock:
             for col in app.contacts.bridge.collections.values():
@@ -847,7 +1103,6 @@ def application(call, db, calendars, devices, allow_delete=False, *, background=
     # IP headers. Bound credential checks globally, including ticket guesses.
     failures = []
     lock = threading.Lock()
-    instance = secrets.token_hex(16)
 
     def gateway(env, respond):
         now = time.monotonic()
@@ -938,7 +1193,7 @@ class ContactWriteFailure(RuntimeError):
 
 
 async def checked(
-    session, allow_delete=False, contacts_only=False, *, account=None, profiles=None
+    session, allow_delete=False, contacts_only=False, *, account=None, profiles=None, devices=None
 ):
     allowed = TOOLS | (DELETES if allow_delete else set())
     required = GRANTS
@@ -1005,6 +1260,12 @@ async def checked(
             inventory["calendars"]
         ):
             raise PermissionError("Calendar alias unavailable")
+        if devices is not None:
+            pins = {alias: inventory["identities"][alias] for alias in profiles}
+            if not all(re.fullmatch("[0-9a-f]{64}", value) for value in pins.values()):
+                raise PermissionError("Missing calendar identity")
+            devices.bind(pins)
+            call.calendar_pins = pins
         start = dt.datetime.now(UTC)
         for alias in profiles:
             try:
@@ -1012,6 +1273,7 @@ async def checked(
                     "list_events",
                     {
                         "calendar": alias,
+                        **({"calendar_identity": pins[alias]} if devices is not None else {}),
                         "start": stamp(start),
                         "end": stamp(start + dt.timedelta(days=1)),
                         "limit": 1,
@@ -1066,10 +1328,12 @@ async def run(state, calendars, allow_delete, listener=None):
             session,
             allow_delete,
             contacts_only=not calendars,
-            profiles=calendars if isinstance(calendars, dict) else None,
+            profiles=calendars, devices=devices,
         )
         loop = asyncio.get_running_loop()
         call = relay_call(invoke, loop)
+        if calendars:
+            call.calendar_pins = invoke.calendar_pins
 
         with contextlib.closing(
             sqlite3.connect(state / "names.sqlite", check_same_thread=False)
@@ -1092,6 +1356,51 @@ async def run(state, calendars, allow_delete, listener=None):
             )
 
 
+def health_report(state, instance):
+    """Read as the bot. Render only bounded counts, timestamps and fixed labels."""
+    fd = os.open(state / "health.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        data = json.loads(stream.read(256 * 1024))
+    if not instance or data["instance"] != instance:
+        raise ValueError("Stale worker")
+
+    def utc(epoch):
+        if not epoch:
+            return "-"
+        return dt.datetime.fromtimestamp(int(epoch), UTC).strftime("%Y-%m-%d %H:%M:%S")
+
+    lines = ["DAV sync health (UTC, current worker)", "Phone normalization " + (" ".join(phone_regions(state)) or "off")]
+    for alias, row in data["collections"].items():
+        if not re.fullmatch(r"contacts|default|calendar-[1-9][0-9]*", alias):
+            raise ValueError("Unknown collection")
+        phase = row["phase"]
+        if phase not in ("ready", "retrying", "loading", "refreshing", "quarantine"):
+            raise ValueError("Unknown state")
+        lines.append(
+            f"{alias}   {phase}   {int(row['records'])} visible   "
+            f"{int(row['blocked'])} blocked in {int(row['groups'])} conflicts   "
+            f"{int(row['failed'])} failed writes"
+            + (" (truncated)" if row["overflow"] else "")
+        )
+        lines.append(
+            f"  Last scan {utc(row['scan'])}   REPORT {utc(row['report'])}   "
+            f"write {utc(row['write'])}"
+        )
+        if row["error"]:
+            if not re.fullmatch("[a-z-]{1,30}", row["error"]):
+                raise ValueError("Invalid category")
+            lines.append(f"  Scan error {row['error']}   next retry {utc(row['retry'])}")
+        for key in row["conflicts"]:
+            if not re.fullmatch("[0-9a-f]{12}", key):
+                raise ValueError("Invalid fingerprint")
+            lines.append(f"  Resource {key}   UID conflict")
+        for key, status, when in row["recent"]:
+            if not re.fullmatch("[0-9a-f]{12}", key):
+                raise ValueError("Invalid fingerprint")
+            lines.append(f"  Resource {key}   HTTP {int(status)}   {utc(when)}")
+    return "\n".join(lines)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--state", type=Path, required=True)
@@ -1111,6 +1420,8 @@ def main():
     mode.add_argument("--pair")
     mode.add_argument("--revoke")
     mode.add_argument("--set-device-calendars", help=argparse.SUPPRESS)
+    mode.add_argument("--set-phone-regions", nargs="+", help=argparse.SUPPRESS)
+    mode.add_argument("--report-health", help=argparse.SUPPRESS)
     mode.add_argument(
         "--setup-qr", action="store_true", help="Print a password-free camera QR"
     )
@@ -1148,6 +1459,19 @@ def main():
         or state.stat().st_mode & 0o077
     ):
         parser.error("Use a private state directory (0700)")
+    if args.set_phone_regions is not None:
+        try:
+            configure_regions(state, args.set_phone_regions)
+        except (argparse.ArgumentTypeError, ValueError, ImportError):
+            parser.error("Choose supported two-letter regions or off. Check DAV dependencies.")
+        print("Phone normalization", " ".join(phone_regions(state)) or "off")
+        return
+    if args.report_health is not None:
+        try:
+            print(health_report(state, args.report_health))
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError):
+            raise SystemExit("Current DAV health unavailable. Retry after startup.") from None
+        return
     if args.set_device_calendars is not None:
         if not (profiles or args.contacts_only or args.calendar):
             parser.error("Choose device scope explicitly")

@@ -1,6 +1,7 @@
 """Offline DAV protocol tests with a deterministic MCP double."""
 
 import datetime as dt
+import json
 import sqlite3
 import tempfile
 import unittest
@@ -541,7 +542,7 @@ class Protocol(unittest.TestCase):
             done = threading.Event()
             self.data = {"event-1": EVENT, "contact-1": CARD}
 
-            def call(name, **args):
+            def call(name, delays=delays, **args):
                 if len(delays) < 3:
                     raise TimeoutError("private")
                 return self.call(name, **args)
@@ -553,13 +554,15 @@ class Protocol(unittest.TestCase):
             col.publish({"previous": None})
             col.expires = 0
 
-            def pause(delay):
+            def pause(delay, col=col, delays=delays):
                 self.assertIn("previous", col.rows)
+                self.assertEqual(col.health()["phase"], "retrying")
+                self.assertEqual(col.health()["error"], "timeout")
                 delays.append(delay)
 
             publish = col.publish
 
-            def finish(rows):
+            def finish(rows, publish=publish, done=done):
                 publish(rows)
                 done.set()
 
@@ -570,6 +573,8 @@ class Protocol(unittest.TestCase):
                 col.start_refresh()
                 self.assertTrue(done.wait(2))
             self.assertEqual(delays, [30, 60, 120])
+            self.assertEqual(col.health()["phase"], "ready")
+            self.assertFalse(col.health()["error"])
             self.assertNotIn("previous", col.rows)
             self.assertEqual(len(col.rows), 1)
 
@@ -617,6 +622,26 @@ class Protocol(unittest.TestCase):
         wait_for_name("Changed")
         self.assertEqual(rounds, 2)
 
+    def test_phone_regions_are_opt_in_and_change_only_new_numbers(self):
+        path = "/vulti/contacts/phone.vcf"
+        card = CARD.replace("FN:Test", "FN:Test\r\nTEL:0412345678")
+        result = self.client.put(path, content=card, headers={"Content-Type": "text/vcard"})
+        self.assertEqual(result.status_code, 201)
+        self.assertIn("TEL:0412345678", self.data["contact-1"])
+        dav.configure_regions(self.devices.state, ["AU", "AE"])
+        tag = self.client.get(path).headers["etag"]
+        edited = card.replace("FN:Test", "FN:Test\r\nTEL:0501234567\r\nTEL:042345678\r\nTEL:0401234567")
+        result = self.client.put(
+            path, content=edited, headers={"Content-Type": "text/vcard", "If-Match": tag}
+        )
+        self.assertEqual(result.status_code, 204)
+        self.assertNotIn("etag", result.headers)
+        saved = self.client.get(path)
+        for number in ("+971501234567", "+97142345678", "+61401234567", "0412345678"):
+            self.assertIn("TEL:" + number, saved.text)
+        dav.configure_regions(self.devices.state, ["off"])
+        self.assertEqual(dav.phone_regions(self.devices.state), ())
+
     def test_contact(self):
         path = "/vulti/contacts/new.vcf"
         r = self.client.put(
@@ -660,20 +685,110 @@ class Protocol(unittest.TestCase):
         )
         self.assertFalse(self.data)
 
-    def test_delta_and_partial_failure(self):
+    def test_quarantine_retains_last_view_and_recovers(self):
         bridge = dav.Bridge(None, self.call, self.db, ["default"])
         col = bridge.collections["vulti/contacts"]
         self.data["contact-1"] = CARD
         token, added = col.sync()
         self.assertEqual(len(added), 1)
         self.assertEqual(col.sync(token)[1], [])
-        self.data["contact-2"] = CARD
+        self.data["contact-2"] = CARD.replace("Test", "Conflict")
+        self.data["contact-3"] = CARD.replace("c1", "another")
         col.expires = 0
-        with self.assertRaises(RuntimeError):
-            col.sync(token)
-        self.assertEqual(list(col.rows), added)
+        token, changed = col.sync(token)
+        self.assertEqual(changed, [dav.digest("another") + ".vcf"])
+        self.assertEqual(col.rows.blocked, {added[0]: 2})
+        self.assertIn("FN:Test", col.rows[added[0]][0].serialize())
+        self.assertEqual(col.health()["phase"], "quarantine")
+        with self.assertRaises(dav.DAVFailure):
+            col.upload("other.vcf", col.rows[added[0]][0])
+        with self.assertRaises(dav.DAVFailure):
+            col.delete(added[0])
+        del self.data["contact-1"]
+        col.expires = 0
+        token, changed = col.sync(token)
+        self.assertEqual(changed, added)
+        self.assertEqual(col.health()["phase"], "ready")
+        self.assertEqual(col.reviewed(added[0])[1], "contact-2")
         self.data.clear()
-        self.assertEqual(col.sync(token)[1], added)
+        col.expires = 0
+        self.assertEqual(len(col.sync(token)[1]), 2)
+
+    def test_duplicate_uid_cold_start_order_independent_and_read_only(self):
+        for kind, alias, body, uid, ext, mime in (
+            ("contact", "contacts", CARD, "c1", ".vcf", "text/vcard"),
+            ("event", "default", EVENT, "e1", ".ics", "text/calendar"),
+        ):
+            with self.subTest(kind=kind):
+                self.data = {
+                    kind + "-1": body,
+                    kind + "-2": body.replace("Meet", "Other").replace("Test", "Other"),
+                }
+                path = f"/vulti/{alias}/" + dav.digest(uid) + ext
+                self.open(allow_delete=True)
+                result = self.client.get(path)
+                self.assertEqual(result.status_code, 200)
+                self.data = dict(reversed(list(self.data.items())))
+                self.open(allow_delete=True)
+                again = self.client.get(path)
+                self.assertEqual(result.content, again.content)
+                headers = {"If-Match": again.headers["etag"], "Content-Type": mime}
+                self.assertEqual(self.client.put(path, content=body, headers=headers).status_code, 409)
+                self.assertEqual(self.client.delete(path, headers=headers).status_code, 409)
+                self.assertFalse(any(method.startswith(("save_", "update_", "delete_"))
+                                     for method, _ in self.calls))
+
+    def test_managed_health_tracks_activity_without_content(self):
+        self.devices = dav.Devices(self.devices.state, managed=True)
+        self.open()
+        marker = self.client.get("/", auth=None).headers["x-vultimail-dav"]
+        self.data["contact-1"] = CARD
+        report = self.client.request(
+            "REPORT", "/vulti/contacts/",
+            headers={"Depth": "1", "Content-Type": "application/xml"},
+            content='<A:addressbook-query xmlns:A="urn:ietf:params:xml:ns:carddav" xmlns:D="DAV:"><D:prop><D:getetag/></D:prop></A:addressbook-query>',
+        )
+        self.assertEqual(report.status_code, 207)
+        path = "/vulti/contacts/" + dav.digest("c1") + ".vcf"
+        headers = {"Content-Type": "text/vcard", "If-Match": '"stale"'}
+        for _ in range(2):
+            self.assertEqual(self.client.put(path, content=CARD, headers=headers).status_code, 412)
+        state = self.devices.state
+        file = state / "health.json"
+        self.assertEqual(file.stat().st_mode & 0o777, 0o600)
+        data = json.loads(file.read_text())["collections"]["contacts"]
+        self.assertTrue(data["scan"] and data["report"])
+        self.assertEqual(data["failed"], 1)
+        self.assertIn("HTTP 412", dav.health_report(state, marker))
+        for private in ("test@example.org", "FN:Test", "contact-1", ".vcf", "p" * 43):
+            self.assertNotIn(private, file.read_text())
+        with self.assertRaises(ValueError):
+            dav.health_report(state, "old")
+        self.assertNotEqual(self.client.get("/health.json").status_code, 200)
+        headers["If-Match"] = self.client.get(path).headers["etag"]
+        self.assertEqual(self.client.put(path, content=CARD, headers=headers).status_code, 204)
+        data = json.loads(file.read_text())["collections"]["contacts"]
+        self.assertTrue(data["write"])
+        self.assertEqual(data["failed"], 0)
+
+    def test_health_conflict_sample_and_unwritable_status(self):
+        self.devices = dav.Devices(self.devices.state, managed=True)
+        self.open()
+        marker = self.client.get("/", auth=None).headers["x-vultimail-dav"]
+        self.data = {"contact-a": CARD, "contact-b": CARD, "contact-c": CARD}
+        href = dav.digest("c1") + ".vcf"
+        self.assertEqual(self.client.get("/vulti/contacts/" + href).status_code, 200)
+        report = dav.health_report(self.devices.state, marker)
+        self.assertIn("3 blocked in 1 conflicts", report)
+        self.assertIn(dav.digest(href)[:12] + "   UID conflict", report)
+        with patch.object(dav.os, "replace", side_effect=OSError()), patch("sys.stderr"):
+            response = self.client.put(
+                "/vulti/contacts/new.vcf",
+                headers={"Content-Type": "text/vcard"},
+                content=CARD.replace("UID:c1", "UID:c2"),
+            )
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(list(self.devices.state.glob("tmp*")), [])
 
     def test_calendar_report(self):
         self.data["event-1"] = EVENT
