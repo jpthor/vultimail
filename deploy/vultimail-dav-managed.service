@@ -1,5 +1,5 @@
 [Unit]
-Description=VultiMail managed contacts-only DAV gateway
+Description=VultiMail managed CardDAV and CalDAV gateway
 Wants=network-online.target vultimail.socket
 After=network-online.target vultimail.socket tailscaled.service
 

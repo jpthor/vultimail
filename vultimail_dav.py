@@ -18,6 +18,7 @@ import sqlite3
 import sys
 import threading
 import time
+from contextvars import ContextVar
 from email.utils import formatdate
 from functools import partial
 from pathlib import Path
@@ -33,6 +34,7 @@ from waitress import serve
 
 UTC = dt.timezone.utc  # noqa: UP017 - Ubuntu 22.04 uses Python 3.10
 PRINCIPAL = "vulti"
+CONTACTS_ONLY = ContextVar("contacts_only", default=False)
 TOOLS = {
     "list_contact_records",
     "read_contact",
@@ -254,11 +256,11 @@ class Collection(storage.BaseCollection):
                     raise RuntimeError("Incomplete page")
                 offset += len(page["items"])
 
-    def read(self, handle, href=None, expected=None):
+    def read(self, handle, href=None, expected=None, names=None):
         result = self.bridge.call("read_" + self.kind, path=handle)
         if not result["etag"] or result["path"] != handle:
             raise RuntimeError("Invalid snapshot")
-        return self.record(handle, result["content"], result["etag"], href, expected)
+        return self.record(handle, result["content"], result["etag"], href, expected, names)
 
     def record(self, handle, content, tag=None, href=None, expected=None, names=None):
         item = Item(
@@ -273,7 +275,7 @@ class Collection(storage.BaseCollection):
                 href = self.bridge.href(self.path, item.uid, self.kind)
             else:
                 key = digest(item.uid)
-                href = names.get(key, key + ".vcf")
+                href = names.get(key, key + (".ics" if self.kind == "event" else ".vcf"))
         item.href = href
         return item, handle, tag
 
@@ -294,7 +296,7 @@ class Collection(storage.BaseCollection):
                 for h, c in contact_inventory(read)
             )
         else:
-            records = (self.read(handle) for handle in self.handles())
+            records = (self.read(handle, names=names) for handle in self.handles())
         for row in records:
             href = row[0].href
             if href in rows:
@@ -330,13 +332,13 @@ class Collection(storage.BaseCollection):
                 with self.bridge.lock:
                     self.loading = False
                     self.retry_at = time.monotonic() + 60
-                print("Contact refresh incomplete. Retaining prior snapshot.", file=sys.stderr, flush=True)
+                print(f"{self.kind} refresh incomplete. Retaining prior snapshot.", file=sys.stderr, flush=True)
                 return
             with self.bridge.lock:
                 self.publish(rows)
                 self.loading = False
 
-        threading.Thread(target=load, name="dav-contacts", daemon=True).start()
+        threading.Thread(target=load, name="dav-" + self.kind, daemon=True).start()
 
     def get_all(self):
         self.refresh()
@@ -465,11 +467,17 @@ class Bridge(storage.BaseStorage):
 
     def discover(self, path, depth="0", *args, **kwargs):
         path = path.strip("/")
+        # Enforce the scope inside discovery as well as on direct requests.
+        # REPORT can resolve resource URLs independently of the request path.
+        if CONTACTS_ONLY.get() and "/" in path and path.split("/")[1] != "contacts":
+            return
         if path in self.collections:
             col = self.collections[path]
             yield col
             if depth != "0":
                 for key, child in self.collections.items():
+                    if CONTACTS_ONLY.get() and child.kind == "event":
+                        continue
                     if key and key.rpartition("/")[0] == path:
                         yield child
                 yield from col.get_all()
@@ -505,7 +513,7 @@ def setup_uri(url, username, ticket=None):
     return "davx5://" + quote(username, safe="") + "@" + urlsplit(base).netloc + "/"
 
 
-def show_setup(uri, url, username, private):
+def show_setup(uri, url, username, private, calendar=False):
     import segno
 
     print(f"DAVx⁵ · {url}/ · {username}")
@@ -522,18 +530,24 @@ def show_setup(uri, url, username, private):
             "1. Scan with a camera that opens davx5:// links, or select URL and username in DAVx⁵."
         )
         print("2. Enter the Pixel device password from private pairing.")
-    print("3. Select Proton Contacts only. Allow Contacts access and tap Sync.")
+    if calendar:
+        print("3. Select Proton Contacts and Proton default. Allow Contacts and Calendar access and tap Sync.")
+    else:
+        print("3. Select Proton Contacts only. Allow Contacts access and tap Sync.")
 
 
 class Devices:
     """Read device credentials at request time. File locks serialize ticket redemption."""
 
-    def __init__(self, state):
+    def __init__(self, state, *, managed=False):
         self.state = state
+        self.managed = managed
 
-    def enroll(self, label, username, url=None):
+    def enroll(self, label, username, url=None, *, calendar=False):
         secret = secrets.token_urlsafe(32)
         record = {"user": username}
+        if calendar:
+            record["calendar"] = True
         if url:
             record.update(
                 ticket=digest(secret), expires=time.time() + 300, base=origin(url)
@@ -566,10 +580,10 @@ class Devices:
                 if user is not None:
                     if user != record["user"]:
                         return None
+                    result = "contacts" if self.managed and record.get("calendar") is not True else True
                     if "expires" not in record:
-                        return True
+                        return result
                     del record["expires"]
-                    result = True
                 else:
                     password = secrets.token_urlsafe(32)
                     result = {
@@ -594,8 +608,9 @@ class GatewayApplication(Application):
         # Radicale includes computed properties even in an empty allprop request.
         # Mark those unavailable during discovery instead of advertising an empty
         # address book, a bogus change token or a zero content length.
-        col = self.contacts
-        if col.background and not col.ready:
+        loading = {col.path for col in self._storage.collections.values()
+                   if col.background and not col.ready}
+        if loading:
             dynamic = {
                 xmlutils.make_clark(key)
                 for key in (
@@ -609,7 +624,7 @@ class GatewayApplication(Application):
             }
             for response in xml_content.findall("{DAV:}response"):
                 href = response.findtext("{DAV:}href", "")
-                if not href.rstrip("/").endswith("/" + col.path):
+                if not any(href.rstrip("/").endswith("/" + path) for path in loading):
                     continue
                 pending = ET.Element("{DAV:}prop")
                 for part in response.findall("{DAV:}propstat"):
@@ -631,31 +646,32 @@ class GatewayApplication(Application):
         return super()._xml_response(xml_content)
 
     def dispatch(self, env, respond):
-        col = self.contacts
-        if not col.background:
-            return self(env, respond)
         path = pathutils.sanitize_path(env["PATH_INFO"]).strip("/")
+        if CONTACTS_ONLY.get() and "/" in path and path.split("/")[1] != "contacts":
+            respond("403 Forbidden", [])
+            return [b""]
+        if not self.contacts.background:
+            return self(env, respond)
         method = env["REQUEST_METHOD"]
-        contact_path = path == col.path or path.startswith(col.path + "/")
-        discovery = method == "OPTIONS" or (
-            method == "PROPFIND"
-            and path == col.path
-            and env.get("HTTP_DEPTH", "0") == "0"
-        )
-        with col.bridge.lock:
-            col.start_refresh()
-            writing = method in ("DELETE", "PUT")
-            if contact_path and not discovery:
+        with self._storage.lock:
+            for col in self._storage.collections.values():
+                if not col.background or (CONTACTS_ONLY.get() and col.kind == "event"):
+                    continue
+                col.start_refresh()
+                if path != col.path and not path.startswith(col.path + "/"):
+                    continue
+                if method == "OPTIONS" or (method == "PROPFIND" and path == col.path
+                                           and env.get("HTTP_DEPTH", "0") == "0"):
+                    break
+                writing = method in ("DELETE", "PUT")
                 if not col.ready or (writing and time.monotonic() >= col.expires):
-                    respond(
-                        "503 Service Unavailable",
-                        [("Retry-After", "30"), ("Cache-Control", "no-store")],
-                    )
+                    respond("503 Service Unavailable",
+                            [("Retry-After", "30"), ("Cache-Control", "no-store")])
                     return [b""]
-            # Serialize writes with refresh scheduling so a stale scan can never
-            # overwrite an accepted phone edit. Reads use Radicale's storage lock.
-            if contact_path and writing:
-                return self(env, respond)
+                if writing:
+                    # Do not allow a background scan to overwrite an accepted edit.
+                    return self(env, respond)
+                break
         return self(env, respond)
 
 
@@ -679,8 +695,10 @@ def application(call, db, calendars, devices, allow_delete=False, *, background=
     app = GatewayApplication(cfg)
     if background:
         with app.contacts.bridge.lock:
-            app.contacts.background = True
-            app.contacts.start_refresh()
+            for col in app.contacts.bridge.collections.values():
+                if col.kind:
+                    col.background = True
+                    col.start_refresh()
 
     # Proxies can collapse every client onto one address. Do not trust forwarded
     # IP headers. Bound credential checks globally, including ticket guesses.
@@ -748,7 +766,11 @@ def application(call, db, calendars, devices, allow_delete=False, *, background=
         ):
             respond("403 Forbidden", [])
             return [b""]
-        return app.dispatch(env, respond)
+        token = CONTACTS_ONLY.set(valid == "contacts")
+        try:
+            return app.dispatch(env, respond)
+        finally:
+            CONTACTS_ONLY.reset(token)
 
     return gateway
 
@@ -834,14 +856,22 @@ async def checked(session, allow_delete=False, contacts_only=False, *, account=N
 
 
 async def run(state, calendars, allow_delete, listener=None):
-    devices = Devices(state)
+    devices = Devices(state, managed=listener is not None)
     params = StdioServerParameters(command="/usr/local/bin/vultimail-mcp")
     async with stdio_client(params) as streams, ClientSession(*streams) as session:
         invoke = await checked(session, allow_delete, contacts_only=not calendars)
         loop = asyncio.get_running_loop()
         stopped = threading.Event()
 
+        # Both collection loaders share one relay. Start each timeout only
+        # once the previous request has completed, including large exports.
+        relay_lock = threading.Lock()
+
         def call(name, **kwargs):
+            with relay_lock:
+                return request(name, kwargs)
+
+        def request(name, kwargs):
             if stopped.is_set():
                 raise RuntimeError("Connector unavailable")
             future = asyncio.run_coroutine_threadsafe(invoke(name, kwargs), loop)
@@ -890,6 +920,7 @@ async def run(state, calendars, allow_delete, listener=None):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--state", type=Path, required=True)
+    parser.add_argument("--grant-calendar", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--listen-fd", type=int, help=argparse.SUPPRESS)
     parser.add_argument("--allow-delete", action="store_true")
     scope = parser.add_mutually_exclusive_group()
@@ -933,7 +964,7 @@ def main():
             path.unlink()
         else:
             try:
-                secret = Devices(state).enroll(label, args.username, args.url)
+                secret = Devices(state).enroll(label, args.username, args.url, calendar=args.grant_calendar)
             except FileExistsError:
                 parser.error(
                     "Label already paired or pending. Revoke it first to replace it."
@@ -944,6 +975,7 @@ def main():
                     args.url,
                     args.username,
                     True,
+                    calendar=args.grant_calendar,
                 )
             else:
                 print(secret)

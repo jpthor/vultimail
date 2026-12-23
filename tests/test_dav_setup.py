@@ -66,6 +66,71 @@ class Managed(unittest.TestCase):
         )
         self.assertEqual(before, self.source.read_bytes())
 
+    def calendar_config(self):
+        data = json.loads(self.source.read_text())
+        data["protonlite"]["services"].append("calendar")
+        data["protonlite"]["grants"].extend(["event_create", "event_edit"])
+        self.source.write_text(json.dumps(data))
+
+    def test_missing_calendar_grants_leave_gateway_untouched(self):
+        stop = self.mock("stop")
+        self.args.with_calendar = True
+        with self.assertRaises(SystemExit):
+            setup.setup(self.args, None)
+        with self.assertRaises(SystemExit):
+            setup.switch_calendar({}, True)
+        self.assertFalse(self.config.exists())
+        self.start.assert_not_called()
+        stop.assert_not_called()
+
+    def test_upgrade_preserves_origin_and_device_directory(self):
+        self.calendar_config()
+        self.mock("has_route").return_value = True
+        self.mock("running").return_value = True
+        stop = self.mock("stop")
+        cfg = setup.setup(self.args, None)
+        with self.assertRaises(SystemExit):
+            setup.pair_command(cfg, "iphone", True, True)
+        setup.switch_calendar(cfg, True)
+        upgraded = json.loads(self.config.read_text())
+        self.assertEqual(upgraded, dict(cfg, calendar=True))
+        stop.assert_called_once_with(cfg, keep_route=True)
+        self.assertEqual(setup.worker_flags(upgraded), ["--calendar", "default"])
+        self.assertEqual(setup.worker_flags(cfg), ["--contacts-only"])
+        with patch.object(setup.os, "getgrouplist", return_value=[]):
+            self.assertEqual(setup.worker(cfg), setup.worker(upgraded))
+        cmd = setup.pair_command(upgraded, "iphone", True, True)
+        self.assertIn("--grant-calendar", cmd)
+        self.assertNotIn("--url", cmd)
+        self.assertNotIn(
+            "--grant-calendar", setup.pair_command(upgraded, "pixel", False, False)
+        )
+        setup.switch_calendar(upgraded, False)
+        self.assertEqual(json.loads(self.config.read_text()), cfg)
+        self.command.assert_not_called()
+
+    def test_failed_switch_rolls_back(self):
+        self.calendar_config()
+        self.mock("running").return_value = True
+        self.mock("has_route").return_value = True
+        self.mock("stop")
+        cfg = setup.setup(self.args, None)
+        self.ready.side_effect = [SystemExit("failure"), None]
+        with self.assertRaises(SystemExit):
+            setup.switch_calendar(cfg, True)
+        self.assertEqual(json.loads(self.config.read_text()), cfg)
+        self.ready.assert_called_with(cfg, True, 45)
+        self.command.assert_not_called()
+
+    def test_fresh_dual_setup(self):
+        self.calendar_config()
+        self.mock("has_route").return_value = True
+        self.args.with_calendar = True
+        cfg = setup.setup(self.args, None)
+        self.assertTrue(cfg["calendar"])
+        self.args.with_calendar = False
+        self.assertEqual(setup.setup(self.args, cfg), cfg)
+
     def test_no_contacts_no_publication(self):
         self.source.write_text('{"backend":"protonlite","protonlite":{}}')
         with self.assertRaises(SystemExit):

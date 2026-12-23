@@ -39,7 +39,7 @@ def command(*args):
     subprocess.run(args, check=True)
 
 
-def account():
+def account(calendar=False):
     require(
         CONFIG.with_name("config.json").exists(),
         "Enroll ProtonLite with read-write Contacts first, then rerun DAV setup.",
@@ -53,7 +53,23 @@ def account():
         <= set(local.get("grants", [])),
         "The owner must enable read-write Contacts first. No grants were changed.",
     )
+    if calendar:
+        require(
+            "calendar" in local.get("services", [])
+            and {"event_create", "event_edit"} <= set(local.get("grants", [])),
+            "The owner must enable read-write Calendar first. No grants were changed.",
+        )
     return hashlib.sha256(local["token"].encode()).hexdigest()
+
+
+def services(cfg):
+    return (
+        "CardDAV + CalDAV (default calendar)" if cfg.get("calendar") else "CardDAV only"
+    )
+
+
+def worker_flags(cfg):
+    return ["--calendar", "default"] if cfg.get("calendar") else ["--contacts-only"]
 
 
 def bot():
@@ -66,7 +82,10 @@ def worker(cfg, *args):
     user = bot()
     require(user.pw_uid == cfg["uid"], "Configured bot changed.")
     # Device grants never cross accounts, transport modes, or origins.
-    scope = hashlib.sha256(json.dumps(cfg, sort_keys=True).encode()).hexdigest()
+    # Calendar access is granted per credential. Keep the original state path
+    # so adding CalDAV neither invalidates nor expands old device credentials.
+    identity = {k: v for k, v in cfg.items() if k != "calendar"}
+    scope = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
     state = Path(user.pw_dir) / ".local/state/vultimail-dav-managed" / scope
     return [
         str(PYTHON),
@@ -102,10 +121,13 @@ def supervise(cfg):
                 server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                 server.bind(LOCAL)
             fd = server.fileno()
-            args, opts = worker(cfg, "--contacts-only", "--listen-fd", str(fd))
+            args, opts = worker(cfg, *worker_flags(cfg), "--listen-fd", str(fd))
             signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
             while CONFIG.exists() and json.loads(CONFIG.read_text()) == cfg:
-                require(account() == cfg["account"], "Enrollment changed.")
+                require(
+                    account(cfg.get("calendar", False)) == cfg["account"],
+                    "Enrollment changed.",
+                )
                 with subprocess.Popen(args, pass_fds=(fd,), **opts) as process:
                     try:
                         while process.poll() is None:
@@ -113,7 +135,9 @@ def supervise(cfg):
                                 process.wait(timeout=3)
                             except subprocess.TimeoutExpired:
                                 require(
-                                    account() == cfg["account"], "Enrollment changed."
+                                    account(cfg.get("calendar", False))
+                                    == cfg["account"],
+                                    "Enrollment changed.",
                                 )
                     finally:
                         if process.poll() is None:
@@ -245,7 +269,7 @@ def ready(cfg, remote, attempts=1):
         False,
         "HTTPS verification failed. Check DNS, certificate, proxy and discovery paths."
         if remote
-        else "DAV unavailable. Check Contacts grants, connector, and existing listeners.",
+        else "DAV unavailable. Check service grants, connector, and existing listeners.",
     )
 
 
@@ -256,7 +280,7 @@ def connect(cfg):
     try:
         if cfg["funnel"] and not has_route(cfg["url"]):
             print(
-                "Publishing authenticated contacts-only DAV on the public internet.",
+                f"Publishing authenticated DAV ({services(cfg)}) on the public internet.",
                 flush=True,
             )
             created = True
@@ -267,10 +291,10 @@ def connect(cfg):
         if created and has_route(cfg["url"]):
             command(TS, "funnel", "--https=443", "off")
         raise
-    print("Contacts-only DAV ready at", cfg["url"])
+    print(services(cfg), "ready at", cfg["url"])
 
 
-def stop(cfg):
+def stop(cfg, *, keep_route=False):
     if SYSTEMD:
         command("systemctl", "disable", "--now", UNIT)
     elif running():
@@ -284,11 +308,56 @@ def stop(cfg):
         os.kill(pid, signal.SIGTERM)
     for _ in range(80):
         if not running():
-            if cfg["funnel"] and has_route(cfg["url"]):
+            if not keep_route and cfg["funnel"] and has_route(cfg["url"]):
                 command(TS, "funnel", "--https=443", "off")
             return
         time.sleep(0.1)
     raise SystemExit("Supervisor is still stopping.")
+
+
+def save_config(cfg):
+    tmp = CONFIG.with_suffix(".tmp")
+    tmp.write_text(json.dumps(cfg))
+    tmp.replace(CONFIG)
+
+
+def switch_calendar(cfg, enable):
+    """Restart the managed worker in place without changing the HTTPS route."""
+    require(account(enable) == cfg["account"], "Enrollment changed.")
+    require(bot().pw_uid == cfg["uid"], "Configured bot changed.")
+    require(running(), "Start the existing gateway before changing its services.")
+    if cfg["funnel"]:
+        require(has_route(cfg["url"]), "Funnel is not active.")
+    updated = dict(cfg)
+    if enable:
+        updated["calendar"] = True
+    else:
+        updated.pop("calendar", None)
+    stop(cfg, keep_route=True)
+    try:
+        save_config(updated)
+        start()
+        ready(updated, True, 45)
+    except BaseException:
+        stop(updated, keep_route=True)
+        save_config(cfg)
+        start()
+        ready(cfg, True, 45)
+        print("Restored previous DAV configuration.", file=sys.stderr)
+        raise
+    print(services(updated), "ready at", updated["url"])
+
+
+def pair_command(cfg, label, password, calendar):
+    require(
+        not calendar or cfg.get("calendar"), "Enable Calendar on the gateway first."
+    )
+    cmd = ["--pair", label, "--username", cfg["username"]]
+    if not password:
+        cmd.extend(["--url", cfg["url"]])
+    if calendar:
+        cmd.append("--grant-calendar")
+    return cmd
 
 
 def dependencies():
@@ -316,12 +385,17 @@ def setup(args, previous):
 
     username = args.username or (previous or {}).get("username", "vulti")
     require(re.fullmatch(r"[a-zA-Z0-9@._+-]{1,128}", username), "Invalid DAV username.")
+    calendar = getattr(args, "with_calendar", False) or (previous or {}).get(
+        "calendar", False
+    )
     cfg = {
-        "account": account(),
+        "account": account(calendar),
         "uid": bot().pw_uid,
         "username": username,
         "funnel": args.funnel,
     }
+    if calendar:
+        cfg["calendar"] = True
     if args.private:
         url = args.url or (previous or {}).get("url") or input("Private HTTPS origin: ")
         require(
@@ -332,7 +406,7 @@ def setup(args, previous):
         cfg["url"] = url.rstrip("/")
     if previous:
         require(
-            all(previous[k] == v for k, v in cfg.items()),
+            all(previous.get(k) == v for k, v in cfg.items()),
             "Different managed configuration. Use --stop before setting up again.",
         )
     dependencies()
@@ -342,9 +416,7 @@ def setup(args, previous):
             not previous or previous == cfg, "Tailscale hostname changed. Stop first."
         )
         has_route(cfg["url"])
-    tmp = CONFIG.with_suffix(".tmp")
-    tmp.write_text(json.dumps(cfg))
-    tmp.replace(CONFIG)
+    save_config(cfg)
     connect(cfg)
     return cfg
 
@@ -354,7 +426,25 @@ def main():
     actions = parser.add_mutually_exclusive_group()
     for flag in ("setup", "start", "stop", "run", "status"):
         actions.add_argument("--" + flag, action="store_true")
+    actions.add_argument(
+        "--enable-calendar",
+        action="store_true",
+        help="Add the enrolled default calendar to a running gateway",
+    )
+    actions.add_argument(
+        "--disable-calendar", action="store_true", help="Return to CardDAV only"
+    )
     actions.add_argument("--revoke")
+    parser.add_argument(
+        "--with-calendar",
+        action="store_true",
+        help="Include the default calendar in setup or grant a new device calendar access",
+    )
+    parser.add_argument(
+        "--password",
+        action="store_true",
+        help="Print a new device password once in a private terminal instead of QR",
+    )
     parser.add_argument("--pair")
     parser.add_argument("--no-pair", action="store_true")
     parser.add_argument("--private", action="store_true")
@@ -362,11 +452,23 @@ def main():
     parser.add_argument("--url")
     parser.add_argument("--username")
     args = parser.parse_args()
+    if args.password and not args.pair:
+        parser.error("--password requires --pair LABEL")
+    if args.with_calendar and not (args.pair or args.setup):
+        parser.error("--with-calendar requires --pair or --setup")
     if not args.setup:
         if any((args.private, args.funnel, args.no_pair, args.url, args.username)):
             parser.error("Transport and user options require --setup")
         if bool(args.pair) == any(
-            (args.start, args.stop, args.status, args.run, args.revoke)
+            (
+                args.start,
+                args.stop,
+                args.status,
+                args.run,
+                args.revoke,
+                args.enable_calendar,
+                args.disable_calendar,
+            )
         ):
             parser.error("Choose one DAV operation")
     elif args.pair and args.no_pair:
@@ -377,7 +479,7 @@ def main():
     if args.pair or (args.setup and not args.no_pair):
         require(
             sys.stdout.isatty(),
-            "Use a private terminal for QR pairing or specify --no-pair.",
+            "Use a private terminal for pairing or specify --no-pair.",
         )
     require(os.geteuid() == 0, "Use sudo from a private administrator terminal.")
     os.umask(0o077)
@@ -397,13 +499,16 @@ def main():
                 return
         else:
             require(cfg, "Run sudo vultimail-setup --dav first.")
+            if args.enable_calendar or args.disable_calendar:
+                switch_calendar(cfg, args.enable_calendar)
+                return
             if args.stop:
                 stop(cfg)
                 CONFIG.unlink()
                 return
             if not args.revoke:
                 require(
-                    account() == cfg["account"],
+                    account(cfg.get("calendar", False)) == cfg["account"],
                     "Enrollment changed. Stop and reconfigure DAV.",
                 )
             if args.start:
@@ -417,21 +522,19 @@ def main():
                 if cfg["funnel"]:
                     require(has_route(cfg["url"]), "Funnel is not active.")
                 ready(cfg, True)
-                print("Contacts-only DAV ready at", cfg["url"])
+                print(services(cfg), "ready at", cfg["url"])
                 return
         if args.revoke:
             cmd = ["--revoke", args.revoke]
         else:
-            require(sys.stdout.isatty(), "Use a private terminal for QR pairing.")
+            require(sys.stdout.isatty(), "Use a private terminal for pairing.")
             ready(cfg, True)
-            cmd = [
-                "--pair",
-                args.pair or "pixel",
-                "--url",
-                cfg["url"],
-                "--username",
-                cfg["username"],
-            ]
+            cmd = pair_command(
+                cfg, args.pair or "pixel", args.password, args.with_calendar
+            )
+            if args.password:
+                print("Server", cfg["url"], "Username", cfg["username"], flush=True)
+                print("Device password (shown once)", flush=True)
         argv, opts = worker(cfg, *cmd)
         subprocess.run(argv, check=True, **opts)
 

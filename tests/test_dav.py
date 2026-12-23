@@ -175,8 +175,106 @@ class Protocol(unittest.TestCase):
         self.assertIn("/vulti/default/", r.text)
         self.assertIn("/vulti/contacts/", r.text)
 
-    def background_client(self, call):
-        gateway = dav.application(call, self.db, [], self.devices)
+    def test_managed_device_grants(self):
+        self.devices = dav.Devices(self.devices.state, managed=True)
+        user = "owner@example.org"
+        token = self.devices.enroll("iphone", user, calendar=True)
+        self.open()
+        path = "/vulti/default/"
+        home = "/vulti/"
+
+        def discover(auth):
+            return self.client.request(
+                "PROPFIND", home, headers={"Depth": "1"}, auth=auth
+            )
+
+        phone = (user, token)
+        for restricted in [
+            ("vulti", "p" * 43),
+            (user, self.devices.enroll("old", user)),
+        ]:
+            result = discover(restricted)
+            self.assertEqual(result.status_code, 207)
+            self.assertNotIn(path, result.text)
+            self.assertIn("/vulti/contacts/", result.text)
+            for verb in ("GET", "PROPFIND", "REPORT", "PUT"):
+                self.assertEqual(
+                    self.client.request(
+                        verb, path + "test.ics", auth=restricted
+                    ).status_code,
+                    403,
+                )
+            self.assertIn(path, discover(phone).text)
+        self.assertEqual(
+            self.client.put(
+                path + "test.ics",
+                content=EVENT,
+                auth=phone,
+                headers={"Content-Type": "text/calendar"},
+            ).status_code,
+            201,
+        )
+        self.assertIn(
+            "SUMMARY:Meet", self.client.get(path + "test.ics", auth=phone).text
+        )
+        self.assertEqual(self.client.get(path + "test.ics").status_code, 403)
+        self.assertEqual(
+            self.client.delete(path + "test.ics", auth=phone).status_code, 403
+        )
+        self.assertEqual(
+            next(c for c in self.calls if c[0] == "save_event")[1]["calendar"],
+            "default",
+        )
+        ticket = self.devices.enroll("dual", user, "https://dav.example", calendar=True)
+        credentials = self.devices.match(ticket)["basicAuth"]
+        self.assertIn(path, discover((user, credentials["password"])).text)
+
+    def test_calendar_loading_does_not_block_contacts(self):
+        import threading
+        import time
+
+        entered, release, done = threading.Event(), threading.Event(), threading.Event()
+        self.data["contact-1"] = CARD
+        self.data["event-1"] = EVENT
+
+        def slow(name, **args):
+            if name == "list_events":
+                entered.set()
+                if not release.wait(5):
+                    raise RuntimeError("Discovery blocked")
+            return self.call(name, **args)
+
+        client = self.background_client(slow, ["default"])
+        self.addCleanup(release.set)
+        self.assertTrue(entered.wait(3))
+        path = "/vulti/default/"
+        r = client.request("PROPFIND", "/vulti/", headers={"Depth": "1"})
+        self.assertIn("Proton default", r.text)
+        self.assertIn("503 Service Unavailable", r.text)
+        self.assertEqual(client.request("REPORT", path).status_code, 503)
+        contact = "/vulti/contacts/" + dav.digest("c1") + ".vcf"
+        deadline = time.monotonic() + 3
+        while client.get(contact).status_code != 200:
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.02)
+        release.set()
+        url = path + dav.digest("e1") + ".ics"
+        while time.monotonic() < deadline:
+            if "SUMMARY:Meet" in client.get(url).text:
+                done.set()
+                break
+            time.sleep(0.02)
+        self.assertTrue(done.is_set())
+        self.assertTrue(
+            all(
+                args["calendar"] == "default"
+                for method, args in self.calls
+                if method == "list_events"
+            )
+        )
+
+    def background_client(self, call, calendars=()):
+        gateway = dav.application(call, self.db, calendars, self.devices)
         client = httpx.Client(
             transport=httpx.WSGITransport(app=gateway),
             auth=("vulti", "p" * 43),

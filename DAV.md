@@ -7,11 +7,38 @@ This optional Linux user service connects one ProtonLite account to iPhone and D
 - The whole selected Proton address book, including contacts without email. The gateway uses the contact inventory, checks exported cards against that inventory and reads missing records individually. Contact updates replace the whole vCard. Check custom fields and photos after edits.
 - Existing Android contacts in other accounts stay where they are. To copy them into Proton first, follow the [Android import guide](IMPORT.md).
 - The selected default calendar, from 90 days ago to 365 days ahead. Events outside the rolling window can disappear locally while remaining in Proton. Create a single event or one recurring series with a start and end and no attendees, exceptions or alarms. Edit its title, location, description or timed start and end. Use Proton for invitations, RSVP, changes to recurring events, alarms, floating times, and moving all-day events. Disable default alerts on the phone for test events. Complex events may be read-only or cause sync errors.
-- The gateway loads contacts in memory at startup. Discovery works during loading. Contact requests that need data return HTTP 503 with `Retry-After: 30` until the first complete export is ready. If DAVx⁵ pauses, wait at least 30 seconds before retrying sync. Keep the existing pairing.
-- After ten minutes, the next authenticated request starts another background scan. Phones can read the previous complete address book during refresh. Writes wait for fresh data and return 503 until then. Proton changes appear on the next sync after refresh. When Proton supplies a supported rate limit delay, the loader retries the affected page.
-- Duplicate UIDs abort the collection refresh. Calendar refreshes still run during requests. Incremental DAV tokens live in memory and clients may need to rescan after a restart.
+- The gateway loads each collection independently in memory at startup. Discovery works during loading. Requests that need collection data return HTTP 503 with `Retry-After: 30` until the first complete export is ready. If DAVx⁵ pauses, wait at least 30 seconds before retrying sync. Keep the existing pairing.
+- After ten minutes, the next authenticated request starts another background scan. Phones can read the previous complete collection during refresh. Writes wait for fresh data and return 503 until then. Proton changes appear on the next sync after refresh. When Proton supplies a supported rate limit delay, the loader retries the affected page.
+- Duplicate UIDs abort the collection refresh. Incremental DAV tokens live in memory and clients may need to rescan after a restart.
 - Phone writes go through the running connector. Edits require the last DAV ETag and use a provider snapshot. The provider cannot guarantee an atomic comparison and write. On a conflict, refresh the record and reconcile edits manually. On connector failure the gateway pauses. Verify the last change in Proton before restarting. Never blindly repeat an uncertain write.
 - Removal in Proton propagates to the phones. Phone-initiated deletion is disabled by default. The optional `--allow-delete` server flag authorizes paired devices to permanently delete individual contacts and eligible single events with an exact ETag. A client may issue many individual requests. Leave this off unless you accept that risk. Collection deletion is always blocked.
+
+## Managed CardDAV and CalDAV
+
+Use a current ProtonLite connector. Follow the [connector check](CONNECTOR.md#check-and-connect-the-bot) first. Both Contacts and Calendar must be connected with contact_details, contact_create, contact_edit, event_create and event_edit grants. If unavailable, stop and have the owner review [private enrollment](PROTONLITE.md). Changing enrollment can require new pairings.
+
+For an existing running managed gateway, the administrator runs the following from the updated checkout. Replace `box` with the enrolled Linux bot username.
+
+```sh
+sudo ./install.sh box --dav-only
+sudo vultimail-dav --enable-calendar
+sudo vultimail-dav --status
+```
+
+This restarts the worker on the existing HTTPS route and checks discovery. Failed startup checks trigger an attempt to restore the previous configuration. Existing contacts-only credentials keep their original access. For a fresh install, add `--with-calendar --no-pair` to the chosen setup command below.
+
+Pair each phone privately using a new label. The password and QR are secrets. Never send them to a bot.
+
+```sh
+# iPhone, one device password for both accounts
+sudo vultimail-dav --pair iphone-dual --with-calendar --password
+# DAVx⁵, five-minute QR for both collections
+sudo vultimail-dav --pair pixel-dual --with-calendar
+```
+
+On iPhone add a CalDAV account in Calendar settings and a CardDAV account in Contacts settings if needed. Use the displayed HTTPS server, username and device password for both. In DAVx⁵ select the calendar and address book. Avoid selecting Contacts twice if retaining a previous contacts-only account. Verify a simple timed event without alerts or attendees in both directions before choosing the new default calendar.
+
+To return to contacts only, run `sudo vultimail-dav --disable-calendar`. Dual credentials regain calendar access if re-enabled. Use `sudo vultimail-dav --revoke LABEL` to remove a credential permanently. Phone deletions remain disabled in managed mode.
 
 ## Managed contacts-only setup
 

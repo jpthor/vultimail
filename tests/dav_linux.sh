@@ -10,7 +10,7 @@ test ! -e "$cfg"
 if vultimail-setup --dav --funnel --no-pair; then exit 1; fi
 test ! -e /etc/vultimail/dav.json
 cat >"$cfg" <<'JSON'
-{"backend":"protonlite","protonlite":{"token":"fixture","services":["contacts"],"grants":["contact_create","contact_edit","contact_details"]},"simplelogin":{"token":"fixture"}}
+{"backend":"protonlite","protonlite":{"token":"fixture","services":["contacts","calendar"],"grants":["contact_create","contact_edit","contact_details","event_create","event_edit"]},"simplelogin":{"token":"fixture"}}
 JSON
 chmod 600 "$cfg"
 before=$(sha256sum "$cfg")
@@ -28,14 +28,17 @@ for line in sys.stdin:
     if req["method"]=="initialize":
         data=dict(protocolVersion="2025-06-18", serverInfo=dict(name="fixture",version="1"), capabilities=dict(tools={}))
     elif req["method"]=="tools/list":
-        data=dict(tools=[dict(name=n,inputSchema=dict(type="object")) for n in ("capabilities","list_contact_records","read_contact","save_contact")])
+        data=dict(tools=[dict(name=n,inputSchema=dict(type="object")) for n in ("capabilities","list_contact_records","read_contact","save_contact","list_events","read_event","save_event","update_event")])
     elif req["method"]=="tools/call" and req["params"]["name"]=="list_contact_records":
         assert req["params"]["arguments"]==dict(page=0)
         data=dict(content=[], structuredContent=dict(items=[], total=0, more=False))
+    elif req["method"]=="tools/call" and req["params"]["name"]=="list_events":
+        assert req["params"]["arguments"]["calendar"]=="default"
+        data=dict(content=[], structuredContent=dict(items=[],more=False))
     else:
         assert req["params"]["name"]=="capabilities"
         assert req["params"]["arguments"]==dict(check_services=True)
-        data=dict(content=[], structuredContent=dict(backend="protonlite",read_only=False,status=dict(contacts="connected"),grants=["contact_create","contact_edit","contact_details"]))
+        data=dict(content=[], structuredContent=dict(backend="protonlite",read_only=False,status=dict(contacts="connected",calendar="connected"),grants=["contact_create","contact_edit","contact_details","event_create","event_edit"]))
     print(json.dumps(dict(jsonrpc="2.0",id=req["id"],result=data)),flush=True)
 PY
 chmod 755 "$base/dav-fixture"
@@ -44,15 +47,37 @@ python3 -I - <<'PY'
 import json,os,sys
 sys.path.insert(0,"/opt/vultimail")
 import dav_setup as d
+import base64,http.client,subprocess,uuid
+
+def pair(cfg,calendar):
+    argv,opts=d.worker(cfg,*d.pair_command(cfg,uuid.uuid4().hex,True,calendar))
+    return subprocess.check_output(argv,**opts).strip()
+
+def discover(password,calendar):
+    conn=http.client.HTTPConnection("127.0.0.1",5232,timeout=10)
+    auth=base64.b64encode(b"test:"+password).decode()
+    conn.request("PROPFIND","/vulti/",headers={"Depth":"1","Authorization":"Basic "+auth})
+    response=conn.getresponse()
+    body=response.read()
+    conn.close()
+    assert response.status==207 and b"/vulti/contacts/" in body
+    assert (b"/vulti/default/" in body)==calendar
+
 d.dependencies()
 d.RUNTIME.mkdir(mode=0o700,exist_ok=True)
 for funnel in (False,True):
     cfg=dict(account=d.account(), uid=d.bot().pw_uid, username="test", funnel=funnel, url="https://test.invalid")
+    if not funnel:
+        old=pair(cfg,False)
+        cfg["calendar"]=True
     d.CONFIG.write_text(json.dumps(cfg))
     d.start()
     try:
         d.ready(cfg,False,20)
         assert d.probe(unix=funnel,path="/.well-known/carddav")
+        if not funnel:
+            discover(old,False)
+            discover(pair(cfg,True),True)
     finally:
         # Only the local listener was started. No public route to remove.
         d.stop(dict(cfg,funnel=False))
