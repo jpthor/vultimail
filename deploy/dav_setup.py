@@ -511,8 +511,6 @@ def main():
     actions.add_argument(
         "--disable-calendar", action="store_true", help="Return to CardDAV only"
     )
-    actions.add_argument("--phone-regions", nargs="+", metavar="COUNTRY",
-                         help="Normalize new local phone numbers for these regions, or off")
     actions.add_argument("--revoke")
     actions.add_argument(
         "--device-calendars",
@@ -570,7 +568,6 @@ def main():
                 args.stop,
                 args.status,
                 args.health,
-                args.phone_regions,
                 args.run,
                 args.revoke,
                 args.enable_calendar,
@@ -629,16 +626,6 @@ def main():
                         tailscale(False) == cfg["url"], "Tailscale hostname changed."
                     )
                 connect(cfg)
-                return
-            if args.phone_regions:
-                if args.phone_regions != ["off"]:
-                    require(all(re.fullmatch("[a-zA-Z]{2}", c) for c in args.phone_regions),
-                            "Choose two-letter country codes or off.")
-                    if subprocess.run([PYTHON, "-I", "-c", "import phonenumbers"],
-                                      stderr=subprocess.DEVNULL).returncode:
-                        dependencies()
-                argv, opts = worker(cfg, "--set-phone-regions", *args.phone_regions)
-                subprocess.run(argv, check=True, **opts)
                 return
             if args.health:
                 show_health(cfg)

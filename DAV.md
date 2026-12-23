@@ -4,7 +4,7 @@ This optional Linux user service connects one ProtonLite account to iPhone and D
 
 ## What syncs
 
-For optional [automatic phone number formatting](SYNC.md), configure the numbering plans once on the gateway. The existing Contacts apps continue to work without location permission.
+Phone numbers are saved as entered. See [duplicate review](SYNC.md).
 
 - The whole selected Proton address book, including contacts without email. The gateway uses the contact inventory, checks exported cards against that inventory and reads missing records individually. Contact updates replace the whole vCard. Check custom fields and photos after edits.
 - Existing Android contacts in other accounts stay where they are. To copy them into Proton first, follow the [Android import guide](IMPORT.md).

@@ -87,9 +87,6 @@ for funnel in (False,True):
     try:
         d.ready(cfg,False,20)
         assert b"contacts" in subprocess.check_output([d.CLI, "--health"])
-        subprocess.run([d.CLI, "--phone-regions", "AU", "AE"], check=True)
-        assert b"AE AU" in subprocess.check_output([d.CLI, "--health"])
-        subprocess.run([d.CLI, "--phone-regions", "off"], check=True)
         assert d.probe(unix=funnel,path="/.well-known/carddav")
         if not funnel:
             discover(old,False)

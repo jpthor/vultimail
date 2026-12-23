@@ -34,41 +34,8 @@ from radicale.app import Application
 from radicale.item import Item
 from waitress import serve
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-
 UTC = dt.timezone.utc  # noqa: UP017 - Ubuntu 22.04 uses Python 3.10
 PRINCIPAL = "vulti"
-PHONE_TRANSFORMED = ContextVar("phone_transformed", default=False)
-
-
-def phone_regions(state):
-    if state is None:
-        return ()
-    try:
-        values = json.loads((state / "phone-regions.json").read_text())
-    except FileNotFoundError:
-        return ()
-    if not isinstance(values, list) or not all(re.fullmatch("[A-Z]{2}", v) for v in values):
-        raise ValueError("Invalid phone regions")
-    return values
-
-
-def configure_regions(state, codes):
-    if codes == ["off"]:
-        (state / "phone-regions.json").unlink(missing_ok=True)
-        return
-    from phone_regions import region
-    regions = sorted({region(value) for value in codes})
-    if not 1 <= len(regions) <= 10:
-        raise ValueError("Expected 1 to 10 regions")
-    with tempfile.NamedTemporaryFile(mode="w", dir=state, delete=False) as out:
-        json.dump(regions,out)
-        out.flush()
-        os.fsync(out.fileno())
-    os.replace(out.name, state / "phone-regions.json")
-
-
-
 # None is the unmanaged service. Managed credentials carry a fixed set of
 # collection paths, so adding a calendar never expands an old device grant.
 DEVICE_COLLECTIONS = ContextVar("device_collections", default=None)
@@ -568,18 +535,9 @@ class Collection(storage.BaseCollection):
             if len(card.contents.get("uid", [])) != 1 or not card.contents.get("fn"):
                 raise ValueError("Missing contact name or unique ID")
 
-            text = item.serialize()
-            regions = phone_regions(self.bridge.phone_state)
-            if regions:
-                from phone_regions import normalize_changes
-
-                updated = normalize_changes(text, old.serialize() if old else None, regions)
-                if updated != text:
-                    PHONE_TRANSFORMED.set(True)
-                    text = updated
             method, args = (
                 "save_contact",
-                {"vcard": text, "path": handle, "etag": tag},
+                {"vcard": item.serialize(), "path": handle, "etag": tag},
             )
         elif self.kind == "event":
             changes = event_changes(item, old)
@@ -624,7 +582,6 @@ class Bridge(storage.BaseStorage):
     def __init__(self, configuration, call, db, calendars):
         super().__init__(configuration)
         self.call = call
-        self.phone_state = None
         self.lock = threading.RLock()
         self.health_path = None
         self.db = db
@@ -955,17 +912,8 @@ def report_failure(kind, action, error, retry):
 
 class GatewayApplication(Application):
     def _handle_request(self, environ):
-        token = PHONE_TRANSFORMED.set(False)
         try:
-            try:
-                status, headers, result = super()._handle_request(environ)
-                if PHONE_TRANSFORMED.get():
-                    # A transformed PUT must not assert the submitted representation
-                    # has the saved ETag. Clients can fetch the canonical contact.
-                    headers = [(k, v) for k, v in headers if k.lower() != "etag"]
-                return status, headers, result
-            finally:
-                PHONE_TRANSFORMED.reset(token)
+            return super()._handle_request(environ)
         except (
             DAVFailure,
             ContactWriteFailure,
@@ -1088,7 +1036,6 @@ def application(call, db, calendars, devices, allow_delete=False, *, background=
     )
     app = GatewayApplication(cfg)
     instance = secrets.token_hex(16)
-    app.contacts.bridge.phone_state = devices.state
     if devices.managed:
         app.contacts.bridge.instance = instance
         app.contacts.bridge.health_path = devices.state / "health.json"
@@ -1369,7 +1316,7 @@ def health_report(state, instance):
             return "-"
         return dt.datetime.fromtimestamp(int(epoch), UTC).strftime("%Y-%m-%d %H:%M:%S")
 
-    lines = ["DAV sync health (UTC, current worker)", "Phone normalization " + (" ".join(phone_regions(state)) or "off")]
+    lines = ["DAV sync health (UTC, current worker)"]
     for alias, row in data["collections"].items():
         if not re.fullmatch(r"contacts|default|calendar-[1-9][0-9]*", alias):
             raise ValueError("Unknown collection")
@@ -1420,7 +1367,6 @@ def main():
     mode.add_argument("--pair")
     mode.add_argument("--revoke")
     mode.add_argument("--set-device-calendars", help=argparse.SUPPRESS)
-    mode.add_argument("--set-phone-regions", nargs="+", help=argparse.SUPPRESS)
     mode.add_argument("--report-health", help=argparse.SUPPRESS)
     mode.add_argument(
         "--setup-qr", action="store_true", help="Print a password-free camera QR"
@@ -1459,13 +1405,6 @@ def main():
         or state.stat().st_mode & 0o077
     ):
         parser.error("Use a private state directory (0700)")
-    if args.set_phone_regions is not None:
-        try:
-            configure_regions(state, args.set_phone_regions)
-        except (argparse.ArgumentTypeError, ValueError, ImportError):
-            parser.error("Choose supported two-letter regions or off. Check DAV dependencies.")
-        print("Phone normalization", " ".join(phone_regions(state)) or "off")
-        return
     if args.report_health is not None:
         try:
             print(health_report(state, args.report_health))

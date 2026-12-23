@@ -97,7 +97,7 @@ bash tests/dav_linux.sh
 python=/opt/vultimail/venv/bin/python
 # Use a copy accessible to the unprivileged test account on both runners.
 work=$(mktemp -d)
-cp -R tests vendor deploy install.sh install-ubuntu.sh vultimail_cleanup.py vultimail_backup.py phone_regions.py vultimail_dav.py vultimail_import.py vultimail.py lite.py providers.py native.py suite.py simplelogin.py "$work/"
+cp -R tests vendor deploy install.sh install-ubuntu.sh vultimail_cleanup.py vultimail_backup.py vultimail_dav.py vultimail_import.py vultimail.py lite.py providers.py native.py suite.py simplelogin.py "$work/"
 chmod 755 "$work"
 cd "$work"
 runuser -u box -- /opt/vultimail/dav-venv/bin/python -B -m unittest discover -s tests -p "test_dav*.py" -v

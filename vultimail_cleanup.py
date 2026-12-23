@@ -1,20 +1,20 @@
-"""Private, review-first normalization and duplicate detection through local MCP."""
+"""Private, review-first duplicate detection through local MCP."""
 
 import argparse
 import asyncio
+import hashlib
 import json
 import logging
 import os
 import sys
-from collections import Counter, defaultdict
+from collections import defaultdict
 from pathlib import Path
 
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from phone_regions import card_data, digest, region
-from vultimail_backup import contacts, private_file, scopes, write_new
+from vultimail_backup import contacts, private_file, properties, scopes, write_new
 
 
 def require(condition):
@@ -22,13 +22,36 @@ def require(condition):
         raise ValueError("Review or account changed")
 
 
-def plan(records, countries, binding):
+def digest(text):
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def card_data(text):
+    fields = properties("contacts", text)
+    # A local number has no reliable country context. Match only identical
+    # telephone values, including any prefix, punctuation and extension.
+    keys = {("phone", value) for value in fields["TEL"] if value.strip()}
+    keys.update(
+        ("email", value.strip().casefold()) for value in fields["EMAIL"] if "@" in value
+    )
+    return {
+        "uid": digest(fields["UID"][0]),
+        "fingerprint": digest(text),
+        "name": next(iter(fields["FN"]), "(unnamed)"),
+        "keys": keys,
+        "transferable": [
+            v for key in ("EMAIL", "TEL", "ADR", "URL") for v in fields[key]
+        ],
+    }
+
+
+def plan(records, binding):
     cards = {}
     skipped = 0
     duplicates = set()
     for handle, text in records.items():
         try:
-            card = card_data(text, countries)
+            card = card_data(text)
         except ValueError:
             skipped += 1
             continue
@@ -40,18 +63,11 @@ def plan(records, countries, binding):
         del cards[uid]
     entries = []
     by_key = defaultdict(list)
-    unresolved = []
 
     def ref(card):
         return {key: card[key] for key in ("uid", "name", "fingerprint")}
 
     for uid, (_, card) in sorted(cards.items()):
-        if card["changes"]:
-            entries.append(
-                {"kind": "phones", "target": ref(card), "changes": card["changes"]}
-            )
-        if card["issues"]:
-            unresolved.append({"name": card["name"], "numbers": card["issues"]})
         for key in card["keys"]:
             by_key[key].append(uid)
     pairs = defaultdict(list)
@@ -78,14 +94,12 @@ def plan(records, countries, binding):
     for i, entry in enumerate(entries, 1):
         entry["id"] = i
     return {
-        "version": 1,
+        "version": 2,
         "account": binding["contacts"],
-        "countries": sorted(countries),
         "records": len(records),
         "skipped": skipped,
         "blocked_uids": len(duplicates),
         "entries": entries,
-        "unresolved": unresolved,
     }, cards
 
 
@@ -95,31 +109,25 @@ def dump(report):
 
 def selection(report, selected):
     rows = report["entries"]
-    if selected == "phones":
-        chosen = [r for r in rows if r["kind"] == "phones"]
-    else:
-        ids = [int(i) for i in selected.split(",")]
-        chosen = [r for r in rows if r["id"] in ids]
-        require(len(ids) == len(chosen))
+    ids = [int(i) for i in selected.split(",")]
+    chosen = [r for r in rows if r["id"] in ids]
+    require(len(ids) == len(chosen))
     used = set()
     require(chosen)
     for row in chosen:
         for name in ("target", "source"):
-            if name in row:
-                uid = row[name]["uid"]
-                require(uid not in used)
-                used.add(uid)
+            uid = row[name]["uid"]
+            require(uid not in used)
+            used.add(uid)
     return chosen
 
 
-async def apply(call, chosen, cards, countries):
+async def apply(call, chosen, cards):
     # Preflight every selected contact before the first write. Recheck snapshots
     # on submission. A failed write is never automatically retried.
     reviewed = {}
     for entry in chosen:
         for name in ("target", "source"):
-            if name not in entry:
-                continue
             uid = entry[name]["uid"]
             path, expected = cards[uid]
             record = await call("read_contact", path=path)
@@ -130,30 +138,18 @@ async def apply(call, chosen, cards, countries):
         print(f"Applying item {row['id']}", flush=True)
         target = row["target"]["uid"]
         path, etag = reviewed[target]
-        if row["kind"] == "phones":
-            result = await call(
-                "save_contact", path=path, etag=etag, vcard=cards[target][1]["content"]
-            )
-            require(result.get("path") == path)
-            check = await call("read_contact", path=path)
-            verify = card_data(check["content"], countries)
-            require(
-                verify["uid"] == target
-                and all(c["after"] in verify["transferable"] for c in row["changes"])
-            )
-        else:
-            source, source_etag = reviewed[row["source"]["uid"]]
-            result = await call(
-                "merge_contacts",
-                target=path,
-                target_etag=etag,
-                source=source,
-                source_etag=source_etag,
-            )
-            require(
-                result.get("source_preserved") is True
-                and type(result.get("updated")) is bool
-            )
+        source, source_etag = reviewed[row["source"]["uid"]]
+        result = await call(
+            "merge_contacts",
+            target=path,
+            target_etag=etag,
+            source=source,
+            source_etag=source_etag,
+        )
+        require(
+            result.get("source_preserved") is True
+            and type(result.get("updated")) is bool
+        )
         print(f"Completed item {row['id']}", flush=True)
 
 
@@ -165,22 +161,19 @@ async def cleanup(call, args):
         require(len(text) <= 64 * 1024 * 1024 and digest(text) == args.approve)
         approved = json.loads(text)
         require(approved["account"] == binding["contacts"])
-        countries = {region(c) for c in approved["countries"]}
-    else:
-        countries = set(args.regions)
+        require(approved["version"] == 2)
     records = await contacts(call, binding, with_handles=True)
-    report, cards = plan(records, countries, binding)
+    report, cards = plan(records, binding)
     if args.command == "review":
         result = dump(report)
         write_new(args.file, result.encode())
         print(
-            f"{len(records)} contacts, {dict(Counter(r['kind'] for r in report['entries']))}, "
-            f"{len(report['unresolved'])} with unresolved numbers. No writes."
+            f"{len(records)} contacts, {len(report['entries'])} possible duplicates. No writes."
         )
         print("Review privately. SHA-256", digest(result))
         return
     require(report == approved)
-    await apply(call, selection(report, args.select), cards, countries)
+    await apply(call, selection(report, args.select), cards)
 
 
 async def connect(args):
@@ -191,7 +184,7 @@ async def connect(args):
         "capabilities",
     }
     if args.command == "apply":
-        required.update({"save_contact", "merge_contacts"})
+        required.add("merge_contacts")
     params = StdioServerParameters(command="/usr/local/bin/vultimail-mcp")
     async with stdio_client(params) as streams, ClientSession(*streams) as session:
         await session.initialize()
@@ -224,14 +217,12 @@ def main():
         sub = commands.add_parser(action)
         sub.add_argument("file", type=Path)
         sub.add_argument("--account", required=True)
-        if action == "review":
-            sub.add_argument("--regions", type=region, required=True, nargs="+")
-        else:
+        if action == "apply":
             sub.add_argument("--approve", required=True)
             sub.add_argument(
                 "--select",
                 required=True,
-                help="Explicit comma-separated review IDs, or phones",
+                help="Explicit comma-separated merge IDs",
             )
     args = parser.parse_args()
     os.umask(0o077)

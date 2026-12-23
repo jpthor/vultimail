@@ -622,25 +622,23 @@ class Protocol(unittest.TestCase):
         wait_for_name("Changed")
         self.assertEqual(rounds, 2)
 
-    def test_phone_regions_are_opt_in_and_change_only_new_numbers(self):
+    def test_phone_values_survive_create_and_edit(self):
+        # Even a stale setting from a previous release must have no effect.
+        (self.devices.state / "phone-regions.json").write_text('["AU","AE"]')
         path = "/vulti/contacts/phone.vcf"
-        card = CARD.replace("FN:Test", "FN:Test\r\nTEL:0412345678")
-        result = self.client.put(path, content=card, headers={"Content-Type": "text/vcard"})
-        self.assertEqual(result.status_code, 201)
-        self.assertIn("TEL:0412345678", self.data["contact-1"])
-        dav.configure_regions(self.devices.state, ["AU", "AE"])
-        tag = self.client.get(path).headers["etag"]
-        edited = card.replace("FN:Test", "FN:Test\r\nTEL:0501234567\r\nTEL:042345678\r\nTEL:0401234567")
-        result = self.client.put(
-            path, content=edited, headers={"Content-Type": "text/vcard", "If-Match": tag}
-        )
-        self.assertEqual(result.status_code, 204)
-        self.assertNotIn("etag", result.headers)
-        saved = self.client.get(path)
-        for number in ("+971501234567", "+97142345678", "+61401234567", "0412345678"):
-            self.assertIn("TEL:" + number, saved.text)
-        dav.configure_regions(self.devices.state, ["off"])
-        self.assertEqual(dav.phone_regions(self.devices.state), ())
+        for index, numbers in enumerate((
+            ("0412 345 678", "04 234 5678", "0501234567"),
+            ("0412345678", "+61 412 345 678", "+33 4 12 34 56 78", "020 7946 0123"),
+        )):
+            lines = ["TEL:" + number for number in numbers]
+            card = CARD.replace("END:VCARD", "\r\n".join([*lines, "END:VCARD"]))
+            headers = {"Content-Type": "text/vcard"}
+            if index:
+                headers["If-Match"] = self.client.get(path).headers["etag"]
+            result = self.client.put(path, content=card, headers=headers)
+            self.assertEqual(result.status_code, 204 if index else 201)
+            for body in (self.data["contact-1"], self.client.get(path).text):
+                self.assertCountEqual([line for line in body.splitlines() if line.startswith("TEL:")], lines)
 
     def test_contact(self):
         path = "/vulti/contacts/new.vcf"

@@ -1,28 +1,6 @@
-# Phone numbers and contact cleanup
+# Contact sync and duplicate review
 
-## New and edited phone numbers
-
-Save the contact in the **VultiMail address book** in Contacts on iPhone or the DAVx⁵ account on Android. A contact saved only to iCloud, Google or local device storage never reaches this gateway. Enter the number as usual. International format with the leading `+` is safest when a contact is from another country.
-
-After the [full gateway upgrade](DAV.md#upgrade-an-existing-managed-gateway), the administrator can enable the Australia and UAE numbering plans for both phones. This setting is optional and applies to the existing gateway. No reset, pairing or device location access is involved.
-
-```sh
-sudo vultimail-dav --phone-regions AU AE
-sudo vultimail-dav --health
-```
-
-The first command installs missing DAV dependencies if needed. The gateway reads the setting on each contact save. To disable future conversions, run `sudo vultimail-dav --phone-regions off`. Disabling leaves numbers already saved unchanged.
-
-| Entered in Contacts | Sent to Proton |
-| --- | --- |
-| 0412 345 678 | +61412345678 |
-| 04 234 5678 | +97142345678 |
-| 050 123 4567 | +971501234567 |
-| +44 20 7946 0123 | +44 20 7946 0123 |
-
-Only new or changed telephone values are eligible. The gateway checks the configured numbering plans locally. It requires one valid fixed or mobile result whose national format matches the input digits. International numbers, short codes, ambiguous matches, conflicting address countries and unsupported formats stay unchanged. A match among the configured countries cannot establish the origin of every number worldwide. Include the country code for numbers outside the selected plans.
-
-The gateway never requests phone location, time zone, SIM information or IP geolocation. Normalization happens at sync time. The canonical contact may appear on the phone after its next refresh. Check one test contact on both devices before wider use.
+Save contacts in the VultiMail address book on iPhone or the DAVx⁵ account on Android. VultiMail passes phone numbers through as entered. It never infers a country or adds a dialing prefix. Previous region settings are ignored.
 
 ## Review the existing address book
 
@@ -35,12 +13,12 @@ review="$HOME/private/contacts.review.json"
 cleanup_contacts() {
     /opt/vultimail/venv/bin/python -I -B /opt/vultimail/vultimail_cleanup.py "$@"
 }
-cleanup_contacts review "$review" --account owner@example.org --regions AU AE
+cleanup_contacts review "$review" --account owner@example.org
 ```
 
-Read the file privately. It contains names, phone numbers and matching contact fields. Do not post it or its contents in chat. The command prints a SHA-256 digest and writes no contact data to Proton. Only unique UIDs are eligible. Conflicting numbers are listed for manual review. A shared phone or email suggests a duplicate and does not establish identity.
+Read the file privately. It contains names, phone numbers and matching contact fields. Do not post it or its contents in chat. The command prints a SHA-256 digest and writes no contact data to Proton. Only unique UIDs are eligible. Telephone values must match exactly, including any country code, punctuation and extension. A shared phone number or email suggests a duplicate and does not establish identity. Generate a fresh review if upgrading from a previous version.
 
-After explicit review, select the exact item IDs to apply. Replace the digest and IDs in this example. To accept all reviewed number changes alone, use `--select phones`. No option bulk-approves merges.
+After explicit review, select the exact item IDs to apply. Replace the digest and IDs in this example. No option bulk-approves merges.
 
 ```sh
 cleanup_contacts apply "$review" --account owner@example.org \
