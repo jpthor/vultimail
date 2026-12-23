@@ -18,7 +18,7 @@ For an installer running as the bot with a separate, non-admin login owner, foll
 3. Select calendar numbers (first is `default`, others are `calendar-N`), the account's contacts, a Drive folder including descendants and sending addresses by number. Enter shared destinations as `alias=path` for existing dedicated shared folders outside that tree. Press Enter to finish. SimpleLogin uses its own API authorization. It can also be configured later with `vultimail-setup --simplelogin`.
 4. The wizard checks the selected services, saves the approved permissions and restarts the listener. Follow the [bot check](CONNECTOR.md#check-and-connect-the-bot). Run `vultimail-status` as the bot. Configure `/usr/local/bin/vultimail-mcp` without arguments or credentials. Discover tools and inspect `capabilities(check_services=true)`. These checks do not exercise writes.
 
-For changes to the calendar list under an existing read-write grant, use [calendar refresh](#refresh-calendar-selection-without-resetting). Use `vultimail-setup --reset` before changing grants. Never exchange account handles or switch providers on failure.
+Under existing read-write grants, you can [refresh approved senders](#refresh-approved-senders-without-resetting) or [refresh calendar selection](#refresh-calendar-selection-without-resetting). Use `vultimail-setup --reset` before changing grants. Never exchange account handles or switch providers on failure.
 
 ## Read-write smoke test
 
@@ -55,6 +55,15 @@ The encrypted session is stored under `~/.config/vultimail/protonlite-session.FI
 4. The adapter saves the event first, then submits one email with a generated `METHOD:REQUEST` attachment. `delivery=submitted` means the provider accepted the send. For `delivery=unconfirmed`, the event is already saved. After any uncertain outcome inspect the calendar and Sent before further action. Never replay a write automatically.
 
 Only standalone timed invitations are supported. Updates require a current snapshot, the original organizer and all existing attendees. Recipients can be added. Use Proton directly for cancellations, attendee removal, recurring or all-day invitations. For `save_event`, supply a simple UTC VEVENT with UID, DTSTART, DTEND and SUMMARY. Use the existing UID, calendar alias, path and etag for edits. Embedded attendees cannot expand the audience. Ordinary writes, including DAV sync, send no invitation email.
+
+## Refresh approved senders without resetting
+
+Use this to change which active Proton addresses the connector may use for outgoing mail and calendar invitations. It requires an existing send grant. The selection applies to every connector client. It preserves the enrollment token, calendar aliases, Drive, Contacts and SimpleLogin permissions, and managed DAV pairings.
+
+1. Finish writes, pause phone sync and disconnect MCP clients. To upgrade a delegated installation, the administrator runs `sudo ./install.sh box --owner protonbridge` from the updated checkout with the existing account names. The full installer updates the delegated command rules. Omit `--owner` on installations without delegation.
+2. As the existing login owner, run `vultimail-setup --refresh-senders` privately without sudo. This also works after headless enrollment. Allow the command to list active sending addresses from the saved account. ProtonLite restarts briefly.
+3. Enter the complete set of sender numbers separated by spaces. Review both lists. Omitted addresses lose authorization. Type `APPLY` to confirm or press Enter to cancel. No messages or invitations are sent.
+4. The command restarts and probes ProtonLite before updating the connector and retiring old connections. Reconnect MCP, run the [connector check](CONNECTOR.md#check-and-connect-the-bot) and verify `from_addresses`. Check managed DAV status before resuming sync. If setup fails, keep sync paused and verify both services before retrying.
 
 ## Refresh calendar selection without resetting
 
