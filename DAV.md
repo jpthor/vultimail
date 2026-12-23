@@ -7,7 +7,9 @@ This optional Linux user service connects one ProtonLite account to iPhone and D
 - The whole selected Proton address book, including contacts without email. The gateway uses the contact inventory, checks exported cards against that inventory and reads missing records individually. Contact updates replace the whole vCard. Check custom fields and photos after edits.
 - Existing Android contacts in other accounts stay where they are. To copy them into Proton first, follow the [Android import guide](IMPORT.md).
 - The selected default calendar, from 90 days ago to 365 days ahead. Events outside the rolling window can disappear locally while remaining in Proton. Create a single event or one recurring series with a start and end and no attendees, exceptions or alarms. Edit its title, location, description or timed start and end. Use Proton for invitations, RSVP, changes to recurring events, alarms, floating times, and moving all-day events. Disable default alerts on the phone for test events. Complex events may be read-only or cause sync errors.
-- Changes from Proton appear when the phone next requests a collection after its ten-minute cache expires. Initial reads and refreshes enumerate every visible record. Large collections can time out. Duplicate UIDs, including some recurrence exceptions, abort the collection refresh. Incremental DAV tokens live in memory and clients may need to rescan after a restart.
+- The gateway loads contacts in memory at startup. Discovery works during loading. Contact requests that need data return HTTP 503 with `Retry-After: 30` until the first complete export is ready. If DAVx⁵ pauses, wait at least 30 seconds before retrying sync. Keep the existing pairing.
+- After ten minutes, the next authenticated request starts another background scan. Phones can read the previous complete address book during refresh. Writes wait for fresh data and return 503 until then. Proton changes appear on the next sync after refresh. When Proton supplies a supported rate limit delay, the loader retries the affected page.
+- Duplicate UIDs abort the collection refresh. Calendar refreshes still run during requests. Incremental DAV tokens live in memory and clients may need to rescan after a restart.
 - Phone writes go through the running connector. Edits require the last DAV ETag and use a provider snapshot. The provider cannot guarantee an atomic comparison and write. On a conflict, refresh the record and reconcile edits manually. On connector failure the gateway pauses. Verify the last change in Proton before restarting. Never blindly repeat an uncertain write.
 - Removal in Proton propagates to the phones. Phone-initiated deletion is disabled by default. The optional `--allow-delete` server flag authorizes paired devices to permanently delete individual contacts and eligible single events with an exact ETag. A client may issue many individual requests. Leave this off unless you accept that risk. Collection deletion is always blocked.
 
@@ -17,6 +19,14 @@ Use a private administrator terminal. These commands install a separate DAV envi
 
 - **New installations** — Run `sudo ./install.sh box` with your bot username and complete [interactive](README.md#interactive-quick-start) or [headless](HEADLESS.md) enrollment with read-write Contacts enabled. The normal installer includes the DAV commands and leaves them inactive.
 - **Already enrolled** — For phone-only contacts, [upgrade the connector and owner service](IMPORT.md#upgrade) before connecting the new gateway. The DAV-only installer cannot upgrade those components. When the connector already provides `list_contact_records`, `sudo ./install.sh box --dav-only` can refresh just the DAV tools. Stop any earlier manual worker before switching to managed pairing. Managed pairing state is separate and requires fresh pairing.
+
+To update an existing managed systemd gateway with a current connector, run these commands from the new checkout. This keeps the device pairing and Funnel route intact. The `--stop` command removes the managed configuration and is unnecessary for this upgrade.
+
+```sh
+sudo ./install.sh box --dav-only
+sudo systemctl restart vultimail-dav-managed.service
+sudo vultimail-dav --status
+```
 
 Choose one of these commands, replacing the example username with your DAV login label. The default label for the first device is `pixel`. Add `--no-pair` to defer the QR.
 

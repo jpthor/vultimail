@@ -47,7 +47,7 @@ class Protocol(unittest.TestCase):
 
     def open(self, allow_delete=False):
         app = dav.application(
-            self.call, self.db, ["default"], self.devices, allow_delete
+            self.call, self.db, ["default"], self.devices, allow_delete, background=False
         )
         self.client = httpx.Client(
             transport=httpx.WSGITransport(app=app),
@@ -174,6 +174,168 @@ class Protocol(unittest.TestCase):
         self.assertEqual(r.status_code, 207)
         self.assertIn("/vulti/default/", r.text)
         self.assertIn("/vulti/contacts/", r.text)
+
+    def background_client(self, call):
+        gateway = dav.application(call, self.db, [], self.devices)
+        client = httpx.Client(
+            transport=httpx.WSGITransport(app=gateway),
+            auth=("vulti", "p" * 43),
+            base_url="https://dav.example",
+        )
+        self.addCleanup(client.close)
+        return client
+
+    def test_cold_pixel_discovery_and_bulk_sync(self):
+        import threading
+        import time
+        from xml.etree import ElementTree
+
+        blocked, resume = threading.Event(), threading.Event()
+        self.addCleanup(resume.set)
+        requests = []
+        total = 2969
+        phone = CARD.replace(
+            "VERSION:3.0", "VERSION:4.0\r\nPRODID:-//Test//EN"
+        ).replace("EMAIL:test@example.org", "TEL:tel:+15550100")
+
+        def slow(name, **args):
+            self.assertEqual(name, "list_contact_records")
+            page = args["page"]
+            export = args.get("export", False)
+            requests.append((export, page))
+            if export and page == 38 and requests.count((True, 38)) == 1:
+                raise dav.ContactReadThrottle(1)
+            if export and page == 59:
+                blocked.set()
+                if not resume.wait(10):
+                    raise RuntimeError("Discovery blocked on the export")
+            size = 50 if export else 500
+            start = size * page
+            items = [
+                {
+                    "contact_id": str(n),
+                    "content": (phone if n < 1970 else CARD).replace(
+                        "UID:c1", f"UID:c{n}"
+                    ),
+                }
+                for n in range(start, min(start + size, total))
+            ]
+            return {"items": items, "total": total, "more": start + size < total}
+
+        with patch.object(
+            dav.ContactReadThrottle, "backoff", return_value=0
+        ) as backoff:
+            client = self.background_client(slow)
+            self.assertTrue(blocked.wait(5))
+            backoff.assert_called_once_with(0)
+        path = "/vulti/contacts/"
+        headers = {"Depth": "0", "Content-Type": "application/xml"}
+        props = (
+            '<D:propfind xmlns:D="DAV:" xmlns:S="http://calendarserver.org/ns/">'
+            "<D:prop><D:resourcetype/><D:displayname/><D:sync-token/><D:getetag/>"
+            "<S:getctag/><D:getcontentlength/></D:prop></D:propfind>"
+        )
+        report = (
+            '<D:sync-collection xmlns:D="DAV:"><D:sync-token/>'
+            "<D:sync-level>1</D:sync-level><D:prop><D:getetag/></D:prop></D:sync-collection>"
+        )
+        self.assertEqual(client.request("OPTIONS", path).status_code, 200)
+        for url, depth, body in (("/vulti/", "1", ""), (path, "0", props)):
+            r = client.request(
+                "PROPFIND", url, headers={**headers, "Depth": depth}, content=body
+            )
+            self.assertEqual(r.status_code, 207)
+            self.assertIn("Proton Contacts", r.text)
+            self.assertNotIn("https://vultimail.invalid/sync/", r.text)
+            xml = ElementTree.fromstring(r.content)
+            statuses = [
+                s.findtext("{DAV:}status")
+                for s in xml.iter("{DAV:}propstat")
+                if s.find("{DAV:}prop/{DAV:}sync-token") is not None
+            ]
+            self.assertEqual(statuses, ["HTTP/1.1 503 Service Unavailable"])
+        for verb, url in (
+            ("REPORT", path),
+            ("GET", path),
+            ("PROPFIND", path),
+            ("GET", path + "a.vcf"),
+            ("PUT", path + "a.vcf"),
+        ):
+            r = client.request(verb, url, headers={"Depth": "1"})
+            self.assertEqual(r.status_code, 503)
+            self.assertEqual(r.headers["retry-after"], "30")
+            self.assertNotIn("sync-token", r.text)
+        self.assertEqual(client.get(path, auth=None).status_code, 401)
+        self.assertEqual(requests.count((False, 0)), 1)
+        resume.set()
+        deadline = time.monotonic() + 10
+        while True:
+            r = client.request("REPORT", path, headers=headers, content=report)
+            if r.status_code != 503 or time.monotonic() >= deadline:
+                break
+            time.sleep(0.02)
+        self.assertEqual(r.status_code, 207)
+        xml = ElementTree.fromstring(r.content)
+        self.assertTrue(xml.findtext("{DAV:}sync-token"))
+        self.assertEqual(len(xml.findall("{DAV:}response")), total)
+        hrefs = "".join(
+            f"<D:href>{path}{dav.digest(f'c{n}')}.vcf</D:href>" for n in range(50)
+        )
+        multiget = (
+            '<C:addressbook-multiget xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:carddav">'
+            "<D:prop><D:getetag/><C:address-data/></D:prop>"
+            f"{hrefs}</C:addressbook-multiget>"
+        )
+        r = client.request("REPORT", path, headers=headers, content=multiget)
+        self.assertEqual(r.status_code, 207)
+        self.assertEqual(r.text.count("BEGIN:VCARD"), 50)
+        self.assertEqual(requests.count((True, 38)), 2)
+        self.assertEqual(len(requests), 6 + 60 + 1)
+        self.assertIn("UID:c2968", client.get(path + dav.digest("c2968") + ".vcf").text)
+
+    def test_snapshot_swap_during_refresh(self):
+        import threading
+        import time
+
+        waiting, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        self.data["contact-1"] = CARD
+        path = "/vulti/contacts/"
+        url = path + "phone.vcf"
+        col = dav.Bridge(None, self.call, self.db, []).collections["vulti/contacts"]
+        col.bridge.reserve(col.path, "c1", "phone.vcf")
+        rounds = 0
+
+        def call(name, **args):
+            nonlocal rounds
+            if name == "list_contact_records":
+                rounds += 1
+                if rounds == 2:
+                    waiting.set()
+                    self.assertTrue(release.wait(5))
+            return self.call(name, **args)
+
+        client = self.background_client(call)
+
+        def wait_for_name(name):
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                if "FN:" + name in client.get(url).text:
+                    return
+                time.sleep(0.02)
+            self.fail("Contact snapshot did not update")
+
+        wait_for_name("Test")
+        self.data["contact-1"] = CARD.replace("FN:Test", "FN:Changed")
+        with patch.object(dav.time, "monotonic", return_value=time.monotonic() + 601):
+            self.assertIn("FN:Test", client.get(url).text)
+            self.assertTrue(waiting.wait(2))
+            self.assertEqual(client.put(url, content=CARD).status_code, 503)
+            self.assertIn("FN:Test", client.get(url).text)
+            self.assertEqual(rounds, 2)
+            release.set()
+        wait_for_name("Changed")
+        self.assertEqual(rounds, 2)
 
     def test_contact(self):
         path = "/vulti/contacts/new.vcf"
