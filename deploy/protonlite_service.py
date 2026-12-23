@@ -174,23 +174,29 @@ class Handler(socketserver.StreamRequestHandler):
                 return
             if self.server.timed:
                 signal.alarm(lite.operation_timeout(name, args))
+            inventory = name == "contacts" and args.pop("records", False) is True
             try:
-                if name == "contacts" and args.pop("records", False) is True:
+                if inventory:
                     result = contact_records(reader, **args)
                 else:
                     result = scoped_dispatch(reader, name, args)
             except (Exception, Deadline) as exc:
                 read_throttle = (name in ("contacts", "read_contact", "check_contact_account")
                                  and getattr(exc, "status", None) == 429)
-                if not read_throttle and name not in ("save_contact", "create_contacts"):
+                if not (inventory or read_throttle or name in ("read_contact", "save_contact", "create_contacts")):
                     raise
                 result = contact_failure(exc)
+                if (inventory or name == "read_contact") and isinstance(exc, TimeoutError):
+                    result["contact_error"] = "SocketTimeout"
             finally:
                 if self.server.timed:
                     signal.alarm(0)
             encoded = json.dumps(result).encode()
             if len(encoded) >= lite.LIMIT:
-                raise ValueError()
+                if inventory or name == "read_contact":
+                    encoded = b'{"contact_error":"OversizedReply"}'
+                else:
+                    raise ValueError()
         except (Exception, Deadline):  # noqa: BLE001 - suppress provider details at IPC boundary
             encoded = b"null"
         self.wfile.write(encoded + b"\n")

@@ -252,6 +252,7 @@ class Collection(storage.BaseCollection):
         self.rows = Snapshot()
         self.last_scan = self.last_report = self.last_write = 0
         self.retry_at = 0
+        self.scan_step = ""
         self.scan_error = ""
         self.failed_writes = {}
         self.overflow = False
@@ -346,21 +347,48 @@ class Collection(storage.BaseCollection):
         item.href = href
         return item, handle, tag
 
+    def scan_wait(self, error, wait):
+        with self.bridge.lock:
+            self.scan_error = error.category
+            self.retry_at = int(time.time()) + wait
+            self.bridge.save_health()
+        report_failure(self.kind, "refresh", error, wait)
+        time.sleep(wait)
+        with self.bridge.lock:
+            self.scan_error = ""
+            self.retry_at = 0
+            self.bridge.save_health()
+
+    def scan_read(self, name, **args):
+        # Only the background inventory uses this path. Keep the generator's
+        # accepted pages in memory while retrying this exact read, never a write.
+        step = "individual"
+        if name == "list_contact_records":
+            stage = "export" if args.get("export") else "index"
+            step = f"{stage} page {args['page'] + 1}"
+        if self.background and step != self.scan_step:
+            with self.bridge.lock:
+                self.scan_step = step
+                self.bridge.save_health()
+        for attempt in range(6):
+            try:
+                return self.call(name, **args)
+            except (ContactReadThrottle, TimeoutError, ConnectorFailure, DAVFailure) as exc:
+                error = dav_error(exc)
+                if attempt == 5 or not error.retry:
+                    raise
+                if isinstance(exc, ContactReadThrottle):
+                    wait = exc.backoff(attempt)
+                else:
+                    wait = min(300, error.retry * 2 ** attempt)
+                self.scan_wait(error, wait)
+
     def load_rows(self, names=None):
         rows = Snapshot()
         if self.kind == "contact":
-            def read(name, **args):
-                attempt = 0
-                while True:
-                    try:
-                        return self.call(name, **args)
-                    except ContactReadThrottle as exc:
-                        time.sleep(exc.backoff(attempt))
-                        attempt += 1
-
             records = (
                 self.record(h, c, href=None, names=names)
-                for h, c in contact_inventory(read, previous=self.rows.source_cache, cache=rows.source_cache)
+                for h, c in contact_inventory(self.scan_read, previous=self.rows.source_cache, cache=rows.source_cache)
             )
         else:
             records = (self.read(handle, names=names) for handle in self.handles())
@@ -375,6 +403,7 @@ class Collection(storage.BaseCollection):
         self.ready = True
         self.loading = False
         self.last_scan = int(time.time())
+        self.scan_step = ""
         self.scan_error = ""
         self.retry_at = 0
         self.bridge.save_health()
@@ -419,6 +448,7 @@ class Collection(storage.BaseCollection):
             "scan": self.last_scan,
             "report": self.last_report,
             "write": self.last_write,
+            "step": self.scan_step,
             "error": self.scan_error,
             "retry": self.retry_at,
             "blocked": sum(self.rows.blocked.values()),
@@ -457,13 +487,7 @@ class Collection(storage.BaseCollection):
                     # No writes to an expired collection until a complete scan.
                     # One loader per collection, no storage/relay lock during backoff.
                     error = dav_error(exc)
-                    wait = max(delay, error.retry)
-                    with self.bridge.lock:
-                        self.scan_error = error.category
-                        self.retry_at = int(time.time()) + wait
-                        self.bridge.save_health()
-                    report_failure(self.kind, "refresh", error, wait)
-                    time.sleep(wait)
+                    self.scan_wait(error, max(delay, error.retry))
                     delay = min(600, delay * 2)
             with self.bridge.lock:
                 self.publish(rows)
@@ -893,6 +917,8 @@ def dav_error(exc):
             return DAVFailure(403, "permission")
         if "Timeout" in detail or "Deadline" in detail:
             return DAVFailure(503, "timeout", 30)
+    if isinstance(exc, ConnectorFailure):
+        return DAVFailure(503, "connector", 30)
     if isinstance(exc, TimeoutError):
         return DAVFailure(503, "timeout", 30)
     return DAVFailure(503, "unconfirmed", 30)
@@ -1174,6 +1200,19 @@ async def checked(
                 )
                 if match and int(match[1]) <= 300:
                     raise ContactReadThrottle(int(match[1]))
+                failed = re.search(
+                    r"Contact read failed \((http-[45][0-9]{2}|timeout|connection|"
+                    r"missing-reply|oversized-reply|provider)\)\.",
+                    getattr(block, "text", ""),
+                )
+                if failed:
+                    reason = failed[1]
+                    if reason == "http-429":
+                        raise ContactReadThrottle(60)
+                    transient = reason.startswith("http-5") or reason in (
+                        "timeout", "connection", "missing-reply", "http-408", "provider"
+                    )
+                    raise DAVFailure(503, reason, 30 if transient else 0)
         if response.isError and name in ("save_contact", "create_contacts"):
             for block in response.content:
                 match = re.search(
@@ -1256,7 +1295,7 @@ def relay_call(invoke, loop):
             future = asyncio.run_coroutine_threadsafe(invoke(name, kwargs), loop)
             try:
                 return future.result(timeout=140 if kwargs.get("export") else 60)
-            except (ContactReadThrottle, ContactWriteFailure):
+            except (ContactReadThrottle, ContactWriteFailure, DAVFailure):
                 raise
             except TimeoutError:
                 future.cancel()
@@ -1333,8 +1372,12 @@ def health_report(state, instance):
             f"  Last scan {utc(row['scan'])}   REPORT {utc(row['report'])}   "
             f"write {utc(row['write'])}"
         )
+        if row.get("step"):
+            if not re.fullmatch(r"individual|(?:index|export) page [0-9]{1,5}", row["step"]):
+                raise ValueError("Invalid scan step")
+            lines.append(f"  Reading {row['step']}")
         if row["error"]:
-            if not re.fullmatch("[a-z-]{1,30}", row["error"]):
+            if not re.fullmatch("[a-z-]{1,30}|http-[45][0-9]{2}", row["error"]):
                 raise ValueError("Invalid category")
             lines.append(f"  Scan error {row['error']}   next retry {utc(row['retry'])}")
         for key in row["conflicts"]:

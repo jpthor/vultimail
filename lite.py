@@ -61,6 +61,12 @@ def operation_timeout(operation, args):
     return 40
 
 
+def contact_diagnostics(operation, args):
+    return operation in ("read_contact", "save_contact", "create_contacts") or (
+        operation == "contacts" and args.get("records") is True
+    )
+
+
 def call(cfg, operation, **args):
     validate(cfg)
     data = json.dumps([cfg["token"], operation, args]).encode()
@@ -83,7 +89,7 @@ def call(cfg, operation, **args):
     if not line.endswith(b"\n") or len(line) > LIMIT:
         raise ValueError()
     result = json.loads(line)
-    if result is None and operation in ("save_contact", "create_contacts"):
+    if result is None and contact_diagnostics(operation, args):
         return {"contact_error": "MissingReply"}
     if not isinstance(result, dict):
         raise ValueError()  # noqa: TRY004 - protocol rejection
@@ -104,6 +110,6 @@ class ProtonLite:
         try:
             return call(self.cfg, operation, **args)
         except TimeoutError:
-            if operation not in ("save_contact", "create_contacts"):
+            if not contact_diagnostics(operation, args):
                 raise
             return {"contact_error": "SocketTimeout"}
