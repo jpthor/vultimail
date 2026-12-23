@@ -175,6 +175,26 @@ class Protocol(unittest.TestCase):
         self.assertIn("/vulti/default/", r.text)
         self.assertIn("/vulti/contacts/", r.text)
 
+    def test_update_confirmed_pixel_without_changing_password(self):
+        devices = dav.Devices(self.devices.state, managed=True)
+        user = "owner@example.org"
+        ticket = devices.enroll("pixel", user, "https://dav.example")
+        scopes = ["default", "calendar-2"]
+        with self.assertRaises(ValueError):
+            devices.set_calendars("pixel", user, scopes)
+        password = devices.match(ticket)["basicAuth"]["password"]
+        with self.assertRaises(ValueError):
+            devices.set_calendars("pixel", user, scopes)
+        self.assertEqual(devices.match(password, user), {"contacts"})
+        with self.assertRaises(ValueError):
+            devices.set_calendars("pixel", "other", scopes)
+        devices.set_calendars("pixel", user, scopes)
+        self.assertEqual(devices.match(password, user), {"contacts", *scopes})
+        self.assertFalse(devices.match(ticket))
+        devices.set_calendars("pixel", user, [])
+        self.assertEqual(devices.match(password, user), {"contacts"})
+        self.assertEqual(devices.match("p" * 43, "vulti"), {"contacts"})
+
     def test_managed_calendar_profiles(self):
         import xml.etree.ElementTree as ET
 

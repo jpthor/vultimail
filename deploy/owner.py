@@ -479,12 +479,170 @@ def main():
         owner_action()
 
 
+def calendar_selection(policy, rows, numbers):
+    """Keep surviving secondary aliases stable and never recycle a removed slot."""
+    if (
+        not numbers
+        or len(set(numbers)) != len(numbers)
+        or any(not 1 <= n <= len(rows) for n in numbers)
+    ):
+        raise SystemExit("Select distinct calendar numbers from the list.")
+    chosen = [rows[n - 1]["id"] for n in numbers]
+    previous = policy.get("calendars", {})
+    reverse = {value: key for key, value in previous.items()}
+    next_alias = max(
+        [
+            1,
+            policy.get("calendar_high_water", 1),
+            *(int(key.removeprefix("calendar-")) for key in previous),
+        ]
+    )
+    aliases = {}
+    for value in chosen[1:]:
+        alias = reverse.get(value)
+        if not alias:
+            next_alias += 1
+            alias = f"calendar-{next_alias}"
+        aliases[alias] = value
+    return dict(
+        policy, calendar_id=chosen[0], calendars=aliases, calendar_high_water=next_alias
+    )
+
+
+def calendar_inventory(policy):
+    # The existing adapter owns the session lock. Release it briefly to read
+    # calendar metadata, then bring it back before the owner reviews anything.
+    stop_lite()
+    try:
+        data = json.loads(
+            subprocess.check_output(
+                [
+                    str(BASE / "lite-venv/bin/python"),
+                    "-I",
+                    "-B",
+                    str(BASE / "protonlite_service.py"),
+                    "--calendar-inventory",
+                ],
+                cwd=STATE,
+                timeout=90,
+            )
+        )
+    finally:
+        start(names=("protonlite",))
+    if data.get("user_id") != policy["user_id"]:
+        raise SystemExit("Different Proton account. No calendar changes made.")
+    rows = data["calendars"]
+    ids = [row["id"] for row in rows]
+    if (
+        not ids
+        or len(set(ids)) != len(ids)
+        or not all(isinstance(v, str) and v for v in ids)
+    ):
+        raise SystemExit("Missing or ambiguous calendar inventory.")
+    return rows
+
+
+def check_calendar_service(local, expected):
+    for attempt in range(60):
+        try:
+            result = lite.call(local, "list_calendars")
+            break
+        except (FileNotFoundError, ConnectionRefusedError):
+            if attempt == 59:
+                raise
+            time.sleep(0.25)
+    if result.get("connected") is not True or set(result["calendars"]) != {
+        "default",
+        *expected,
+    }:
+        raise ValueError("Calendar list did not match")
+    if lite.call(local, "probe", service="calendar").get("ok") is not True:
+        raise ValueError("Calendar probe failed")
+
+
+def refresh_calendars():
+    path = STATE / "protonlite.json"
+    original = path.read_text()
+    policy = json.loads(original)
+    local = {k: policy[k] for k in lite.LOCAL_KEYS if k in policy}
+    lite.validate(local)
+    if (
+        local["uid"] != os.getuid()
+        or not policy.get("user_id")
+        or not policy.get("calendar_id")
+        or "calendar" not in local["services"]
+        or "event_edit" not in local.get("grants", [])
+    ):
+        raise SystemExit("Requires existing owner enrollment with read-write Calendar.")
+    print("Pause sync and finish any active writes. This briefly restarts ProtonLite.")
+    print(
+        "Calendar permissions apply to all connected clients. Stop any CalDAV sync first."
+    )
+    if input("Read available calendars? [y/N] ") != "y":
+        return
+    rows = calendar_inventory(policy)
+    by_id = {row["id"]: row for row in rows}
+    current = {"default": policy["calendar_id"], **policy.get("calendars", {})}
+
+    def describe(value):
+        row = by_id.get(value)
+        if row is None:
+            return "(unavailable)"
+        return f"{ascii(row['name'])}  owner {ascii(row.get('owner') or 'unknown')}  ID prefix {ascii(value[:12])}"
+
+    for i, row in enumerate(rows, 1):
+        print(i, describe(row["id"]))
+    print(
+        "Enter the complete selection, default first. Omitted calendars lose connector access."
+    )
+    raw = input("Calendar numbers separated by spaces, or Enter to cancel: ").strip()
+    if not raw:
+        return
+    try:
+        numbers = [int(v) for v in raw.split()]
+    except ValueError:
+        raise SystemExit("Use calendar numbers only. No changes made.") from None
+    updated = calendar_selection(policy, rows, numbers)
+    proposed = {"default": updated["calendar_id"], **updated["calendars"]}
+    for label, mapping in (("Current", current), ("Proposed", proposed)):
+        print(label)
+        for alias, value in mapping.items():
+            print(" ", alias, describe(value))
+    if proposed == current:
+        check_calendar_service(local, updated["calendars"])
+        print("Already selected. No changes made.")
+        return
+    if (
+        input("Replace the connector calendar selection? Type APPLY to confirm: ")
+        != "APPLY"
+    ):
+        return
+    if path.read_text() != original:
+        raise SystemExit("Configuration changed. No changes made.")
+    stop_lite()
+    try:
+        save(path, json.dumps(updated))
+        start(names=("protonlite",))
+        check_calendar_service(local, updated["calendars"])
+    except BaseException:
+        stop_lite()
+        save(path, original)
+        start(names=("protonlite",))
+        raise SystemExit(
+            "Calendar refresh failed. Previous policy restored. Verify connector status."
+        ) from None
+    print("Calendar selection verified. Reconnect clients and refresh DAV discovery.")
+
+
 def owner_action():
     private = all(os.isatty(fd) for fd in (0, 1, 2))
     if sys.argv[1:] in (["--approve-headless","--service-key"], ["--approve-headless","--unlocked-key"],
                         ["--approve-headless","--simplelogin"]):
         import enrollment
         enrollment.arm(headless=sys.argv[2])
+        return
+    if private and sys.argv[1:] == ["--refresh-calendars"]:
+        refresh_calendars()
         return
     if private and sys.argv[1:] == ["--disarm-agent"]:
         import enrollment
@@ -527,7 +685,7 @@ def owner_action():
         save(STATE / "protonlite.json", json.dumps(policy))
         print("SimpleLogin configured. Reconnect MCP clients.")
     else:
-        raise SystemExit("Run vultimail-setup [--arm-agent|--disarm-agent|--start|--simplelogin|--read-only|--reset] in a private terminal.")
+        raise SystemExit("Run vultimail-setup [--arm-agent|--disarm-agent|--start|--simplelogin|--refresh-calendars|--read-only|--reset] in a private terminal.")
 
 
 if __name__ == "__main__":

@@ -163,6 +163,19 @@ def enroll():
     print(json.dumps(provider.identity(client, calendars=calendars)), flush=True)
 
 
+def calendar_inventory(client):
+    """Owner terminal only. No event contents or credentials in the result."""
+    rows = []
+    for cal in client.list_calendars():
+        owner = cal.get("Owner")
+        if isinstance(owner, dict):
+            owner = owner.get("Email")
+        if not isinstance(owner, str) or "@" not in owner:
+            owner = None
+        rows.append({"id": cal["ID"], "name": cal.get("Name") or "(unnamed)", "owner": owner})
+    return {"user_id": provider.account_id(client), "calendars": rows}
+
+
 def main():
     os.umask(0o077)
     logging.disable(logging.CRITICAL)
@@ -176,6 +189,9 @@ def main():
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if sys.argv[1:] == ["--enroll"]:
             enroll()
+            return
+        if sys.argv[1:] == ["--calendar-inventory"]:
+            print(json.dumps(calendar_inventory(provider.open_client(session_path()))))
             return
         if sys.argv[1:] in (["--calendars"], ["--identity"]):
             client = provider.open_client(session_path())

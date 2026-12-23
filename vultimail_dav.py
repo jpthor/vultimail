@@ -582,6 +582,40 @@ class Devices:
             json.dump(record, f)
         return secret
 
+    def set_calendars(self, label, username, aliases):
+        """Update only a completed managed pairing. No password or ticket is issued."""
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,48}", label):
+            raise ValueError("Invalid label")
+        path = self.state / (label + ".device")
+        with path.open("r") as current:
+            fcntl.flock(current, fcntl.LOCK_EX)
+            raw = current.read().strip()
+            record = (
+                {"user": PRINCIPAL, "key": raw}
+                if re.fullmatch("[0-9a-f]{64}", raw)
+                else json.loads(raw)
+            )
+            if (
+                record.get("user") != username
+                or "ticket" in record
+                or "expires" in record
+                or not re.fullmatch("[0-9a-f]{64}", record.get("key", ""))
+            ):
+                raise ValueError("No confirmed pairing for this username")
+            record.pop("aliases", None)
+            record.pop("calendar", None)
+            if aliases:
+                record.update(calendar=True, aliases=list(aliases))
+            tmp = self.state / (".device-" + secrets.token_hex(16))
+            try:
+                with tmp.open("x") as pending:
+                    json.dump(record, pending)
+                    pending.flush()
+                    os.fsync(pending.fileno())
+                os.replace(tmp, path)
+            finally:
+                tmp.unlink(missing_ok=True)
+
     def match(self, secret, user=None):
         if not re.fullmatch(r"[A-Za-z0-9_-]{43}", secret):
             return None
@@ -1002,6 +1036,7 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--pair")
     mode.add_argument("--revoke")
+    mode.add_argument("--set-device-calendars", help=argparse.SUPPRESS)
     mode.add_argument(
         "--setup-qr", action="store_true", help="Print a password-free camera QR"
     )
@@ -1039,6 +1074,17 @@ def main():
         or state.stat().st_mode & 0o077
     ):
         parser.error("Use a private state directory (0700)")
+    if args.set_device_calendars is not None:
+        if not (profiles or args.contacts_only or args.calendar):
+            parser.error("Choose device scope explicitly")
+        try:
+            Devices(state, managed=True).set_calendars(
+                args.set_device_calendars, args.username, profiles or args.calendar or ()
+            )
+        except (OSError, ValueError, TypeError, AttributeError):
+            parser.error("Check the device label, username and completed pairing.")
+        print("Existing device access updated. Refresh DAV collections.")
+        return
     label = args.pair if args.pair is not None else args.revoke
     if label is not None:
         if not re.fullmatch("[A-Za-z0-9_-]{1,48}", label):

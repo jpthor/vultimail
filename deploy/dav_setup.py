@@ -499,6 +499,16 @@ def main():
         "--disable-calendar", action="store_true", help="Return to CardDAV only"
     )
     actions.add_argument("--revoke")
+    actions.add_argument(
+        "--device-calendars",
+        metavar="LABEL",
+        help="Grant the currently served calendars to an existing paired device",
+    )
+    actions.add_argument(
+        "--device-contacts-only",
+        metavar="LABEL",
+        help="Remove calendar access from an existing paired device",
+    )
     parser.add_argument(
         "--calendar-profile",
         action="append",
@@ -523,6 +533,13 @@ def main():
     parser.add_argument("--url")
     parser.add_argument("--username")
     args = parser.parse_args()
+    device = (
+        args.device_calendars
+        if args.device_calendars is not None
+        else args.device_contacts_only
+    )
+    if device is not None and (not device or args.pair is not None):
+        parser.error("Choose one DAV operation and a device label")
     if args.calendar_profile and not args.enable_calendar:
         parser.error("--calendar-profile requires --enable-calendar")
     if args.password and not args.pair:
@@ -541,12 +558,17 @@ def main():
                 args.revoke,
                 args.enable_calendar,
                 args.disable_calendar,
+                device,
             )
         ):
             parser.error("Choose one DAV operation")
     elif args.pair and args.no_pair:
         parser.error("Choose --pair or --no-pair")
-    label = args.pair if args.pair is not None else args.revoke
+    label = (
+        device
+        if device is not None
+        else (args.pair if args.pair is not None else args.revoke)
+    )
     if label is not None and not re.fullmatch(r"[A-Za-z0-9_-]{1,48}", label):
         parser.error("Invalid device label")
     if args.pair or (args.setup and not args.no_pair):
@@ -597,7 +619,19 @@ def main():
                 ready(cfg, True)
                 print(services(cfg), "ready at", cfg["url"])
                 return
-        if args.revoke:
+        if device:
+            if args.device_calendars:
+                require(cfg.get("calendar"), "Enable Calendar first.")
+                ready(cfg, True)
+            flags = worker_flags(cfg) if args.device_calendars else ["--contacts-only"]
+            cmd = [
+                "--set-device-calendars",
+                device,
+                "--username",
+                cfg["username"],
+                *flags,
+            ]
+        elif args.revoke:
             cmd = ["--revoke", args.revoke]
         else:
             require(sys.stdout.isatty(), "Use a private terminal for pairing.")

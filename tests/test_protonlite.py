@@ -131,6 +131,19 @@ class Pilot(unittest.TestCase):
         self.assertIn("reviewed", self.client.save_draft.call_args.kwargs["body"])
         self.assertEqual(self.client.save_draft.call_args.kwargs["attachments"], [])
 
+    def test_owner_inventory_only_returns_calendar_metadata(self):
+        self.client.list_calendars.return_value = [
+            {"ID": "old", "Name": "Archive", "Owner": {"Email": "a@example.org"}, "Members": ["private"]},
+            {"ID": "shared", "Name": "Team", "Owner": "owner@example.org"},
+            {"ID": "new", "Name": "Mine"},
+        ]
+        with patch.object(service.provider, "account_id", return_value="account"):
+            data = service.calendar_inventory(self.client)
+        self.assertEqual(data["user_id"], "account")
+        self.assertEqual([c["owner"] for c in data["calendars"]], ["a@example.org", "owner@example.org", None])
+        self.assertNotIn("Members", data["calendars"][0])
+        self.client.list_events.assert_not_called()
+
     def test_body_search_and_calendar_scopes(self):
         self.expanded()
         row = self.client.list_messages.return_value[0]

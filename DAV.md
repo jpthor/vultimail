@@ -42,7 +42,7 @@ To return to contacts only, run `sudo vultimail-dav --disable-calendar`. Dual cr
 
 ### Multiple calendars with names and colours
 
-The managed gateway serves one enrollment. Share a second calendar with that account in Proton and accept the invitation. Edit permission is required for writes. Proton sharing alone does not add the calendar to an existing enrollment. After checking capabilities and tool discovery, use `list_calendars` to confirm the selected aliases. Verify their ownership from the enrollment selection with the owner. The alias list alone cannot identify a calendar by name. The first selected calendar is `default`. Never assume the next is `calendar-2`. If missing, stop for [owner enrollment review](PROTONLITE.md). New enrollment changes the gateway identity and requires fresh pairings.
+The managed gateway serves one enrollment. Share a second calendar with that account in Proton and accept the invitation. Edit permission is required for writes. Proton sharing alone does not add the calendar to an existing enrollment. After checking capabilities and tool discovery, use `list_calendars` to confirm the selected aliases. Verify their ownership from the enrollment selection with the owner. The alias list alone cannot identify a calendar by name. The first selected calendar is `default`. Never assume the next is `calendar-2`. If a calendar is missing, use [owner calendar refresh](PROTONLITE.md#refresh-calendar-selection-without-resetting) to update the selection while retaining the existing gateway identity.
 
 From a running managed gateway, after the DAV-only install above, use one command in place of the plain enable command. These are example aliases and labels.
 
@@ -55,7 +55,11 @@ sudo vultimail-dav --status
 
 Each profile takes an enrolled alias, six hexadecimal RGB digits and a display name. Supply the full set including `default`. Startup checks the selected aliases and probes each with a read before serving. Status prints the configured mapping. Check the names, colours and event ownership on each client before writing. Each calendar has its own collection URL under `/vulti/ALIAS/`. CalDAV advertises the name and Apple calendar-color property with full opacity. Client overrides can take precedence. This changes no Proton metadata.
 
-Pair using the private commands above after configuring the calendars. New `--with-calendar` credentials grant Contacts plus the configured aliases. Earlier managed credentials retain their original scope. A device paired for the default alone needs a fresh credential for additional calendars. Refresh collection discovery after changing a name or colour. Avoid enabling duplicate contacts or calendars on older accounts.
+Pair using the private commands above after configuring the calendars. New `--with-calendar` credentials grant Contacts plus the configured aliases. Earlier managed credentials retain their original aliases. A change to the underlying default affects every grant for that alias.
+
+To extend a confirmed pairing to all currently configured calendars, verify the label and profiles, then run `sudo vultimail-dav --device-calendars pixel` as administrator. The device keeps its username, password and Contacts access. Pending QR tickets are ineligible. To remove calendar access while retaining Contacts, run `sudo vultimail-dav --device-contacts-only pixel`. Other devices are unaffected.
+
+On DAVx⁵ allow Calendar access, open the existing account, refresh the CalDAV collections and select the desired calendars. Refresh collection discovery after changing a name or colour. Avoid enabling duplicate contacts or calendars on older accounts.
 
 Running `--enable-calendar` without profiles retains the configured set. To serve only the default again, supply just its profile. Disabling Calendar clears the profiles and preserves device grants. Revoke obsolete devices before enabling their aliases again.
 

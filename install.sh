@@ -2,12 +2,14 @@
 set -euo pipefail
 args=()
 dav_only=no
+calendar_refresh=no
 owner=
 while (( $# )); do
   arg=$1
   shift
   case "$arg" in
     --dav-only) dav_only=yes ;;
+    --calendar-refresh) calendar_refresh=yes ;;
     --owner)
       [[ -z $owner && -n ${1:-} ]] || { echo 'Specify --owner OWNER_LINUX_USER once.' >&2; exit 1; }
       owner=$1
@@ -21,6 +23,7 @@ set -- "${args[@]}"
 if [[ $# -gt 1 || ${1:-} == --help ]]; then
   echo 'Usage: sudo ./install.sh [BOT_LINUX_USER] [--owner OWNER_LINUX_USER]'
   echo 'Existing connector: sudo ./install.sh BOT_LINUX_USER --dav-only'
+  echo 'Current ProtonLite owner and DAV commands: sudo ./install.sh BOT_LINUX_USER --calendar-refresh'
   echo 'Use --owner to delegate native setup and reset to a separate trusted login account.'
   [[ $# -le 1 ]] || exit 1
   exit 0
@@ -39,14 +42,25 @@ install_dav_tools() {
   install -m 0644 vultimail_dav.py vultimail_import.py requirements-dav.txt deploy/{dav_setup.py,install-tailscale.sh,vultimail-dav-managed.service} "$base/"
   install -m 0755 deploy/vultimail-{dav,setup} /usr/local/bin/
   id -u "$bot" > "$base/dav-bot"
+  if [[ $calendar_refresh == yes ]]; then
+    echo 'Existing owner only: vultimail-setup --refresh-calendars'
+    return
+  fi
   echo 'After Contacts enrollment: sudo vultimail-setup --dav --funnel (public) or --dav --private --url https://YOUR_HOST'
 }
-if [[ $dav_only == yes ]]; then
+if [[ $dav_only == yes || $calendar_refresh == yes ]]; then
   base=/opt/vultimail
   [[ -z $owner && -x /usr/local/bin/vultimail-mcp && -f $base/owner.py ]] &&
     vultimail_bot_user_ok "$bot" && [[ " $(id -Gn "$bot") " == *" vultimail-clients "* ]] ||
     { echo 'Specify an existing VultiMail bot without --owner.' >&2; exit 1; }
   cd -- "$root"
+  if [[ $calendar_refresh == yes ]]; then
+    [[ $dav_only == no && -f $base/dav-bot && $(cat "$base/dav-bot") == "$(id -u "$bot")" &&
+       -x $base/lite-venv/bin/python && -f $base/protonlite_service.py ]] ||
+      { echo 'Specify the installed bot and --calendar-refresh only.' >&2; exit 1; }
+    "$base/lite-venv/bin/python" -I -B -c 'import protonlite, sys; sys.exit(protonlite.__version__ != "0.4.0+jpthor.12")'
+    install -m 0644 deploy/{owner,protonlite_service}.py "$base/"
+  fi
   install_dav_tools
   exit 0
 fi

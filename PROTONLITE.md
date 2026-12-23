@@ -18,7 +18,7 @@ For an installer running as the bot with a separate, non-admin login owner, foll
 3. Select calendar numbers (first is `default`, others are `calendar-N`), the account's contacts, a Drive folder including descendants and sending addresses by number. Enter shared destinations as `alias=path` for existing dedicated shared folders outside that tree. Press Enter to finish. SimpleLogin uses its own API authorization. It can also be configured later with `vultimail-setup --simplelogin`.
 4. The wizard checks the selected services, saves the approved permissions and restarts the listener. Follow the [bot check](CONNECTOR.md#check-and-connect-the-bot). Run `vultimail-status` as the bot. Configure `/usr/local/bin/vultimail-mcp` without arguments or credentials. Discover tools and inspect `capabilities(check_services=true)`. These checks do not exercise writes.
 
-Use `vultimail-setup --reset` before changing grants. Never exchange account handles or switch providers on failure.
+For changes to the calendar list under an existing read-write grant, use [calendar refresh](#refresh-calendar-selection-without-resetting). Use `vultimail-setup --reset` before changing grants. Never exchange account handles or switch providers on failure.
 
 ## Read-write smoke test
 
@@ -39,6 +39,19 @@ The fully enabled native registry includes every original MCP tool name. Inputs 
 Mail copy adds a label to the same message. Plain-text forwards reject bodies over 12,000 characters. EML reconstruction does not preserve original transport headers. The iCalendar editor preserves existing series and supports text edits. Use typed operations for timing and RSVP. Complex new components or ambiguous edits may be refused. Directory copies are bounded to 100 descendants. File transfers are limited to 5 MiB each. Replacing a file moves the old link into Versions and uploads a new link. Inspect both locations if the operation fails. The service has a 40-second operation deadline.
 
 The encrypted session is stored under `~/.config/vultimail/protonlite-session.FINGERPRINT.gpg`. Protect backups and the owner's GPG keyring. The SDK depends on a prerelease PGPy13 library. The worker receives a local token and grants. The owner process independently checks authorization.
+
+## Refresh calendar selection without resetting
+
+For an active read-write ProtonLite Calendar enrollment, use this procedure after sharing a new calendar or replacing a default. Sharing and the enrollment wildcard do not update the saved selection automatically. This replaces the selected calendar list for all connector clients. It preserves the enrollment token, existing permissions for other services, sessions and managed DAV device passwords.
+
+1. Finish writes and pause phone sync. Disconnect other MCP clients. On an existing installation using the bundled 0.4.0+jpthor.12 SDK, the administrator runs `sudo ./install.sh box --calendar-refresh` from the updated checkout. Substitute the existing bot username. This updates the owner and DAV commands without changing the installed connector configuration or delegation.
+2. Check `sudo vultimail-dav --status` if using managed DAV. If CalDAV is already enabled, record the current profiles and run `sudo vultimail-dav --disable-calendar` before changing the mapping. For contacts only, leave the gateway running. Existing grants to `default` follow the replacement calendar when re-enabled. Restrict devices that should not follow it with `sudo vultimail-dav --device-contacts-only LABEL`. Stop unmanaged calendar workers before changing the mapping.
+3. **The existing login owner** runs `vultimail-setup --refresh-calendars` without sudo in a private interactive terminal. This works for previously headless enrollment too. No agent or new password is needed. Allow the inventory check. The ProtonLite adapter briefly restarts for discovery and again when applying changes. SimpleLogin is untouched. Other active clients can lose temporary handles.
+4. Review calendar names, owner addresses when supplied by Proton, and calendar ID prefixes. Compare the prefix with the final component of the calendar settings URL if names collide. Enter the **complete** set of numbers separated by spaces, preferred default first. Exclude old or archived calendars. Inspect the current and proposed mappings. Only type `APPLY` when correct. Empty input cancels. The command keeps secondary aliases for retained calendars and prints the new mapping. The client only needs the approved alias mapping, never the inventory, configuration or session files.
+5. The owner command verifies the calendar list and probes each selected calendar. A failed activation attempts to restore the original policy. On failure stop, check the owner service and keep calendar sync paused. On success reconnect MCP, repeat the [connector check](CONNECTOR.md#check-and-connect-the-bot), check capabilities with service checks and verify `list_calendars` against the approved aliases.
+6. Follow [managed calendar profiles](DAV.md#multiple-calendars-with-names-and-colours) using the verified mapping. Restart the DAV worker even if only the default changed, because adapter restarts invalidate cached handles. If staying contacts-only, run `sudo vultimail-dav --disable-calendar` to restart that worker. Resume sync after status checks pass.
+
+Changing the selection does not rename, move, share or delete any Proton data. If you need to undo the selection, repeat the owner command with the previous calendars and check the resulting aliases before restarting clients.
 
 ## Restart and reset
 

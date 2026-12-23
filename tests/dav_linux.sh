@@ -14,7 +14,10 @@ cat >"$cfg" <<'JSON'
 JSON
 chmod 600 "$cfg"
 before=$(sha256sum "$cfg")
-./install.sh box --dav-only
+./install.sh box --calendar-refresh
+vultimail-dav --help | grep -q -- '--device-calendars'
+cmp deploy/owner.py "$base/owner.py"
+cmp deploy/protonlite_service.py "$base/protonlite_service.py"
 [[ $(sha256sum "$cfg") == "$before" ]]
 # Install the isolated DAV environment and exercise both managed transports
 # with the real unprivileged worker, replacing only the relay in the CI copy.
@@ -51,8 +54,8 @@ sys.path.insert(0,"/opt/vultimail")
 import dav_setup as d
 import base64,http.client,subprocess,uuid
 
-def pair(cfg,calendar):
-    argv,opts=d.worker(cfg,*d.pair_command(cfg,uuid.uuid4().hex,True,calendar))
+def pair(cfg,calendar,label=None):
+    argv,opts=d.worker(cfg,*d.pair_command(cfg,label or uuid.uuid4().hex,True,calendar))
     return subprocess.check_output(argv,**opts).strip()
 
 def discover(password,calendar,shared=False):
@@ -72,7 +75,8 @@ d.RUNTIME.mkdir(mode=0o700,exist_ok=True)
 for funnel in (False,True):
     cfg=dict(account=d.account(), uid=d.bot().pw_uid, username="test", funnel=funnel, url="https://test.invalid")
     if not funnel:
-        old=pair(cfg,False)
+        label=uuid.uuid4().hex
+        old=pair(cfg,False,label)
         cfg["calendar"]=True
         original=pair(cfg,True)
         cfg["profiles"]=d.calendar_profiles([["default","273EB2","Primary"],["calendar-7","8080FF","Shared calendar"]])
@@ -83,6 +87,16 @@ for funnel in (False,True):
         assert d.probe(unix=funnel,path="/.well-known/carddav")
         if not funnel:
             discover(old,False)
+            # Only bypass external HTTPS checks on this disposable local fixture.
+            real_ready=d.ready
+            d.ready=lambda *a: None
+            sys.argv=["vultimail-dav","--device-calendars",label]
+            d.main()
+            discover(old,True,True)
+            sys.argv=["vultimail-dav","--device-contacts-only",label]
+            d.main()
+            discover(old,False)
+            d.ready=real_ready
             discover(original,True)
             discover(pair(cfg,True),True,True)
     finally:

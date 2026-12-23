@@ -9,6 +9,10 @@ This optional source supports [Vulti v0.1.25 secret keys](https://github.com/vul
 - The administrator approves one profile for a 15-minute activation window. After activation, access persists for **all members of vultimail-clients**. The profile hashes and Linux peer UIDs must match before the connector starts Vulti.
 - Use this mode only if you trust the bot account with these credentials. The local credential process under `box` receives plaintext values from Vulti and sends them over the connected Unix socket to the owner process. The command reports status only. This does not protect secrets against other software controlling either account or unrestricted sudo. Use an independent owner-side source when the bot account must never receive secrets.
 
+## Existing calendar enrollment
+
+A wildcard selects calendars present at enrollment. To add a later share or change the selected default, use the [private owner refresh](PROTONLITE.md#refresh-calendar-selection-without-resetting). The bot cannot change its own scope.
+
 ## Add SimpleLogin to an existing installation
 
 Use this when ProtonLite already has read-write grants and the bot has a paired Vulti agent. This operation uses only the SimpleLogin record. It keeps the existing Proton login, GPG key, service grants and owner enrollment profile. It refuses metadata-only accounts and existing SimpleLogin credentials. For credential replacement use the owner's interactive `vultimail-setup --simplelogin` instead.
