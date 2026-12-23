@@ -490,15 +490,16 @@ class Protocol(unittest.TestCase):
             ("Contact write unconfirmed (ContactConflict).", 412, None),
             ("Contact write unconfirmed (APIError, HTTP 409).", 409, None),
             ("Contact write unconfirmed (ValueError).", 422, None),
+            ("Contact write unconfirmed (ContactValidation).", 422, None),
             ("Contact write unconfirmed (SocketTimeout).", 503, "30"),
             ("unexpected private content", 503, "30"),
         ]:
             with self.subTest(code=code):
                 self.data = {"event-1": EVENT}
 
-                def fault(name, **args):
+                def fault(name, failure=message, **args):
                     if name == "save_contact":
-                        raise dav.ContactWriteFailure(message)
+                        raise dav.ContactWriteFailure(failure)
                     return self.call(name, **args)
 
                 app = dav.application(

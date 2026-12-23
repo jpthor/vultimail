@@ -483,6 +483,21 @@ class Pilot(unittest.TestCase):
         self.assertNotIn("private", str(caught.exception))
         self.client.save_vcard.assert_called_once()
 
+    def test_contact_validation_redaction(self):
+        self.expanded()
+        error = type("ProtonError", (Exception,), {})
+        for reason, category in (
+            ("Expected vCard with UID, version and name.", "ContactValidation"),
+            ("Nested contact data is unsupported.", "ContactValidation"),
+            ("Contact changed.", "ContactConflict"),
+            ("Other private error", "ProtonError"),
+        ):
+            self.client.save_vcard.side_effect = error(reason)
+            with self.assertRaisesRegex(ToolError, category) as caught:
+                self.call("save_contact", vcard="private vcard")
+            self.assertNotIn(reason, str(caught.exception))
+            self.assertNotIn("private", str(caught.exception))
+
     def test_contact_throttle_diagnostics(self):
         self.expanded()
         error = type("APIError", (Exception,), {"status": 429, "retry_after": 45})

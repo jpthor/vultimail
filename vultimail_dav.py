@@ -701,7 +701,7 @@ def dav_error(exc):
             return DAVFailure(412, "conflict")
         if "HTTP 409" in detail:
             return DAVFailure(409, "conflict")
-        if "HTTP 400" in detail or "HTTP 422" in detail or "(ValueError" in detail:
+        if any(key in detail for key in ("HTTP 400", "HTTP 422", "(ValueError", "(ContactValidation")):
             return DAVFailure(422, "validation")
         if "HTTP 403" in detail or "HTTP 401" in detail:
             return DAVFailure(403, "permission")
@@ -742,7 +742,6 @@ class GatewayApplication(Application):
             if error.retry:
                 headers.append(("Retry-After", str(error.retry)))
             return f"{error.status} {http.HTTPStatus(error.status).phrase}", headers, []
-
 
     @property
     def contacts(self):
@@ -976,7 +975,7 @@ async def checked(
         if response.isError and name in ("save_contact", "create_contacts"):
             for block in response.content:
                 match = re.search(
-                    r"Contact write unconfirmed \((?:ContactConflict|ContactCreateError|APIError|ProtonError|"
+                    r"Contact write unconfirmed \((?:ContactConflict|ContactValidation|ContactCreateError|APIError|ProtonError|"
                     r"ValueError|KeyError|ReadTimeout|ConnectTimeout|ConnectionError|"
                     r"Deadline|SocketTimeout|MissingReply|Unknown)"
                     r"(?:, HTTP [1-5][0-9]{2})?(?:, Proton code [0-9]{1,6})?"

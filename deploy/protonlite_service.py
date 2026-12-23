@@ -69,8 +69,16 @@ def contact_failure(exc):
     # Only known exception categories and bounded numeric codes cross IPC.
     kind = type(exc).__name__
     result = {}
-    if kind == "ProtonError" and exc.args in (("Contact changed.",), ("Record changed. Review it again.",)):
-        kind = "ContactConflict"
+    if kind == "ProtonError":
+        # These SDK checks run before the write. Other provider failures
+        # may have committed and must still trigger reconciliation.
+        if exc.args in (("Contact changed.",), ("Record changed. Review it again.",)):
+            kind = "ContactConflict"
+        elif exc.args in (
+            ("Expected vCard with UID, version and name.",),
+            ("Nested contact data is unsupported.",),
+        ):
+            kind = "ContactValidation"
     if kind == "ContactBatchError":
         kind = exc.failure
         done, total = exc.acknowledged, exc.total
