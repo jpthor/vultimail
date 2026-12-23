@@ -92,6 +92,35 @@ class Pilot(unittest.TestCase):
             {"backend": "protonlite", "protonlite": self.cfg}
         )
 
+    def test_invitation_routing(self):
+        def actions():
+            return self.call("capabilities")["service_permissions"]["calendar"]["invitation_actions"]
+
+        self.assertEqual(actions(), [])
+        self.expanded()
+        self.assertEqual(actions(), ["create_event", "update_event", "save_event"])
+        common = dict(attendees=["guest@example.org"], sender="owner@example.org")
+        times = dict(title="Test", start="20261222T100000Z", end="20261222T110000Z")
+        schedule = Mock(return_value={"requires_confirmation": True})
+        modules = {"calendar_invites": Row(schedule=schedule)}
+        with patch.dict(sys.modules, modules):
+            for tool, required in (
+                ("create_event", times),
+                ("update_event", dict(event_id="reviewed", snapshot="current")),
+                ("save_event", dict(icalendar="content")),
+            ):
+                reply = self.call(tool, **required, **common)
+                self.assertTrue(reply["requires_confirmation"])
+                self.assertEqual(schedule.call_args.kwargs["action"], tool)
+                self.assertEqual(schedule.call_args.kwargs["fields"]["attendees"], common["attendees"])
+                with self.assertRaises(ToolError):
+                    self.call(tool, **required, attendees=common["attendees"], sender="unapproved@example.org")
+            self.client.create_event.return_value = {"id": "event"}
+            self.assertTrue(self.call("create_event", **times)["created"])
+            self.assertNotIn("attendees", self.client.create_event.call_args.kwargs)
+            self.assertEqual(schedule.call_count, 3)
+            self.client.send.assert_not_called()
+
     def test_native_poll_and_forward(self):
         self.expanded()
         cursor = self.call("search_emails")["cursor"]

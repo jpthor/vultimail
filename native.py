@@ -91,9 +91,12 @@ class Native:
 
     @operation("event_edit")
     def save_event(
-        self, icalendar: str, path: str = "", etag: str = "", calendar: str = "default"
+        self, icalendar: str, path: str = "", etag: str = "", calendar: str = "default",
+        attendees: list[str] | None = None,
+        sender: str = "",
+        confirmation: str = "",
     ) -> dict[str, object]:
-        """Create or edit a reviewed iCalendar event. Use RSVP to change attendee responses. No invitation mail."""
+        """Create or edit a reviewed iCalendar event. Use RSVP to change attendee responses. No mail by default. Use simple UTC iCalendar to invite. To invite, supply sender and all attendees for a preview. Only after explicit owner approval repeat with confirmation. Single timed meetings only."""
         ...
 
     @operation("tree_write")

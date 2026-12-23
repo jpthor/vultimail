@@ -94,6 +94,7 @@ chmod 755 "$work"
 cd "$work"
 runuser -u box -- /opt/vultimail/dav-venv/bin/python -B -m unittest discover -s tests -p "test_dav*.py" -v
 "$python" -I -c 'import importlib.util; assert importlib.util.find_spec("protonlite") is None; assert importlib.util.find_spec("protonlite_provider.provider") is None'
+runuser -u box -- /opt/vultimail/lite-venv/bin/python -B -m unittest discover -s tests -p test_invites.py -v
 runuser -u box -- env VULTIMAIL_TEST_LITE_PYTHON=/opt/vultimail/lite-venv/bin/python "$python" -B -m unittest discover -s tests -v
 # Discover native grants through the same relay, without contacting the owner service.
 "$python" -I - <<'PY' >/etc/vultimail/config.json

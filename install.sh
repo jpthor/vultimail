@@ -58,8 +58,8 @@ if [[ $dav_only == yes || $calendar_refresh == yes ]]; then
     [[ $dav_only == no && -f $base/dav-bot && $(cat "$base/dav-bot") == "$(id -u "$bot")" &&
        -x $base/lite-venv/bin/python && -f $base/protonlite_service.py ]] ||
       { echo 'Specify the installed bot and --calendar-refresh only.' >&2; exit 1; }
-    "$base/lite-venv/bin/python" -I -B -c 'import protonlite, sys; sys.exit(protonlite.__version__ != "0.4.0+jpthor.12")'
-    install -m 0644 deploy/{owner,protonlite_service}.py "$base/"
+    "$base/lite-venv/bin/python" -I -B -c 'import protonlite, sys; sys.exit(protonlite.__version__ not in ("0.4.0+jpthor.12", "0.4.0+jpthor.12.vulti1"))'
+    install -m 0644 deploy/{owner,protonlite_service,calendar_invites}.py "$base/"
   fi
   install_dav_tools
   exit 0
@@ -95,12 +95,12 @@ install -d -o root -g root -m 0755 "$base"
 install -d -o root -g root -m 0700 /etc/vultimail
 python3 -m venv "$base/lite-venv"
 "$base/lite-venv/bin/python" -Im pip --isolated install --only-binary=:all: --require-hashes -r requirements-protonlite.txt
-"$base/lite-venv/bin/python" -I -c 'import protonlite; assert protonlite.__version__ == "0.4.0+jpthor.12"'
+"$base/lite-venv/bin/python" -I -c 'import protonlite; assert protonlite.__version__ == "0.4.0+jpthor.12.vulti1"'
 # SimpleLogin runs under the owner's HTTP environment. Copy only its standalone
 # client from the verified SDK, keeping Proton session code out of the MCP venv.
 sdk=$("$base/lite-venv/bin/python" -I -c 'from pathlib import Path; import protonlite_provider as p; print(Path(p.__file__).parent)')
 
-install -m 0644 deploy/protonlite_service.py deploy/verification.py deploy/enrollment.py deploy/vulti_source.py deploy/PROTONLITE-NOTICES.md deploy/owner.py "$base/"
+install -m 0644 deploy/protonlite_service.py deploy/calendar_invites.py deploy/verification.py deploy/enrollment.py deploy/vulti_source.py deploy/PROTONLITE-NOTICES.md deploy/owner.py "$base/"
 install -m 0755 deploy/vultimail-{setup,adapters} /usr/local/bin/
 install -d /etc/systemd/user
 install -m 0644 deploy/vultimail-{simplelogin,protonlite}.service /etc/systemd/user/

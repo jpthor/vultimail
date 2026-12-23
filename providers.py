@@ -42,7 +42,7 @@ GRANTS = {
     "send": ("mail", "send email immediately, including creation of the sending draft"),
     "contact_details": ("contacts", "read private contact fields"),
     "contact_create": ("contacts", "create contacts"),
-    "event_create": ("calendar", "create events without attendees"),
+    "event_create": ("calendar", "create events (invitations also require send and confirmation)"),
     "download": ("drive", "download files directly inside the selected folder"),
     "contact_edit": ("contacts", "edit and delete contacts"),
     "event_edit": ("calendar", "read, edit and delete calendar records"),
@@ -234,6 +234,19 @@ def register(host, provider: Provider, scope: dict, *, aliases=None):
                 and "read_email" not in allowed
             ):
                 raise PermissionError()
+            if operation in {"create_event", "update_event", "save_event"}:
+                if kwargs.get("attendees") is not None or kwargs.get("sender") or kwargs.get("confirmation"):
+                    if (provider.backend != "protonlite" or "send_email" not in allowed
+                            or kwargs.get("sender") not in cfg["senders"]
+                            or (operation == "save_event" and not kwargs.get("path")
+                                and "create_event" not in allowed)):
+                        raise PermissionError()
+                    # Older adapters must reject the request instead of silently saving without mail.
+                    kwargs = {"action": operation, "fields": kwargs}
+                    operation = "calendar_invitation"
+                else:
+                    for key in ("attendees", "sender", "confirmation"):
+                        kwargs.pop(key, None)
             result = provider.dispatch(operation, kwargs)
             if operation == "probe" and result.get("ok") is not True:
                 raise ValueError()
@@ -290,6 +303,11 @@ def register(host, provider: Provider, scope: dict, *, aliases=None):
             services=names,
             operations=sorted(allowed),
         )
+        if provider.backend == "protonlite" and "calendar" in services:
+            result["service_permissions"]["calendar"]["invitation_actions"] = [
+                action for action in ("create_event", "update_event", "save_event")
+                if action in allowed and "send_email" in allowed and cfg["senders"]
+            ]
         if sl:
             result["service_permissions"]["simplelogin"] = {
                 k: bool(cfg.get("grants")) and sl.get(k) is True
@@ -577,10 +595,14 @@ def register(host, provider: Provider, scope: dict, *, aliases=None):
         calendar: str = "default",
         timezone: str = "",
         rrule: str = "",
+        attendees: list[str] | None = None,
+        sender: str = "",
+        confirmation: str = "",
     ) -> dict[str, object]:
-        """Create without attendees. Use UTC YYYYMMDDTHHMMSSZ or local YYYYMMDDTHHMMSS with IANA timezone. Optional rrule such as FREQ=WEEKLY;BYDAY=MO."""
+        """Use UTC YYYYMMDDTHHMMSSZ or local YYYYMMDDTHHMMSS with IANA timezone. Optional rrule without invitations. To invite, supply sender and all attendees for a preview. Only after explicit owner approval repeat with confirmation. Single timed meetings only."""
         return request(
             "create_event",
+            attendees=attendees, sender=sender, confirmation=confirmation,
             calendar=calendar,
             timezone=timezone,
             rrule=rrule,
@@ -673,10 +695,14 @@ def register(host, provider: Provider, scope: dict, *, aliases=None):
         end: str | None = None,
         location: str | None = None,
         description: str | None = None,
+        attendees: list[str] | None = None,
+        sender: str = "",
+        confirmation: str = "",
     ) -> dict[str, object]:
-        """Edit a reviewed event. Supply UTC start and end together. Series text edits affect all occurrences."""
+        """Edit a reviewed event. Supply UTC start and end together. Series text edits affect all occurrences. To invite, supply sender and all attendees for a preview. Only after explicit owner approval repeat with confirmation. Single timed meetings only."""
         return request(
             "update_event",
+            attendees=attendees, sender=sender, confirmation=confirmation,
             event_id=event_id,
             snapshot=snapshot,
             title=title,

@@ -20,7 +20,7 @@ POLICY = Path("protonlite.json")
 def session_path():
     from protonlite import __version__
 
-    if __version__ != "0.4.0+jpthor.12":
+    if __version__ not in ("0.4.0+jpthor.12", "0.4.0+jpthor.12.vulti1"):
         raise PermissionError(
             "Installed ProtonLite version does not match the service."
         )
@@ -110,6 +110,10 @@ class Handler(socketserver.StreamRequestHandler):
             try:
                 if name == "contacts" and args.pop("records", False) is True:
                     result = contact_records(reader, **args)
+                elif name == "calendar_invitation":
+                    import calendar_invites
+
+                    result = calendar_invites.schedule(reader, Deadline, **args)
                 else:
                     result = reader.dispatch(name, args)
             except (Exception, Deadline) as exc:

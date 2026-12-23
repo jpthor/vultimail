@@ -16,6 +16,7 @@ chmod 600 "$cfg"
 before=$(sha256sum "$cfg")
 ./install.sh box --calendar-refresh
 vultimail-dav --help | grep -q -- '--device-calendars'
+cmp deploy/calendar_invites.py "$base/calendar_invites.py"
 cmp deploy/owner.py "$base/owner.py"
 cmp deploy/protonlite_service.py "$base/protonlite_service.py"
 [[ $(sha256sum "$cfg") == "$before" ]]
