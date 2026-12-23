@@ -176,7 +176,7 @@ def permissions(cfg, operations=None):
 
 
 CONTACT_ERRORS = (
-    "ContactCreateError", "APIError", "ProtonError", "ValueError",
+    "ContactConflict", "ContactCreateError", "APIError", "ProtonError", "ValueError",
     "KeyError", "ReadTimeout", "ConnectTimeout", "ConnectionError",
     "Deadline", "SocketTimeout", "MissingReply",
 )

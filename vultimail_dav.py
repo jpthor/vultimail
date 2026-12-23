@@ -8,6 +8,7 @@ import datetime as dt
 import fcntl
 import hashlib
 import hmac
+import http
 import json
 import logging
 import os
@@ -208,7 +209,6 @@ class Collection(storage.BaseCollection):
         self.background = False
         self.ready = False
         self.loading = False
-        self.retry_at = 0
         self.modified = formatdate(usegmt=True)
         self.meta = {}
         if kind:
@@ -325,7 +325,7 @@ class Collection(storage.BaseCollection):
 
     def start_refresh(self):
         """Called under the storage lock. The loader never holds it during MCP I/O."""
-        if self.loading or time.monotonic() < max(self.expires, self.retry_at):
+        if self.loading or time.monotonic() < self.expires:
             return
         # Snapshot phone-chosen resource names on the SQLite connection's thread.
         names = dict(self.bridge.db.execute(
@@ -334,15 +334,19 @@ class Collection(storage.BaseCollection):
         self.loading = True
 
         def load():
-            try:
-                rows = self.load_rows(names)
-            except Exception:
-                # Never replace a good snapshot with an incomplete or ambiguous scan.
-                with self.bridge.lock:
-                    self.loading = False
-                    self.retry_at = time.monotonic() + 60
-                print(f"{self.kind} refresh incomplete. Retaining prior snapshot.", file=sys.stderr, flush=True)
-                return
+            delay = 30
+            while True:
+                try:
+                    rows = self.load_rows(names)
+                    break
+                except Exception as exc:
+                    # No writes to an expired collection until a complete scan.
+                    # One loader per collection, no storage/relay lock during backoff.
+                    error = dav_error(exc)
+                    wait = max(delay, error.retry)
+                    report_failure(self.kind, "refresh", error, wait)
+                    time.sleep(wait)
+                    delay = min(600, delay * 2)
             with self.bridge.lock:
                 self.publish(rows)
                 self.loading = False
@@ -380,7 +384,7 @@ class Collection(storage.BaseCollection):
             current, _, tag = self.read(handle, href, item.uid)
             if current.etag != item.etag:
                 self.expires = 0
-                raise ValueError("Contact changed since sync")
+                raise DAVFailure(412, "conflict")
         return item, handle, tag
 
     def delete(self, href=None):
@@ -431,8 +435,19 @@ class Collection(storage.BaseCollection):
         if not old:
             self.bridge.reserve(self.path, item.uid, href)
         expires, self.expires = self.expires, 0
-        result = self.bridge.call(method, **args)
-        row = self.read(result.get("path", handle), href, item.uid)
+        try:
+            result = self.bridge.call(method, **args)
+        except Exception as exc:
+            error = dav_error(exc)
+            if error.status in (400, 422):
+                self.expires = expires
+            # An uncertain write is never replayed. Require a fresh scan before
+            # another write so a committed create can be discovered by its UID.
+            raise error from None
+        try:
+            row = self.read(result.get("path", handle), href, item.uid)
+        except Exception:
+            raise DAVFailure(503, "readback", 30) from None
         self.rows[href] = row
         self.expires = expires
         self.modified = formatdate(usegmt=True)
@@ -664,7 +679,71 @@ class Devices:
         return None
 
 
+class DAVFailure(Exception):
+    def __init__(self, status, category, retry=0):
+        super().__init__(category)
+        self.status = status
+        self.category = category
+        self.retry = retry
+
+
+def dav_error(exc):
+    if isinstance(exc, DAVFailure):
+        return exc
+    if isinstance(exc, ContactReadThrottle):
+        return DAVFailure(429, "rate-limit", max(1, exc.delay))
+    if isinstance(exc, ContactWriteFailure):
+        detail = str(exc)
+        if "HTTP 429" in detail:
+            match = re.search(r"retry after ([0-9]{1,3})s", detail)
+            return DAVFailure(429, "rate-limit", max(1, int(match[1])) if match else 60)
+        if "HTTP 412" in detail or "(ContactConflict" in detail:
+            return DAVFailure(412, "conflict")
+        if "HTTP 409" in detail:
+            return DAVFailure(409, "conflict")
+        if "HTTP 400" in detail or "HTTP 422" in detail or "(ValueError" in detail:
+            return DAVFailure(422, "validation")
+        if "HTTP 403" in detail or "HTTP 401" in detail:
+            return DAVFailure(403, "permission")
+        if "Timeout" in detail or "Deadline" in detail:
+            return DAVFailure(503, "timeout", 30)
+    if isinstance(exc, TimeoutError):
+        return DAVFailure(503, "timeout", 30)
+    return DAVFailure(503, "unconfirmed", 30)
+
+
+def report_failure(kind, action, error, retry):
+    # No URLs, records, exceptions, headers or server-supplied text in logs.
+    message = (
+        f"DAV {kind} {action} {error.category} status={error.status} retry={retry}"
+    )
+    print(message, file=sys.stderr, flush=True)
+    if sys.platform.startswith("linux"):
+        import syslog
+
+        syslog.syslog(syslog.LOG_WARNING, message)
+
+
 class GatewayApplication(Application):
+    def _handle_request(self, environ):
+        try:
+            return super()._handle_request(environ)
+        except (
+            DAVFailure,
+            ContactWriteFailure,
+            ContactReadThrottle,
+            TimeoutError,
+            ConnectorFailure,
+        ) as exc:
+            error = dav_error(exc)
+            kind = "contact" if "/contacts/" in environ["PATH_INFO"] else "event"
+            report_failure(kind, "request", error, error.retry)
+            headers = [("Content-Length", "0"), ("Cache-Control", "no-store")]
+            if error.retry:
+                headers.append(("Retry-After", str(error.retry)))
+            return f"{error.status} {http.HTTPStatus(error.status).phrase}", headers, []
+
+
     @property
     def contacts(self):
         return self._storage.collections[PRINCIPAL + "/contacts"]
@@ -851,6 +930,10 @@ class ContactReadThrottle(RuntimeError):
         super().__init__("Contact read rate limit reached.")
 
 
+class ConnectorFailure(RuntimeError):
+    """A failed relay operation, scoped to its caller."""
+
+
 class ContactWriteFailure(RuntimeError):
     """Only a fixed error category and optional numeric codes may be displayed."""
 
@@ -893,7 +976,7 @@ async def checked(
         if response.isError and name in ("save_contact", "create_contacts"):
             for block in response.content:
                 match = re.search(
-                    r"Contact write unconfirmed \((?:ContactCreateError|APIError|ProtonError|"
+                    r"Contact write unconfirmed \((?:ContactConflict|ContactCreateError|APIError|ProtonError|"
                     r"ValueError|KeyError|ReadTimeout|ConnectTimeout|ConnectionError|"
                     r"Deadline|SocketTimeout|MissingReply|Unknown)"
                     r"(?:, HTTP [1-5][0-9]{2})?(?:, Proton code [0-9]{1,6})?"
@@ -925,18 +1008,24 @@ async def checked(
             raise PermissionError("Calendar alias unavailable")
         start = dt.datetime.now(UTC)
         for alias in profiles:
-            page = await call(
-                "list_events",
-                {
-                    "calendar": alias,
-                    "start": stamp(start),
-                    "end": stamp(start + dt.timedelta(days=1)),
-                    "limit": 1,
-                    "offset": 0,
-                },
-            )
-            if not isinstance(page.get("items"), list):
-                raise PermissionError("Calendar unavailable")
+            try:
+                page = await call(
+                    "list_events",
+                    {
+                        "calendar": alias,
+                        "start": stamp(start),
+                        "end": stamp(start + dt.timedelta(days=1)),
+                        "limit": 1,
+                        "offset": 0,
+                    },
+                )
+                if not isinstance(page.get("items"), list):
+                    raise PermissionError("Calendar unavailable")
+            except Exception as exc:
+                # Alias membership is authoritative. A temporary event read failure
+                # is retried by its loader and must not block unrelated discovery.
+                error = dav_error(exc)
+                report_failure("event", "preflight", error, error.retry)
     if account is not None:
         attempt = 0
         while True:
@@ -951,6 +1040,25 @@ async def checked(
     return call
 
 
+def relay_call(invoke, loop):
+    lock = threading.Lock()
+
+    def call(name, **kwargs):
+        with lock:
+            future = asyncio.run_coroutine_threadsafe(invoke(name, kwargs), loop)
+            try:
+                return future.result(timeout=140 if kwargs.get("export") else 60)
+            except (ContactReadThrottle, ContactWriteFailure):
+                raise
+            except TimeoutError:
+                future.cancel()
+                raise
+            except Exception:
+                raise ConnectorFailure("Connector operation failed") from None
+
+    return call
+
+
 async def run(state, calendars, allow_delete, listener=None):
     devices = Devices(state, managed=listener is not None)
     params = StdioServerParameters(command="/usr/local/bin/vultimail-mcp")
@@ -962,49 +1070,16 @@ async def run(state, calendars, allow_delete, listener=None):
             profiles=calendars if isinstance(calendars, dict) else None,
         )
         loop = asyncio.get_running_loop()
-        stopped = threading.Event()
-
-        # Both collection loaders share one relay. Start each timeout only
-        # once the previous request has completed, including large exports.
-        relay_lock = threading.Lock()
-
-        def call(name, **kwargs):
-            with relay_lock:
-                return request(name, kwargs)
-
-        def request(name, kwargs):
-            if stopped.is_set():
-                raise RuntimeError("Connector unavailable")
-            future = asyncio.run_coroutine_threadsafe(invoke(name, kwargs), loop)
-            try:
-                return future.result(timeout=140 if kwargs.get("export") else 60)
-            except ContactReadThrottle:
-                # The loader retries just this page outside the request lock.
-                raise
-            except Exception:
-                stopped.set()
-                future.cancel()
-                print(
-                    "DAV paused. Verify the last operation and check private ProtonLite setup before restarting.",
-                    file=sys.stderr,
-                    flush=True,
-                )
-                raise
+        call = relay_call(invoke, loop)
 
         with contextlib.closing(
             sqlite3.connect(state / "names.sqlite", check_same_thread=False)
         ) as db:
             gateway = application(call, db, calendars, devices, allow_delete)
 
-            def guarded(env, respond):
-                if stopped.is_set():
-                    respond("503 Service Unavailable", [])
-                    return [b""]
-                return gateway(env, respond)
-
             await asyncio.to_thread(
                 serve,
-                guarded,
+                gateway,
                 **(
                     {"sockets": [listener]}
                     if listener

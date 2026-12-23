@@ -480,6 +480,98 @@ class Protocol(unittest.TestCase):
         self.assertEqual(len(requests), 6 + 60 + 1)
         self.assertIn("UID:c2968", client.get(path + dav.digest("c2968") + ".vcf").text)
 
+    def test_dav_write_faults_are_local(self):
+        for message, code, retry in [
+            (
+                "Contact write unconfirmed (APIError, HTTP 429, retry after 53s).",
+                429,
+                "53",
+            ),
+            ("Contact write unconfirmed (ContactConflict).", 412, None),
+            ("Contact write unconfirmed (APIError, HTTP 409).", 409, None),
+            ("Contact write unconfirmed (ValueError).", 422, None),
+            ("Contact write unconfirmed (SocketTimeout).", 503, "30"),
+            ("unexpected private content", 503, "30"),
+        ]:
+            with self.subTest(code=code):
+                self.data = {"event-1": EVENT}
+
+                def fault(name, **args):
+                    if name == "save_contact":
+                        raise dav.ContactWriteFailure(message)
+                    return self.call(name, **args)
+
+                app = dav.application(
+                    fault, self.db, ["default"], self.devices, background=False
+                )
+                with (
+                    httpx.Client(
+                        transport=httpx.WSGITransport(app=app),
+                        auth=("vulti", "p" * 43),
+                        base_url="https://dav.example",
+                    ) as client,
+                    patch("sys.stderr") as log,
+                ):
+                    result = client.put(
+                        "/vulti/contacts/phone.vcf",
+                        content=CARD,
+                        headers={"Content-Type": "text/vcard"},
+                    )
+                    self.assertEqual(result.status_code, code)
+                    self.assertEqual(result.headers.get("retry-after"), retry)
+                    self.assertNotIn("private content", str(log.write.call_args_list))
+                    self.assertEqual(
+                        client.get(
+                            "/vulti/default/" + dav.digest("e1") + ".ics"
+                        ).status_code,
+                        200,
+                    )
+                    self.assertIn(
+                        client.request("PROPFIND", "/.well-known/caldav").status_code,
+                        (301, 302, 307, 308),
+                    )
+                    self.assertEqual(client.get("/", auth=None).status_code, 401)
+
+    def test_loader_backoff_keeps_last_complete_rows_and_recovers(self):
+        import threading
+
+        for alias in ("contacts", "default"):
+            delays = []
+            done = threading.Event()
+            self.data = {"event-1": EVENT, "contact-1": CARD}
+
+            def call(name, **args):
+                if len(delays) < 3:
+                    raise TimeoutError("private")
+                return self.call(name, **args)
+
+            col = dav.Bridge(None, call, self.db, ["default"]).collections[
+                "vulti/" + alias
+            ]
+            col.background = True
+            col.publish({"previous": None})
+            col.expires = 0
+
+            def pause(delay):
+                self.assertIn("previous", col.rows)
+                delays.append(delay)
+
+            publish = col.publish
+
+            def finish(rows):
+                publish(rows)
+                done.set()
+
+            with (
+                patch.object(dav.time, "sleep", pause),
+                patch.object(col, "publish", finish),
+            ):
+                col.start_refresh()
+                self.assertTrue(done.wait(2))
+            self.assertEqual(delays, [30, 60, 120])
+            self.assertNotIn("previous", col.rows)
+            self.assertEqual(len(col.rows), 1)
+
     def test_snapshot_swap_during_refresh(self):
         import threading
         import time
@@ -670,7 +762,7 @@ class Protocol(unittest.TestCase):
         ]
         (item,) = col.get_all()
         self.data["contact-1"] = CARD.replace("FN:Test", "FN:New")
-        with self.assertRaises(ValueError):
+        with self.assertRaises(dav.DAVFailure):
             col.upload(item.href, item)
         self.assertNotIn("save_contact", [n for n, _ in self.calls])
 
@@ -761,6 +853,18 @@ class Access(unittest.IsolatedAsyncioTestCase):
         selected.append("calendar-7")
         await dav.checked(session, profiles=profiles)
         self.assertEqual(probes, selected)
+
+    async def test_relay_recovers_from_failure(self):
+        import asyncio
+
+        invoke = AsyncMock(side_effect=[TimeoutError(), RuntimeError(), {"items": []}])
+        call = dav.relay_call(invoke, asyncio.get_running_loop())
+        with self.assertRaises(TimeoutError):
+            await asyncio.to_thread(call, "save_contact")
+        with self.assertRaises(dav.ConnectorFailure):
+            await asyncio.to_thread(call, "list_contact_records")
+        self.assertEqual(await asyncio.to_thread(call, "list_events"), {"items": []})
+        self.assertEqual(invoke.await_count, 3)
 
     async def test_scopes(self):
         session = AsyncMock()

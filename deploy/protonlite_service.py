@@ -69,6 +69,8 @@ def contact_failure(exc):
     # Only known exception categories and bounded numeric codes cross IPC.
     kind = type(exc).__name__
     result = {}
+    if kind == "ProtonError" and exc.args in (("Contact changed.",), ("Record changed. Review it again.",)):
+        kind = "ContactConflict"
     if kind == "ContactBatchError":
         kind = exc.failure
         done, total = exc.acknowledged, exc.total
