@@ -52,7 +52,9 @@ def validate(cfg):
 
 def operation_timeout(operation, args):
     # Allow signing, two 10s connect + 45s read attempts and a 30s throttle wait.
-    if operation in ("create_contacts", "calendar_invitation"):
+    if operation in ("create_contacts", "calendar_invitation") or (
+        operation == "bound_calendar" and args.get("action") == "calendar_invitation"
+    ):
         return 210
     if operation == "contacts" and args.get("export"):
         return 120

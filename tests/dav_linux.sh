@@ -37,9 +37,10 @@ for line in sys.stdin:
         assert req["params"]["arguments"]==dict(page=0)
         data=dict(content=[], structuredContent=dict(items=[], total=0, more=False))
     elif req["method"]=="tools/call" and req["params"]["name"]=="list_calendars":
-        data=dict(content=[],structuredContent=dict(connected=True,calendars=["default","calendar-7"]))
+        data=dict(content=[],structuredContent=dict(connected=True,calendars=["default","calendar-7"],identities={"default":"a"*64,"calendar-7":"b"*64}))
     elif req["method"]=="tools/call" and req["params"]["name"]=="list_events":
         assert req["params"]["arguments"]["calendar"] in ("default","calendar-7")
+        assert req["params"]["arguments"]["calendar_identity"] in ("a"*64,"b"*64)
         data=dict(content=[], structuredContent=dict(items=[],more=False))
     else:
         assert req["params"]["name"]=="capabilities"
@@ -85,6 +86,10 @@ for funnel in (False,True):
     d.start()
     try:
         d.ready(cfg,False,20)
+        assert b"contacts" in subprocess.check_output([d.CLI, "--health"])
+        subprocess.run([d.CLI, "--phone-regions", "AU", "AE"], check=True)
+        assert b"AE AU" in subprocess.check_output([d.CLI, "--health"])
+        subprocess.run([d.CLI, "--phone-regions", "off"], check=True)
         assert d.probe(unix=funnel,path="/.well-known/carddav")
         if not funnel:
             discover(old,False)

@@ -4,7 +4,7 @@
  [project]
  name = "protonlite"
 -version = "0.4.0+jpthor.12"
-+version = "0.4.0+jpthor.12.vulti1"
++version = "0.4.0+jpthor.12.vulti2"
  description = "A small, unofficial Python client for Proton Mail, Calendar, Contacts and Drive -- no Bridge, no paid plan"
  readme = "README.md"
 --- a/protonlite/__init__.py
@@ -13,11 +13,62 @@
  )
 
 -__version__ = "0.4.0+jpthor.12"
-+__version__ = "0.4.0+jpthor.12.vulti1"
++__version__ = "0.4.0+jpthor.12.vulti2"
 
  __all__ = [
+--- a/protonlite/calendar.py
++++ b/protonlite/calendar.py
+@@ -393,4 +393,6 @@
+     method: str = "REQUEST",
+     sequence: int = 0,
++    rrule: str = "",
++    timezone: str = "",
+ ) -> str:
+     """The .ics an attendee is emailed: a full VCALENDAR with METHOD:REQUEST.
+@@ -399,4 +401,15 @@
+     the rest is TEXT-escaped. attendees is a list of (email, token).
+     """
++    suffix = ""
++    if rrule:
++        from zoneinfo import ZoneInfo
++
++        start = _dt.datetime.strptime(dtstart, "%Y%m%dT%H%M%SZ").replace(tzinfo=_dt.timezone.utc)
++        validate_rule(rrule, start)
++        if timezone and timezone != "UTC":
++            zone = ZoneInfo(timezone)
++            end = _dt.datetime.strptime(dtend, "%Y%m%dT%H%M%SZ").replace(tzinfo=_dt.timezone.utc)
++            dtstart, dtend = [value.astimezone(zone).strftime("%Y%m%dT%H%M%S") for value in (start, end)]
++            suffix = ";TZID=" + zone.key
+     lines = [
+         "BEGIN:VCALENDAR",
+@@ -408,6 +421,7 @@
+         f"UID:{uid}",
+         f"DTSTAMP:{dtstamp}",
+-        f"DTSTART:{dtstart}",
+-        f"DTEND:{dtend}",
++        f"DTSTART{suffix}:{dtstart}",
++        f"DTEND{suffix}:{dtend}",
++        *([_fold(f"RRULE:{rrule}")] if rrule else []),
+         f"SEQUENCE:{sequence}",
+         _fold(f"ORGANIZER;CN={organizer_email}:mailto:{organizer_email}"),
 --- a/protonlite/client.py
 +++ b/protonlite/client.py
+@@ -689,6 +689,6 @@
+         attendees = [a.strip() for a in (attendees or []) if a.strip()]
+         if rrule:
+-            if source_card or attendees:
+-                raise ProtonError("Use a standalone recurring event without attendees.")
++            if source_card and source_card.values("RRULE") != [rrule]:
++                raise ProtonError("Conflicting series rule.")
+             _calendar.validate_rule(rrule, start)
+         calendar = next((c for c in self.list_calendars() if c["ID"] == calendar_id), None)
+@@ -715,5 +715,5 @@
+         def timing(name, value):
+             zone = getattr(value.tzinfo, "key", None)
+-            if zone and not attendees:
++            if zone and (rrule or not attendees):
+                 return (f"{name};TZID={zone}", value.strftime("%Y%m%dT%H%M%S"))
+             return (name, ical(value))
 @@ -775,26 +775,5 @@
          }
 
@@ -46,18 +97,22 @@
 +        resolved = self._attach_attendees(event, uid, attendees, session_key, cal_key, signer)
 
          body = {"MemberID": member_id, "Events": [{"Overwrite": 0 if source_card else 1, "Event": event}]}
-@@ -822,5 +801,44 @@
+@@ -820,7 +799,54 @@
+             organizer_email=organizer_email,
+             attendees=resolved,
++            rrule=rrule,
++            timezone=getattr(start.tzinfo, "key", "") if rrule else "",
          )
          return {"id": new_id, "attendees": resolved, "invite_ics": invite_ics}
-+
-+    def _attach_attendees(self, event, uid, attendees, session_key, cal_key, signer, previous=()):
+
++    def _attach_attendees(self, event, uid, attendees, session_key, cal_key, signer, previous=(), removed=()):
 +        prior = {row["Token"]: row for row in previous}
 +        if len(prior) != len(previous):
 +            raise ProtonError("Ambiguous previous attendee list.")
 +        seen = set()
 +        resolved: list[tuple[str, str]] = []
-+        if attendees:
-+            canon = self.canonical_emails(attendees)
++        if attendees or removed:
++            canon = self.canonical_emails([*attendees, *removed])
 +            attendee_props: list[tuple[str, str]] = []
 +            api_attendees: list[dict[str, Any]] = []
 +            added_proton: list[dict[str, Any]] = []
@@ -78,24 +133,31 @@
 +                    added_proton.append(
 +                        {"Email": email, "AddressKeyPacket": _send.key_packet_for(session_key, pub)}
 +                    )
-+            if prior.keys() - seen:
-+                raise ProtonError("Removing attendees requires cancellation.")
-+            att_vcal = _calendar.vevent(uid, attendee_props)
-+            att_data, att_sig = _calendar.encrypt_card(att_vcal, session_key, cal_key, signer=signer)
-+            event["AttendeesEventContent"] = [{"Type": 3, "Data": att_data, "Signature": att_sig}]
++            dropped = {_calendar.attendee_token(uid, canon.get(email, email)) for email in removed}
++            if len(dropped) != len(removed) or prior.keys() - seen != dropped:
++                raise ProtonError("Attendees changed. Review before removing anyone.")
++            if removed:
++                event["RemovedAttendeeAddresses"] = list(removed)
++            if attendee_props:
++                att_vcal = _calendar.vevent(uid, attendee_props)
++                att_data, att_sig = _calendar.encrypt_card(att_vcal, session_key, cal_key, signer=signer)
++                event["AttendeesEventContent"] = [{"Type": 3, "Data": att_data, "Signature": att_sig}]
++            else:
++                event["AttendeesEventContent"] = []
 +            event["Attendees"] = api_attendees
 +            if added_proton:
 +                event["AddedProtonAttendees"] = added_proton
-
++
 +        return resolved
 +
      def _raw_event(self, calendar_id: str, event_id: str) -> dict[str, Any]:
          payload = self.api.get(f"/calendar/v1/{calendar_id}/events/{event_id}")
-@@ -856,9 +874,11 @@
+@@ -856,9 +882,12 @@
          notify_minutes: "int | None | str" = "keep",
          expected_snapshot: str = "",
 +        attendees: list[str] | None = None,
 +        from_address: str | None = None,
++        remove_attendees: list[str] | None = None,
      ) -> dict[str, Any]:
          """Edit an event's own fields, keeping anything not passed.
 
@@ -104,29 +166,34 @@
 +        packet) and bumps SEQUENCE when the time changes or invitations are sent.
          """
          import datetime as dt
-@@ -878,6 +898,14 @@
+@@ -878,6 +907,19 @@
          new_start = start or dt.datetime.fromtimestamp(current.start, dt.timezone.utc)
          new_end = end or dt.datetime.fromtimestamp(current.end, dt.timezone.utc)
 -        if start is not None or end is not None:
++        if remove_attendees and attendees is None:
++            raise ProtonError("Supply remaining attendees.")
 +        if attendees is not None:
 +            organizer = [v.casefold() for v in clear_card.values("ORGANIZER")]
-+            if (not from_address or not attendees or not expected_snapshot or not raw.get("IsOrganizer")
-+                    or organizer != ["mailto:" + from_address.casefold()] or current.full_day
-+                    or current.rrule or current.recurrence_id is not None
-+                    or any(clear_card.values(k) for k in ("RDATE", "EXDATE", "DURATION", "RRULE"))):
-+                raise ProtonError("Expected a standalone meeting with this organizer.")
++            if (not from_address or not (attendees or remove_attendees) or not expected_snapshot
++                    or raw.get("IsOrganizer") != 1 or organizer != ["mailto:" + from_address.casefold()]
++                    or current.full_day or current.recurrence_id is not None or current.exdates
++                    or any(clear_card.values(k) for k in ("RDATE", "EXDATE", "DURATION", "EXRULE"))
++                    or clear_card.values("RRULE") != ([current.rrule] if current.rrule else [])):
++                raise ProtonError("Expected a timed meeting master with this organizer.")
++            if current.rrule:
++                _calendar.validate_rule(current.rrule, new_start)
 +        if start is not None or end is not None or attendees is not None:
              sequence += 1
 +            clear_card.set("SEQUENCE", [str(sequence)])
 
          calendar = next(c for c in self.list_calendars() if c["ID"] == calendar_id)
-@@ -902,5 +930,4 @@
+@@ -902,5 +944,4 @@
              if clear_card.values("DURATION") or clear_card.values("RRULE"):
                  raise ProtonError("Unsupported timing rule.")
 -            clear_card.set("SEQUENCE", [str(sequence)])
              if start is not None:
                  clear_card.set("DTSTART", [ical(start)], reset_params=True)
-@@ -924,4 +951,16 @@
+@@ -924,4 +965,18 @@
              "Color": raw.get("Color"),
          }
 +        scheduling = {}
@@ -135,20 +202,49 @@
 +            previous = info.get("Attendees") or raw.get("Attendees") or []
 +            if info.get("MoreAttendees") or raw.get("MoreAttendees") or (raw.get("AttendeesEvents") and not previous):
 +                raise ProtonError("Incomplete attendee list.")
-+            resolved = self._attach_attendees(event, uid, attendees, session_key, cal_key, signer, previous)
++            resolved = self._attach_attendees(event, uid, attendees, session_key, cal_key, signer,
++                                              previous, remove_attendees or ())
 +            scheduling["invite_ics"] = _calendar.build_invite_ics(
 +                uid=uid, dtstamp=dtstamp, dtstart=ical(new_start), dtend=ical(new_end),
 +                summary=new_summary, location=new_location, description=new_description,
 +                organizer_email=from_address, attendees=resolved, sequence=sequence,
++                rrule=current.rrule, timezone=current.start_tz if current.rrule else "",
 +            )
          if notify_minutes != "keep":
              event["Notifications"] = (
-@@ -939,4 +978,5 @@
+@@ -939,4 +994,5 @@
              raise ProtonError(f"the calendar did not accept the edit ({payload.get('Responses')})")
          return {
 +            **scheduling,
              "id": event_id,
              "uid": uid,
+@@ -1094,12 +1150,23 @@
+         raise ProtonError(f"the calendar did not accept the invitation ({payload.get('Responses')})")
+
+-    def delete_event(self, calendar_id: str, event_id: str, *, expected_snapshot: str = "") -> bool:
++    def delete_event(self, calendar_id: str, event_id: str, *, expected_snapshot: str = "",
++                     organizer: str = "") -> bool:
+         """Delete one event. Returns True when the calendar accepted it."""
+         calendar = next((c for c in self.list_calendars() if c["ID"] == calendar_id), None)
+         if calendar is None:
+             raise ProtonError(f"unknown calendar {calendar_id}")
++        if organizer and not expected_snapshot:
++            raise ProtonError("Review required before cancelling.")
+         if expected_snapshot:
+-            _check_snapshot(self._raw_event(calendar_id, event_id), event_id, expected_snapshot)
+-        member_id = calendar["Members"][0]["ID"]
++            raw = self._raw_event(calendar_id, event_id)
++            _check_snapshot(raw, event_id, expected_snapshot)
++            if organizer:
++                clear, _ = _calendar.editable_cards(raw, self._calendar_keyring(calendar_id))
++                if (raw.get("IsOrganizer") != 1 or (raw.get("AttendeesInfo") or {}).get("MoreAttendees")
++                        or raw.get("MoreAttendees") or raw.get("RecurrenceID") is not None or raw.get("Exdates")
++                        or [v.casefold() for v in clear.values("ORGANIZER")] != ["mailto:" + organizer.casefold()]):
++                    raise ProtonError("Cannot cancel this meeting.")
++        mine = {address["ID"] for address in self.addresses()}
++        member_id = next(member["ID"] for member in calendar["Members"] if member.get("AddressID") in mine)
+         payload = self.api.put(
+             f"/calendar/v1/{calendar_id}/events/sync",
 --- a/protonlite_provider/scope.py
 +++ b/protonlite_provider/scope.py
 @@ -34,5 +34,5 @@
@@ -160,15 +256,26 @@
      "contact_edit": ("contacts", "edit and delete contacts"),
 --- a/protonlite_provider/management.py
 +++ b/protonlite_provider/management.py
-@@ -288,7 +288,10 @@
+@@ -281,6 +281,8 @@
+
+     @operation("event_edit", read=True)
+-    def read_event(self, path: str) -> dict[str, object]:
++    def read_event(self, path: str, calendar_identity: str = "") -> dict[str, object]:
+         """Read the selected calendar record as iCalendar, with recurrence, attendees and snapshot."""
++        if calendar_identity:
++            raise PermissionError("Calendar pins require the owner operation.")
+         data, tag = self.client.read_ical(*self.reader.event_ref(path))
+         return {"path": path, "content": data, "etag": tag}
+@@ -288,7 +290,11 @@
      @operation("event_edit")
      def save_event(
 -        self, icalendar: str, path: str = "", etag: str = "", calendar: str = "default"
 +        self, icalendar: str, path: str = "", etag: str = "", calendar: str = "default",
 +        attendees: list[str] | None = None, sender: str = "", confirmation: str = "",
++        remove_attendees: list[str] | None = None, calendar_identity: str = "",
      ) -> dict[str, object]:
          """Create or edit a reviewed iCalendar event. Use RSVP to change attendee responses. No invitation mail."""
-+        if attendees is not None or sender or confirmation:
-+            raise PermissionError("Invitations require the confirmed owner operation.")
++        if attendees is not None or sender or confirmation or remove_attendees is not None or calendar_identity:
++            raise PermissionError("Invitations and calendar pins require the owner operation.")
          if not path and "event_create" not in self.policy["grants"]:
              raise PermissionError()

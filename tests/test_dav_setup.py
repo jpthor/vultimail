@@ -237,6 +237,25 @@ class Managed(unittest.TestCase):
             other, _ = setup.worker(dict(cfg, funnel=True), "--contacts-only")
             self.assertNotEqual(args, other)
 
+    def test_health_runs_as_bot_and_matches_the_active_worker(self):
+        cfg = {"uid": 123, "account": "example", "funnel": True}
+        marker = "a" * 32
+        self.ready.return_value = marker
+        with (
+            patch.object(setup.os, "getgrouplist", return_value=[456]),
+            patch.object(setup.subprocess, "run") as run,
+        ):
+            setup.show_health(cfg)
+            self.ready.assert_called_once_with(cfg, False)
+            argv = run.call_args.args[0]
+            self.assertEqual(argv[-2:], ["--report-health", marker])
+            self.assertEqual(run.call_args.kwargs["user"], 123)
+            self.assertNotIn("example", argv)
+            self.ready.return_value = "--revoke"
+            with self.assertRaises(SystemExit):
+                setup.show_health(cfg)
+            run.assert_called_once()
+
 
 class Health(unittest.TestCase):
     def test_managers(self):

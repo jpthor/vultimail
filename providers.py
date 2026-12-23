@@ -234,19 +234,27 @@ def register(host, provider: Provider, scope: dict, *, aliases=None):
                 and "read_email" not in allowed
             ):
                 raise PermissionError()
-            if operation in {"create_event", "update_event", "save_event"}:
-                if kwargs.get("attendees") is not None or kwargs.get("sender") or kwargs.get("confirmation"):
+            identity = kwargs.pop("calendar_identity", "")
+            if operation in {"create_event", "update_event", "save_event", "delete_event"}:
+                if (kwargs.get("attendees") is not None or kwargs.get("remove_attendees") is not None
+                        or kwargs.get("sender") or kwargs.get("confirmation")):
                     if (provider.backend != "protonlite" or "send_email" not in allowed
                             or kwargs.get("sender") not in cfg["senders"]
                             or (operation == "save_event" and not kwargs.get("path")
                                 and "create_event" not in allowed)):
                         raise PermissionError()
-                    # Older adapters must reject the request instead of silently saving without mail.
                     kwargs = {"action": operation, "fields": kwargs}
                     operation = "calendar_invitation"
                 else:
-                    for key in ("attendees", "sender", "confirmation"):
+                    for key in ("attendees", "remove_attendees", "sender", "confirmation"):
                         kwargs.pop(key, None)
+            # A private operation makes a version mismatch fail closed. Older
+            # adapters may silently discard unfamiliar parameters.
+            if identity:
+                if provider.backend != "protonlite" or not re.fullmatch("[a-f0-9]{64}", identity):
+                    raise PermissionError()
+                kwargs = {"action": operation, "fields": kwargs, "identity": identity}
+                operation = "bound_calendar"
             result = provider.dispatch(operation, kwargs)
             if operation == "probe" and result.get("ok") is not True:
                 raise ValueError()
@@ -305,7 +313,7 @@ def register(host, provider: Provider, scope: dict, *, aliases=None):
         )
         if provider.backend == "protonlite" and "calendar" in services:
             result["service_permissions"]["calendar"]["invitation_actions"] = [
-                action for action in ("create_event", "update_event", "save_event")
+                action for action in ("create_event", "update_event", "save_event", "delete_event")
                 if action in allowed and "send_email" in allowed and cfg["senders"]
             ]
         if sl:
@@ -398,10 +406,12 @@ def register(host, provider: Provider, scope: dict, *, aliases=None):
             limit: int = 50,
             calendar: str = "default",
             offset: int = 0,
+            calendar_identity: str = "",
         ) -> dict[str, object]:
             """Selected calendar summaries. UTC YYYYMMDDTHHMMSSZ, up to 31 days. Not a free/busy check."""
             return request(
                 "calendar",
+                calendar_identity=calendar_identity,
                 start=start,
                 end=end,
                 limit=limit,
@@ -422,7 +432,7 @@ def register(host, provider: Provider, scope: dict, *, aliases=None):
             def list_contact_records(
                 page: int = 0, export: bool = False
             ) -> dict[str, object]:
-                """List all contact handles, including phone-only records, in pages of 500. Export pages of 50 include vCards but can repeat or omit records. Read the individual contact for edit snapshots."""
+                """List all contact handles in pages of 500, including phone-only records. Optional revision hints support incremental reads. Export pages of 50 include vCards but can repeat or omit records. Read the individual contact for edit snapshots."""
                 return request("contacts", records=True, page=page, export=export)
 
         @tool
@@ -598,10 +608,12 @@ def register(host, provider: Provider, scope: dict, *, aliases=None):
         attendees: list[str] | None = None,
         sender: str = "",
         confirmation: str = "",
+        calendar_identity: str = "",
     ) -> dict[str, object]:
-        """Use UTC YYYYMMDDTHHMMSSZ or local YYYYMMDDTHHMMSS with IANA timezone. Optional rrule without invitations. To invite, supply sender and all attendees for a preview. Only after explicit owner approval repeat with confirmation. Single timed meetings only."""
+        """Use UTC YYYYMMDDTHHMMSSZ or local YYYYMMDDTHHMMSS with IANA timezone. Optional rrule for a simple series. To invite, supply sender and all attendees for a preview. Only after explicit owner approval repeat with confirmation. Timed meetings and supported series masters only."""
         return request(
             "create_event",
+            calendar_identity=calendar_identity,
             attendees=attendees, sender=sender, confirmation=confirmation,
             calendar=calendar,
             timezone=timezone,
@@ -698,10 +710,14 @@ def register(host, provider: Provider, scope: dict, *, aliases=None):
         attendees: list[str] | None = None,
         sender: str = "",
         confirmation: str = "",
+        remove_attendees: list[str] | None = None,
+        calendar_identity: str = "",
     ) -> dict[str, object]:
-        """Edit a reviewed event. Supply UTC start and end together. Series text edits affect all occurrences. To invite, supply sender and all attendees for a preview. Only after explicit owner approval repeat with confirmation. Single timed meetings only."""
+        """Edit a reviewed event. Supply remove_attendees explicitly for cancellations. Supply UTC start and end together. Series text edits affect all occurrences. To invite, supply sender and all attendees for a preview. Only after explicit owner approval repeat with confirmation. Timed meetings and supported series masters only."""
         return request(
             "update_event",
+            remove_attendees=remove_attendees,
+            calendar_identity=calendar_identity,
             attendees=attendees, sender=sender, confirmation=confirmation,
             event_id=event_id,
             snapshot=snapshot,
@@ -713,9 +729,20 @@ def register(host, provider: Provider, scope: dict, *, aliases=None):
         )
 
     @expose
-    def delete_event(event_id: str, snapshot: str) -> dict[str, object]:
-        """Delete one reviewed non-recurring event without attendees. Get explicit approval first."""
-        return request("delete_event", event_id=event_id, snapshot=snapshot)
+    def delete_event(
+        event_id: str,
+        snapshot: str,
+        attendees: list[str] | None = None,
+        sender: str = "",
+        confirmation: str = "",
+        calendar_identity: str = "",
+    ) -> dict[str, object]:
+        """Delete a reviewed event. For cancellation preview supply sender and all attendees. Repeat with confirmation only after explicit approval for deletion and notices."""
+        return request(
+            "delete_event", event_id=event_id, snapshot=snapshot,
+            calendar_identity=calendar_identity,
+            attendees=attendees, sender=sender, confirmation=confirmation,
+        )
 
     @expose
     def rename_file(path: str, file_id: str, new_name: str) -> dict[str, object]:
@@ -743,7 +770,9 @@ def register(host, provider: Provider, scope: dict, *, aliases=None):
 
     @expose
     def list_calendars() -> dict[str, object]:
-        """Check the owner-selected calendar and show its local alias."""
+        """List selected aliases and opaque identities for binding calendar operations."""
+        if provider.backend == "protonlite":
+            return request("list_calendars", supports_pins=True)
         return request("list_calendars")
 
     @expose

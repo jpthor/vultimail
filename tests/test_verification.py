@@ -15,7 +15,7 @@ from deploy import enrollment as e, verification as v
 SDK = """
 import sys, time
 from types import SimpleNamespace
-__version__ = '0.4.0+jpthor.12.vulti1'
+__version__ = '0.4.0+jpthor.12.vulti2'
 class ProtonMail:
     @staticmethod
     def login(user, password, **kwargs):

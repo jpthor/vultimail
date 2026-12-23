@@ -4,30 +4,56 @@ This optional Linux user service connects one ProtonLite account to iPhone and D
 
 ## What syncs
 
+For optional [automatic phone number formatting](SYNC.md), configure the numbering plans once on the gateway. The existing Contacts apps continue to work without location permission.
+
 - The whole selected Proton address book, including contacts without email. The gateway uses the contact inventory, checks exported cards against that inventory and reads missing records individually. Contact updates replace the whole vCard. Check custom fields and photos after edits.
 - Existing Android contacts in other accounts stay where they are. To copy them into Proton first, follow the [Android import guide](IMPORT.md).
 - Each selected calendar, from 90 days ago to 365 days ahead. Events outside the rolling window can disappear locally while remaining in Proton. Create a single event or one recurring series with a start and end and no attendees, exceptions or alarms. Edit its title, location, description or timed start and end. Use Proton for invitations, RSVP, changes to recurring events, alarms, floating times, and moving all-day events. Disable default alerts on the phone for test events. Complex events may be read-only or cause sync errors.
 - The gateway loads each collection independently in memory at startup. Discovery works during loading. Requests that need collection data return HTTP 503 with `Retry-After: 30` until the first complete export is ready. If DAVx⁵ pauses, wait at least 30 seconds before retrying sync. Keep the existing pairing.
 - After ten minutes, the next authenticated request starts another background scan. Phones can read the previous complete collection during refresh. Writes wait for fresh data and return 503 until then. Proton changes appear on the next sync after refresh. When Proton supplies a supported rate limit delay, the loader retries the affected page.
-- Duplicate UIDs abort the collection refresh. Incremental DAV tokens live in memory and clients may need to rescan after a restart.
+- Duplicate UIDs put only the colliding resources into [read-only quarantine](#sync-health-and-duplicate-uids). Incremental DAV tokens live in memory and clients may need to rescan after a restart.
 - Phone writes go through the running connector. Edits require the last DAV ETag and use a provider snapshot. The provider cannot guarantee an atomic comparison and write. On a conflict, refresh the record and reconcile edits manually. A failed write affects that request. Check Proton before retrying an uncertain change. The gateway never replays it and requires a fresh snapshot before further writes to that collection when the outcome is unknown. Validation, conflict, rate limits and transient failures return 422, 409/412, 429 and 503 respectively, with Retry-After for transient errors. Failed scans automatically retry after 30, 60, 120 seconds and so on up to ten minutes while preserving prior data. Only fixed failure categories and retry timing are logged to Linux syslog. Never blindly repeat an uncertain write.
 - Removal in Proton propagates to the phones. Phone-initiated deletion is disabled by default. The optional `--allow-delete` server flag authorizes paired devices to permanently delete individual contacts and eligible single events with an exact ETag. A client may issue many individual requests. Leave this off unless you accept that risk. Collection deletion is always blocked.
+
+## Sync health and duplicate UIDs
+
+On the managed host, run `sudo vultimail-dav --status` to check external discovery and `sudo vultimail-dav --health` to see the local dashboard. The latter uses the live worker even if the external HTTPS route is down. It doesn't initiate a sync or contact Proton.
+
+Each row covers Contacts or one configured calendar. All times are UTC and start fresh when the worker restarts.
+
+- **Last scan** shows when the gateway loaded the collection from Proton. During a retry, the row shows a failure category and the next retry time. The previous snapshot remains available.
+- **REPORT** shows the last successful HTTP response to a DAV report. **Write** shows the last successful DAV write response. Neither confirms that a particular phone completed its sync.
+- **Failed writes** counts distinct attempted resource names with unsuccessful responses. A successful write to the same resource clears its entry. The worker tracks up to 256 per collection, marks overflow and shows the five most recent HTTP failures.
+- **Quarantine** counts all source records in colliding groups. For each group the gateway retains the previous DAV view, or selects a single deterministic read-only representation on cold start. Edits and deletes are blocked. Other resources keep syncing. No source is merged, rewritten or removed. Inspect the original records in Proton, verify identities and preserve a backup before resolving duplicates. Once the UID is unique, the next successful refresh restores normal sync.
+
+The dashboard shows at most five conflict fingerprints per collection. Match a fingerprint locally using the first 12 hexadecimal characters of the SHA-256 digest of the DAV resource filename, including its extension. The bot writes only aggregate metadata and shortened fingerprints to a private `health.json` in the current state directory. No names, raw UIDs, contact or event bodies, credentials or device identifiers are saved in this file. There is no dashboard HTTP endpoint.
+
+## Upgrade an existing managed gateway
+
+Calendar identity checks require the current MCP worker and ProtonLite owner service. On installations that predate this feature, use the **full installer**. The `--dav-only` and `--calendar-refresh` shortcuts leave older components in place.
+
+1. Finish active writes, pause phone sync and disconnect other MCP clients. Record the current profiles with `sudo vultimail-dav --status`. Confirm which calendars the existing devices should see before the first upgraded start. Keep the same enrollment and calendar mapping during the upgrade.
+2. From the updated checkout, the administrator runs `sudo ./install.sh box --owner protonbridge`. Substitute the existing bot and login owner. Omit `--owner` for a non-delegated installation. Keep the existing route and device pairings. Avoid `--stop` and `--reset`.
+3. On systemd, the existing login owner privately runs `systemctl --user restart vultimail-protonlite.service`. On a standalone host the owner can run `vultimail-login` privately and reuse the saved session. Reconnect MCP, follow the [connector check](CONNECTOR.md#check-and-connect-the-bot) and verify the configured aliases and their `identities` in `list_calendars` if CalDAV is enabled. Stop on a failed check.
+4. The administrator runs `sudo systemctl restart vultimail-dav-managed.service` on systemd. For a running standalone gateway, use `sudo vultimail-dav --enable-calendar` to reload an existing CalDAV configuration or `sudo vultimail-dav --disable-calendar` to keep Contacts alone. Verify `sudo vultimail-dav --status` and `sudo vultimail-dav --health` before resuming sync.
+
+The first successful identity lookup for each alias establishes the baseline for existing pairings. Earlier versions stored only aliases, so this baseline cannot detect a change made before that first lookup. After upgrading, review the [device grant instructions](#multiple-calendars-with-names-and-colours) whenever replacing a calendar.
 
 ## Managed CardDAV and CalDAV
 
 Use a current ProtonLite connector. Follow the [connector check](CONNECTOR.md#check-and-connect-the-bot) first. Both Contacts and Calendar must be connected with contact_details, contact_create, contact_edit, event_create and event_edit grants. If unavailable, stop and have the owner review [private enrollment](PROTONLITE.md). Changing enrollment can require new pairings.
 
-For an existing running managed gateway, the administrator runs the following from the updated checkout. Replace `box` with the enrolled Linux bot username.
+After [upgrading](#upgrade-an-existing-managed-gateway) the running managed gateway, the administrator can enable CalDAV.
 
 ```sh
-sudo ./install.sh box --dav-only
 sudo vultimail-dav --enable-calendar
 sudo vultimail-dav --status
+sudo vultimail-dav --health
 ```
 
 This restarts the worker on the existing HTTPS route and checks discovery. Failed startup checks trigger an attempt to restore the previous configuration. Existing contacts-only credentials keep their original access. For a fresh install, add `--with-calendar --no-pair` to the chosen setup command below.
 
-Pair each phone privately using a new label. The password and QR are secrets. Never send them to a bot.
+To keep an existing phone pairing, [update its calendar grant](#multiple-calendars-with-names-and-colours). For a new phone, pair privately using a new label. The password and QR are secrets. Never send them to a bot.
 
 ```sh
 # iPhone, one device password for both accounts
@@ -38,13 +64,13 @@ sudo vultimail-dav --pair pixel-dual --with-calendar
 
 On iPhone add a CalDAV account in Calendar settings and a CardDAV account in Contacts settings if needed. Use the displayed HTTPS server, username and device password for both. In DAVx⁵ select the calendar and address book. Avoid selecting Contacts twice if retaining a previous contacts-only account. Verify a simple timed event without alerts or attendees in both directions before choosing the new default calendar.
 
-To return to contacts only, run `sudo vultimail-dav --disable-calendar`. Dual credentials regain calendar access if re-enabled. Use `sudo vultimail-dav --revoke LABEL` to remove a credential permanently. Phone deletions remain disabled in managed mode.
+To return to contacts only, run `sudo vultimail-dav --disable-calendar`. Dual credentials regain calendar access if re-enabled with the same aliases and identities. Use `sudo vultimail-dav --revoke LABEL` to remove a credential permanently. Phone deletions remain disabled in managed mode.
 
 ### Multiple calendars with names and colours
 
 The managed gateway serves one enrollment. Share a second calendar with that account in Proton and accept the invitation. Edit permission is required for writes. Proton sharing alone does not add the calendar to an existing enrollment. After checking capabilities and tool discovery, use `list_calendars` to confirm the selected aliases. Verify their ownership from the enrollment selection with the owner. The alias list alone cannot identify a calendar by name. The first selected calendar is `default`. Never assume the next is `calendar-2`. If a calendar is missing, use [owner calendar refresh](PROTONLITE.md#refresh-calendar-selection-without-resetting) to update the selection while retaining the existing gateway identity.
 
-From a running managed gateway, after the DAV-only install above, use one command in place of the plain enable command. These are example aliases and labels.
+From a running, upgraded managed gateway, use one command in place of the plain enable command. These are example aliases and labels.
 
 ```sh
 sudo vultimail-dav --enable-calendar \
@@ -55,7 +81,7 @@ sudo vultimail-dav --status
 
 Each profile takes an enrolled alias, six hexadecimal RGB digits and a display name. Supply the full set including `default`. Startup checks the selected aliases and probes each with a read before serving. Status prints the configured mapping. Check the names, colours and event ownership on each client before writing. Each calendar has its own collection URL under `/vulti/ALIAS/`. CalDAV advertises the name and Apple calendar-color property with full opacity. Client overrides can take precedence. This changes no Proton metadata.
 
-Pair using the private commands above after configuring the calendars. New `--with-calendar` credentials grant Contacts plus the configured aliases. Earlier managed credentials retain their original aliases. A change to the underlying default affects every grant for that alias.
+New `--with-calendar` credentials grant Contacts plus the configured calendars. Each grant is tied to both the alias and the calendar identity. If `default` or another alias points to a replacement calendar, existing devices lose access to that alias. Their Contacts and unchanged calendar grants remain active. After checking the replacement and all other served profiles, renew access only on the devices that should receive the entire set.
 
 To extend a confirmed pairing to all currently configured calendars, verify the label and profiles, then run `sudo vultimail-dav --device-calendars pixel` as administrator. The device keeps its username, password and Contacts access. Pending QR tickets are ineligible. To remove calendar access while retaining Contacts, run `sudo vultimail-dav --device-contacts-only pixel`. Other devices are unaffected.
 
@@ -110,6 +136,8 @@ The following steps cover the original private user service, including optional 
 
 
 Use the existing unprivileged enrolled bot account. Do not run as root. Follow the [connector check](CONNECTOR.md#check-and-connect-the-bot) first. If it fails, stop and have the owner check the [private ProtonLite setup](PROTONLITE.md). Use `--contacts-only` for CardDAV alone. This requires connected Contacts with contact_details, contact_create and contact_edit. The default also requires Calendar with event_create and event_edit. It checks the actual MCP tool list and services before listening. It never needs the Proton password.
+
+Manual calendar workers also need the current MCP and owner components. If an alias points to a different calendar, a manual worker refuses to start with the previous binding. Restore the original selection or provision a separate private state directory and fresh pairings for the replacement. Per-device grant renewal is available on the managed gateway.
 
 From this checkout run
 

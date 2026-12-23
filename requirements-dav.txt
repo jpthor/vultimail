@@ -368,7 +368,9 @@ cryptography==51.0.1 \
     --hash=sha256:f6fd4281d300fcdae8e26c8de037ad750eebba51a167199542d3b231992945eb \
     --hash=sha256:f9c18c710877eb0207015c39cc5bb13d923072e3410fa21c0f8dbccd78ca4ef7 \
     --hash=sha256:fe98363c62de07fa9ac1644432df4981eeefede15d14284b75dd365493b0a4dd
-    # via pyjwt
+    # via
+    #   -r requirements.in
+    #   pyjwt
 defusedxml==0.7.1 \
     --hash=sha256:1bb3032db185915b62d7c6209c5a8792be6a32ab2fedacc84e01b52c51aa3e69 \
     --hash=sha256:a352e7e428770286cc899e2542b6cdaedb2b4953ff269a210103ec58f6198a61
@@ -420,6 +422,10 @@ passlib==1.9.6 \
     --hash=sha256:6eb8d453f04020d45c0e3c8004e9a9d3ee3a95a20a4f228cd0ad4ef8f4f04084 \
     --hash=sha256:f9d440ac69d82781df69bc231b1f48b09f8578766c3baed45d2eb734ae320b46
     # via radicale
+phonenumberslite==9.0.46 \
+    --hash=sha256:94f56d6cef6d523fe595352e13b65654a5e61674312b053da3f089eb912b7bad \
+    --hash=sha256:cce019b783dadabbb0f4dd30b8eb21197648291e310e8fbcd534cdc7a5f1a30c
+    # via -r requirements.in
 pika==1.5.2 \
     --hash=sha256:5957406437e5d8d25ff4d214b155bbb2d619e8ba203becbd3f1a842226f4d6d0 \
     --hash=sha256:cd4741ed98af317cb56f10907ddfe9f2e21c6ce9fdf8724b12f72920f3bf4ffc

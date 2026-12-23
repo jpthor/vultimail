@@ -39,7 +39,7 @@ else
   bot=$1
 fi
 install_dav_tools() {
-  install -m 0644 vultimail_dav.py vultimail_import.py requirements-dav.txt deploy/{dav_setup.py,install-tailscale.sh,vultimail-dav-managed.service} "$base/"
+  install -m 0644 phone_regions.py vultimail_dav.py vultimail_import.py requirements-dav.txt deploy/{dav_setup.py,install-tailscale.sh,vultimail-dav-managed.service} "$base/"
   install -m 0755 deploy/vultimail-{dav,setup} /usr/local/bin/
   id -u "$bot" > "$base/dav-bot"
   if [[ $calendar_refresh == yes ]]; then
@@ -58,7 +58,7 @@ if [[ $dav_only == yes || $calendar_refresh == yes ]]; then
     [[ $dav_only == no && -f $base/dav-bot && $(cat "$base/dav-bot") == "$(id -u "$bot")" &&
        -x $base/lite-venv/bin/python && -f $base/protonlite_service.py ]] ||
       { echo 'Specify the installed bot and --calendar-refresh only.' >&2; exit 1; }
-    "$base/lite-venv/bin/python" -I -B -c 'import protonlite, sys; sys.exit(protonlite.__version__ not in ("0.4.0+jpthor.12", "0.4.0+jpthor.12.vulti1"))'
+    "$base/lite-venv/bin/python" -I -B -c 'import protonlite, sys; sys.exit(protonlite.__version__ not in ("0.4.0+jpthor.12", "0.4.0+jpthor.12.vulti1", "0.4.0+jpthor.12.vulti2"))'
     install -m 0644 deploy/{owner,protonlite_service,calendar_invites}.py "$base/"
   fi
   install_dav_tools
@@ -95,7 +95,7 @@ install -d -o root -g root -m 0755 "$base"
 install -d -o root -g root -m 0700 /etc/vultimail
 python3 -m venv "$base/lite-venv"
 "$base/lite-venv/bin/python" -Im pip --isolated install --only-binary=:all: --require-hashes -r requirements-protonlite.txt
-"$base/lite-venv/bin/python" -I -c 'import protonlite; assert protonlite.__version__ == "0.4.0+jpthor.12.vulti1"'
+"$base/lite-venv/bin/python" -I -c 'import protonlite; assert protonlite.__version__ == "0.4.0+jpthor.12.vulti2"'
 # SimpleLogin runs under the owner's HTTP environment. Copy only its standalone
 # client from the verified SDK, keeping Proton session code out of the MCP venv.
 sdk=$("$base/lite-venv/bin/python" -I -c 'from pathlib import Path; import protonlite_provider as p; print(Path(p.__file__).parent)')
@@ -111,7 +111,7 @@ alias_pkg=$("$base/venv/bin/python" -I -c 'import sysconfig; print(sysconfig.get
 install -d -m 0755 "$alias_pkg"
 install -m 0644 "$sdk"/{__init__,simplelogin}.py "$alias_pkg/"
 "$base/venv/bin/python" -I -c 'from protonlite_provider.simplelogin import API'
-install -m 0644 vultimail.py lite.py providers.py native.py suite.py simplelogin.py deploy/check.py "$base/"
+install -m 0644 vultimail_cleanup.py vultimail_backup.py vultimail.py lite.py providers.py native.py suite.py simplelogin.py deploy/check.py "$base/"
 install -m 0755 deploy/vultimail-{mcp,ctl,login,status,connect,arm} /usr/local/bin/
 "$base/venv/bin/python" -I -B -c 'import sys; sys.path.insert(0, "/opt/vultimail"); import vultimail'
 "$base/venv/bin/python" -I -B deploy/cutover.py

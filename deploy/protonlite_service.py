@@ -1,6 +1,7 @@
 """Single-owner, serialized ProtonLite adapter. Only this process loads the session."""
 
 import fcntl
+import hashlib
 import hmac
 import json
 import logging
@@ -20,7 +21,7 @@ POLICY = Path("protonlite.json")
 def session_path():
     from protonlite import __version__
 
-    if __version__ not in ("0.4.0+jpthor.12", "0.4.0+jpthor.12.vulti1"):
+    if __version__ not in ("0.4.0+jpthor.12", "0.4.0+jpthor.12.vulti1", "0.4.0+jpthor.12.vulti2"):
         raise PermissionError(
             "Installed ProtonLite version does not match the service."
         )
@@ -33,6 +34,60 @@ class Deadline(BaseException):
 
 def expired(signum, frame):
     raise Deadline()
+
+
+def fingerprint(*parts):
+    return hashlib.sha256(json.dumps(parts, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def calendar_identity(policy, alias):
+    selected = policy["calendar_id"] if alias == "default" else policy["calendars"][alias]
+    return fingerprint("calendar", policy["user_id"], selected)
+
+
+def bound_calendar(reader, *, action, fields, identity):
+    """Resolve against this process's immutable policy, in the same call as the operation."""
+    operation, args = action, fields
+    if action == "calendar_invitation":
+        operation, args = fields["action"], fields["fields"]
+    if operation in {"calendar", "create_event", "save_event"}:
+        alias = args.get("calendar", "default")
+    elif operation in {"read_event", "update_event", "delete_event"}:
+        handle = args["path"] if operation == "read_event" else args["event_id"]
+        scope, _ = reader.lookup[handle]
+        if not isinstance(scope, tuple) or scope[0] != "calendar":
+            raise PermissionError()
+        alias = scope[1]
+    else:
+        raise PermissionError()
+    if not hmac.compare_digest(identity, calendar_identity(reader.policy, alias)):
+        raise PermissionError()
+    if action == "calendar_invitation":
+        import calendar_invites
+
+        return calendar_invites.schedule(reader, Deadline, **fields)
+    return reader.dispatch(action, fields)
+
+
+def scoped_dispatch(reader, name, args):
+    if name == "bound_calendar":
+        return bound_calendar(reader, **args)
+    if name == "calendar_invitation":
+        import calendar_invites
+
+        return calendar_invites.schedule(reader, Deadline, **args)
+    # Older MCP workers may silently discard the calendar_identity argument.
+    # Only advertise identity support when both processes implement it.
+    pins = name == "list_calendars" and args.pop("supports_pins", False) is True
+    result = reader.dispatch(name, args)
+    if (pins or name == "check_contact_account") and reader.policy.get("user_id"):
+        if name == "list_calendars":
+            result["identities"] = {
+                alias: calendar_identity(reader.policy, alias) for alias in result["calendars"]
+            }
+        if name == "list_calendars" or result.get("matches") is True:
+            result["account_identity"] = fingerprint("account", reader.policy["user_id"])
+    return result
 
 
 def contact_records(reader, page=0, export=False):
@@ -61,6 +116,10 @@ def contact_records(reader, page=0, export=False):
         entry = {"contact_id": reader.handle("contacts", raw["ID"])}
         if export:
             entry["content"] = cards[index]
+        elif any(type(raw.get(k)) is int and raw[k] > 0 for k in ("ModifyTime", "UpdateTime")):
+            # Include the whole index row in the hint. No raw provider identifiers
+            # or private index fields cross IPC. Never treat this as a write ETag.
+            entry["revision"] = fingerprint("contact", raw)
         result["items"].append(entry)
     return result
 
@@ -118,12 +177,8 @@ class Handler(socketserver.StreamRequestHandler):
             try:
                 if name == "contacts" and args.pop("records", False) is True:
                     result = contact_records(reader, **args)
-                elif name == "calendar_invitation":
-                    import calendar_invites
-
-                    result = calendar_invites.schedule(reader, Deadline, **args)
                 else:
-                    result = reader.dispatch(name, args)
+                    result = scoped_dispatch(reader, name, args)
             except (Exception, Deadline) as exc:
                 read_throttle = (name in ("contacts", "read_contact", "check_contact_account")
                                  and getattr(exc, "status", None) == 429)
