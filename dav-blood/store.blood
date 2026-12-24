@@ -22,6 +22,7 @@ struct Store {
     journal: Vec<Change> = [],
     names:Vec<Reservation> = [],
     instance:str="",
+    published_health:str="",
     failure_count:u64 = 0,
     failure_start:u64 = 0,
 }

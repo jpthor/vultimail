@@ -94,7 +94,16 @@ fn publish_health(mut index:Store,health:CollectionHealth) needs {std.os.Libc} {
         if index.health[i].name==health.name {index.health[i]=health.clone();break}
     }
     let marker=index.instance.clone()
-    let _=replace_record(index.config_dir,"health",health_record(index.health,marker)) ?? false
+    // Activity timestamps have second precision. Avoid repeated atomic
+    // renames of identical health data while holding the gateway lock.
+    let record=health_record(index.health,marker)
+    if record==index.published_health {return}
+    if replace_record(index.config_dir,"health",record) ?? false {
+        index.published_health=move record
+    } else {
+        // A failed rename may have an uncertain outcome. Retry next time.
+        index.published_health=""
+    }
 }
 
 test "health records deduplicate failed writes and never store resource paths" {
