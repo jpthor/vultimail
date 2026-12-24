@@ -11,7 +11,7 @@
 #include <sys/stat.h>
 #include <termios.h>
 #include <time.h>
-#include <poll.h>
+#include <sys/select.h>
 #include <unistd.h>
 
 static int private_mode(int fd, mode_t mode) {
@@ -181,10 +181,14 @@ int32_t vm_auth_human(const uint8_t *url,size_t n,uint64_t expires) {
     const char end[]="\nAfter completing verification, type YES and press Enter. Anything else cancels.\n";
     if(write(fd,start,sizeof(start)-1)!=(ssize_t)sizeof(start)-1 ||
        write(fd,url,n)!=(ssize_t)n || write(fd,end,sizeof(end)-1)!=(ssize_t)sizeof(end)-1) goto done;
-    struct pollfd poller={fd,POLLIN,0};
-    int r=poll(&poller,1,(int)(limit*1000));
+    if(fd>=FD_SETSIZE) goto done;
+    fd_set input;
+    FD_ZERO(&input);
+    FD_SET(fd,&input);
+    struct timeval timeout={.tv_sec=(time_t)limit};
+    int r=select(fd+1,&input,NULL,NULL,&timeout);
     if(!r) result=-1;
-    if(r!=1 || poller.revents!=POLLIN || tcgetpgrp(fd)!=getpgrp()) goto done;
+    if(r!=1 || !FD_ISSET(fd,&input) || tcgetpgrp(fd)!=getpgrp()) goto done;
     char answer[8];
     if(read(fd,answer,sizeof(answer))!=4 || memcmp(answer,"YES\n",4)) goto done;
     time_t after=time(NULL);
