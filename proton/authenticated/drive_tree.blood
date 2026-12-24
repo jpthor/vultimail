@@ -4,7 +4,7 @@ namespace proton
 // supplies an API identifier, storage endpoint or account credential.
 struct DriveNode {
     share: str, address_id: str, email: str, signer: str,
-    id: str, key: str, hash_key: str, shared: str = "",
+    id: str, key: str, hash_key: str, shared: str = "", path: str = "",
 }
 struct DriveRow {
     id: str, name: str, directory: bool, size: u64, revision: str,
@@ -185,6 +185,7 @@ fn drive_absolute_folder(mut a: Account,path: str) -> Option<DriveNode> needs { 
                 if key=="" {return .None}
                 node.key=move key
                 node.id=row.id.clone()
+                node.path=drive_join(node.path,part)
                 node.shared=""
                 if link.get("SharingDetails") is .Some(info) {node.shared=provider_string(info,"ShareID")}
                 node.hash_key=""

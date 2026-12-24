@@ -95,6 +95,24 @@ reviewed snapshot and an unused path outside the versions folder. The
 snapshot is retained. File operations on the normal tree can still change
 these copies, so use independent backups for long-term retention.
 
+## Tree management
+
+With `tree_write`, review the exact path, type and ETag before moving,
+copying or deleting a file or directory. `copy_directory` accepts at most
+100 descendants, subject to the file limits below. Targets must be unused.
+Replacing a file using `upload_file` with an ETag moves the reviewed link
+into `VultiMail Versions` first. These steps are independent writes. A
+failure can leave a partial copy or only the original in Versions. Inspect
+the affected paths before taking further action.
+
+`trash_drive_item` moves an item into `VultiMail Recovery`. Review it with
+`list_drive_trash` before using `restore_drive_item` to move it back to an
+unused path. `trash_file` still sends files to provider Trash.
+`delete_resource` and `delete_directory` request permanent deletion. Get
+explicit approval for the entire tree and repeat its exact path in
+`confirm_path`. A directory ETag identifies the directory and does not
+guard against concurrent changes to its descendants.
+
 ## Limits and validation
 
 Files must be nonempty and at most 5 MiB. The owner processes at most 49

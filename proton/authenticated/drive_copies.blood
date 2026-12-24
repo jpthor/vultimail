@@ -88,7 +88,7 @@ priv fn copy_page(a:Account,parent:DriveNode,rows:Vec<DriveRow>,args:std.json.Do
     "{\"items\":[${std.text.join(items,",")}],\"more\":$more}"
 }
 
-priv fn reviewed_copy(mut a:Account,path:str,tag:str) -> str needs {Vault,ProtonCurl,std.sys.Random} {
+fn reviewed_copy(mut a:Account,path:str,tag:str) -> str needs {Vault,ProtonCurl,std.sys.Random} {
     if tag.len()!=64 {return ""}
     let .Some((folder,name))=drive_split(path) else {return ""}
     let .Some(parent)=drive_folder(mut a,folder) else {return ""}
@@ -101,7 +101,7 @@ priv fn reviewed_copy(mut a:Account,path:str,tag:str) -> str needs {Vault,Proton
     ""
 }
 
-priv fn put_copy(mut a:Account,node:DriveNode,name:str,data:std.json.DocNode) -> bool needs {Vault,ProtonCurl,std.sys.Random} {
+fn put_copy(mut a:Account,node:DriveNode,name:str,data:std.json.DocNode) -> bool needs {Vault,ProtonCurl,std.sys.Random} {
     let mime=provider_string(data,"type")
     if mime=="" {mime="application/octet-stream"}
     drive_store_in(mut a,node,name,provider_string(data,"base64"),mime)==r#"{"created":true}"#
@@ -129,7 +129,7 @@ fn drive_publish(mut a:Account,op:str,args:std.json.DocNode) -> str needs { Vaul
     if op=="unshare_file" && owner_fields(args,["alias","filename","etag"]) {
         let .Some(rows)=drive_children(mut a,node) else {return "null"}
         for row in rows {
-            if row.name!=name || !std.crypto.ct_eq(copy_token(a,node,row,alias),tag) {continue}
+            if row.directory || row.name!=name || !std.crypto.ct_eq(copy_token(a,node,row,alias),tag) {continue}
             let raw=drive_api(mut a,"/drive/shares/${node.share}/folders/${node.id}/trash_multiple","POST","{\"LinkIDs\":[${quoted(row.id)}]}")
             let doc=obj(raw)
             if !doc.is_empty() && doc.root().get("Responses").is_some() && drive_success(raw,row.id) {

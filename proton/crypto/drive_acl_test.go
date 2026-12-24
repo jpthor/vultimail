@@ -20,7 +20,8 @@ import (
 )
 
 // Only the isolated owner with synthetic HTTP, account and storage fixtures.
-func TestDriveACL(t *testing.T) {
+func startDriveFixture(t *testing.T, scope record) (string, func(string, record), func(string, record) record) {
+	t.Helper()
 	bin := os.Getenv("VULTIMAIL_AUTH_MOCK_BIN")
 	if bin == "" {
 		t.Skip("mock-linked owner required")
@@ -28,7 +29,7 @@ func TestDriveACL(t *testing.T) {
 	if !filepath.IsAbs(bin) || filepath.Base(bin) != "vultimail-auth-mock" {
 		t.Fatal("invalid fixture binary")
 	}
-	dir := fixture[string](t)(os.MkdirTemp("/tmp", "vm-acl-"))
+	dir := fixture[string](t)(os.MkdirTemp("/tmp", "vm-drive-"))
 	t.Cleanup(func() { os.RemoveAll(dir) })
 	t.Setenv("VM_DRIVE_FIXTURE", dir)
 	write := func(name string, value record) {
@@ -38,7 +39,11 @@ func TestDriveACL(t *testing.T) {
 		}
 	}
 	key := strings.Repeat("a", 64)
-	write("policy.json", record{"fingerprint": strings.Repeat("A", 40), "token": key, "user_id": "fixture-owner", "address": "fixture@example.invalid", "mail": true, "blocked_senders": []string{}, "drive_root": "Folder", "drive_grants": []string{"tree", "upload", "download", "file_edit", "shares", "acl"}, "drive_shares": record{"team": "Public"}})
+	policy := record{"fingerprint": strings.Repeat("A", 40), "token": key, "user_id": "fixture-owner", "address": "fixture@example.invalid", "mail": true, "blocked_senders": []string{}}
+	for key, value := range scope {
+		policy[key] = value
+	}
+	write("policy.json", policy)
 	write("users.json", record{"Code": 1000, "User": record{"ID": "fixture-owner"}})
 	TestDriveFixture(t)
 	cmd := exec.Command(bin)
@@ -74,6 +79,11 @@ func TestDriveACL(t *testing.T) {
 		}
 		return result
 	}
+	return dir, write, call
+}
+
+func TestDriveACL(t *testing.T) {
+	dir, write, call := startDriveFixture(t, record{"drive_root": "Folder", "drive_grants": []string{"tree", "upload", "download", "file_edit", "shares", "acl"}, "drive_shares": record{"team": "Public"}})
 	route := func(method, endpoint string) string {
 		return fmt.Sprintf("drive-%x", sha256.Sum256([]byte(method+" /drive/v2/shares/A/"+endpoint)))
 	}

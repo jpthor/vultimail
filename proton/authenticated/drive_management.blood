@@ -1,0 +1,228 @@
+namespace proton
+
+fn drive_tree_op(op:str) -> bool {
+    match op {
+        "create_directory" | "move_file" | "move_directory" | "copy_directory" |
+        "delete_directory" | "delete_resource" | "list_drive_trash" |
+        "trash_drive_item" | "restore_drive_item" => true,
+        _=>false,
+    }
+}
+
+priv fn transfer_paths(source:str,destination:str) -> bool {
+    if source=="" || destination=="" || !drive_path(source) || !drive_path(destination) {return false}
+    let src=filter_fold(source)
+    let dst=filter_fold(destination)
+    dst!=src && !dst.starts_with("$src/")
+}
+
+priv fn recovery_allowed(op:str,path:str,dest:str) -> bool {
+    if !drive_path(path) || path=="" {return false}
+    let first=filter_fold(path.split("/")[0])
+    let recovery=filter_fold("VultiMail Recovery")
+    if op=="trash_drive_item" {return first!=recovery && first!=filter_fold("VultiMail Versions")}
+    op=="restore_drive_item" && transfer_paths(path,dest) && path.starts_with("VultiMail Recovery/") &&
+        filter_fold(dest.split("/")[0])!=recovery
+}
+
+struct ReviewedLink { parent:DriveNode, row:DriveRow }
+
+priv fn reviewed_link(mut a:Account,path:str,tag:str,directory:bool) -> Option<ReviewedLink>
+    needs { Vault, ProtonCurl, std.sys.Random } {
+    if tag.len()!=64 {return .None}
+    let .Some((folder,name))=drive_split(path) else {return .None}
+    let .Some(parent)=drive_folder(mut a,folder) else {return .None}
+    let .Some(rows)=drive_children(mut a,parent) else {return .None}
+    for row in rows {
+        if row.name==name && row.directory==directory && std.crypto.ct_eq(tag,drive_handle(a,parent,row)) {
+            return .Some(ReviewedLink {parent:move parent,row:row.clone()})
+        }
+    }
+    .None
+}
+
+priv fn vacant(mut a:Account,path:str) -> Option<DriveNode> needs { Vault, ProtonCurl, std.sys.Random } {
+    let .Some((folder,name))=drive_split(path) else {return .None}
+    let .Some(parent)=drive_folder(mut a,folder) else {return .None}
+    let .Some(rows)=drive_children(mut a,parent) else {return .None}
+    for row in rows {
+        if filter_fold(row.name)==filter_fold(name) {return .None}
+    }
+    .Some(move parent)
+}
+
+priv fn mkdir_drive(mut a:Account,path:str) -> bool needs { Vault, ProtonCurl, std.sys.Random } {
+    let request=obj("{\"name\":${quoted(path)}}")
+    !request.is_empty() && drive_change(mut a,"create_folder",request.root())==r#"{"created":true}"#
+}
+
+// Support folders belong to the selected private root, never the account-wide Trash.
+priv fn support_folder(mut a:Account,name:str,create:bool) -> Option<bool> needs { Vault, ProtonCurl, std.sys.Random } {
+    let .Some(root)=drive_folder(mut a,"") else {return .None}
+    let .Some(rows)=drive_children(mut a,root) else {return .None}
+    let found=false
+    for row in rows {
+        if filter_fold(row.name)!=filter_fold(name) {continue}
+        if found || !row.directory || row.name!=name {return .None}
+        found=true
+    }
+    if !found && create {return if mkdir_drive(mut a,name) {.Some(true)} else {.None}}
+    .Some(found)
+}
+
+priv fn transfer_link(mut a:Account,path:str,dest:str,tag:str,directory:bool) -> bool
+    needs { Vault, ProtonCurl, std.sys.Random } {
+    if !transfer_paths(path,dest) {return false}
+    let .Some((_,leaf))=drive_split(dest) else {return false}
+    let .Some(target)=vacant(mut a,dest) else {return false}
+    let .Some(item)=reviewed_link(mut a,path,tag,directory) else {return false}
+    if item.parent.share!=target.share || item.row.id==target.id {return false}
+    let link=obj(item.row.raw)
+    if link.is_empty() {return false}
+    let data=drive_new(target,leaf,"rename")
+    if !data.starts_with("{") {return false}
+    let route="/drive/shares/${target.share}/links/${item.row.id}"
+    let fields="\"NameSignatureEmail\":${quoted(target.email)},${data[1..data.len()]}"
+    if item.parent.id==target.id {
+        let original=provider_string(link.root(),"Hash")
+        if original=="" {return false}
+        let body="{\"OriginalHash\":${quoted(original)},$fields"
+        return drive_success(drive_api(mut a,"$route/rename","PUT",body),item.row.id)
+    }
+    let pass=provider_string(link.root(),"NodePassphrase")
+    if pass=="" {return false}
+    let wrapped=drive_rpc("rewrap","\"Node\":${item.parent.key},\"Signer\":${target.key},\"Data\":${quoted(pass)}")
+    if !wrapped.starts_with("-----BEGIN PGP MESSAGE-----") {return false}
+    let body="{\"ParentLinkID\":${quoted(target.id)},\"NodePassphrase\":${quoted(wrapped)},$fields"
+    drive_success(drive_api(mut a,"$route/move","PUT",body),item.row.id)
+}
+
+fn drive_replace(mut a:Account,path:str,tag:str,encoded:str,mime:str) -> str needs { Vault, ProtonCurl, std.sys.Random } {
+    if reviewed_link(mut a,path,tag,false).is_none() {return "null"}
+    let nonce=owner_nonce() ?? return "null"
+    let stamp=std.json.decode<u64>(drive_rpc("timestamp",r#""Data":"""#)) ?? return "null"
+    let previous="VultiMail Versions/${version_prefix(path)}$stamp-${nonce[0..16]}"
+    if support_folder(mut a,"VultiMail Versions",true)!=.Some(true) {return "null"}
+    if !transfer_link(mut a,path,previous,tag,false) {return "null"}
+    // The source link is retained even if installing the replacement fails.
+    if drive_store_file(mut a,path,encoded,mime)!=r#"{"created":true}"# {return "null"}
+    "{\"path\":${quoted(path)},\"previous\":${quoted(previous)},\"new_link\":true}"
+}
+
+struct DriveCopyItem { path:str,dest:str,tag:str,directory:bool }
+
+// Plan the entire bounded tree before creating anything. Check every link
+// again as it is consumed. Never clean up or replay writes after an error.
+priv fn copy_tree(mut a:Account,path:str,dest:str,tag:str) -> str needs { Vault, ProtonCurl, std.sys.Random } {
+    if !transfer_paths(path,dest) || vacant(mut a,dest).is_none() {return "null"}
+    let queue:Vec<DriveCopyItem>=[DriveCopyItem {path:path.clone(),dest:dest.clone(),tag:tag.clone(),directory:true}]
+    for i in 0..101 {
+        if i>=queue.len() {break}
+        let item=queue[i].clone()
+        if !item.directory {continue}
+        let .Some(link)=reviewed_link(mut a,item.path,item.tag,true) else {return "null"}
+        let .Some(node)=drive_folder(mut a,item.path) else {return "null"}
+        if link.row.id!=node.id || link.parent.share!=node.share {return "null"}
+        let .Some(children)=drive_children(mut a,node) else {return "null"}
+        let names=Set.new<str>()
+        for child in children {
+            let src=drive_join(item.path,child.name)
+            let dst=drive_join(item.dest,child.name)
+            let id=drive_handle(a,node,child)
+            if queue.len()>100 || id=="" || (!child.directory && child.size>5242880) ||
+               !names.insert(filter_fold(child.name)) || !drive_path(src) || !drive_path(dst) {return "null"}
+            queue.push(DriveCopyItem {path:move src,dest:move dst,tag:move id,directory:child.directory})
+        }
+    }
+    for entry in queue {
+        if entry.directory {
+            if reviewed_link(mut a,entry.path,entry.tag,true).is_none() || !mkdir_drive(mut a,entry.dest) {return "null"}
+        } else {
+            let .Some((folder,name))=drive_split(entry.dest) else {return "null"}
+            let data=obj(reviewed_copy(mut a,entry.path,entry.tag))
+            if data.is_empty() {return "null"}
+            let .Some(parent)=drive_folder(mut a,folder) else {return "null"}
+            if !put_copy(mut a,parent,name,data.root()) {return "null"}
+        }
+    }
+    "{\"path\":${quoted(dest)},\"entries\":${queue.len()}}"
+}
+
+priv fn recovery_page(mut a:Account,args:std.json.DocNode) -> str needs { Vault, ProtonCurl, std.sys.Random } {
+    if !owner_fields(args,["limit","offset"]) {return "null"}
+    for key in ["limit","offset"] {
+        if args.get(key) is .Some(v) && v.as_u64().is_none() {return "null"}
+    }
+    let limit=unsigned_arg(args,"limit",50)
+    let offset=unsigned_arg(args,"offset",0)
+    if offset>100000 || limit<1 || limit>50 {return "null"}
+    let name="VultiMail Recovery"
+    let .Some(found)=support_folder(mut a,name,false) else {return "null"}
+    if !found {return r#"{"items":[],"more":false}"#}
+    let .Some(folder)=drive_folder(mut a,name) else {return "null"}
+    let .Some(rows)=drive_children(mut a,folder) else {return "null"}
+    let items:Vec<str>=[]
+    for index in std.num.min(offset,rows.len())..std.num.min(rows.len(),offset+limit) {
+        let row=rows[index]
+        let etag=drive_handle(a,folder,row)
+        if etag=="" {return "null"}
+        items.push("{\"path\":${quoted(drive_join(name,row.name))},\"collection\":${row.directory},\"etag\":\"$etag\"}")
+    }
+    "{\"items\":[${std.text.join(items,",")}],\"more\":${rows.len()>offset+limit}}"
+}
+
+fn drive_manage_tree(mut a:Account,op:str,args:std.json.DocNode) -> str needs { Vault, ProtonCurl, std.sys.Random } {
+    if op=="list_drive_trash" {return recovery_page(mut a,args)}
+    let path=provider_string(args,"path")
+    let .Some((_,name))=drive_split(path) else {return "null"}
+    let tag=provider_string(args,"etag")
+    let destination=provider_string(args,"destination")
+    if op=="create_directory" {
+        if !owner_fields(args,["path"]) || !mkdir_drive(mut a,path) {return "null"}
+        return "{\"path\":${quoted(path)}}"
+    }
+    if op=="delete_directory" || op=="delete_resource" {
+        let directory=op=="delete_directory"
+        if directory {
+            if !owner_fields(args,["path","etag","confirm_path"]) || path!=provider_string(args,"confirm_path") {return "null"}
+        } else if !owner_fields(args,["service","path","etag"]) || provider_string(args,"service")!="drive" {return "null"}
+        let .Some(item)=reviewed_link(mut a,path,tag,directory) else {return "null"}
+        let route="/drive/shares/${item.parent.share}/folders/${item.parent.id}/delete_multiple"
+        let raw=drive_api(mut a,route,"POST","{\"LinkIDs\":[${quoted(item.row.id)}]}")
+        let doc=obj(raw)
+        if doc.is_empty() || doc.root().get("Responses").is_none() || !drive_success(raw,item.row.id) {return "null"}
+        let key=if directory {"deleted_tree"} else {"deleted"}
+        return "{\"$key\":${quoted(path)}}"
+    }
+    let directory=op=="move_directory"
+    if op=="trash_drive_item" || op=="restore_drive_item" {
+        if !recovery_allowed(op,path,destination) {return "null"}
+        if args.get("directory") is .Some(value) && value.as_bool().is_none() {return "null"}
+        directory=provider_bool(args,"directory")
+        if op=="trash_drive_item" {
+            if !owner_fields(args,["path","etag","directory"]) || reviewed_link(mut a,path,tag,directory).is_none() {return "null"}
+            let suffix=owner_nonce() ?? return "null"
+            destination="VultiMail Recovery/${suffix[0..24]}-$name"
+            if !drive_path(destination) || support_folder(mut a,"VultiMail Recovery",true)!=.Some(true) {return "null"}
+        } else if !owner_fields(args,["path","etag","destination","directory"]) {return "null"}
+    } else {
+        if !owner_fields(args,["path","etag","destination"]) {return "null"}
+        if op=="copy_directory" {return copy_tree(mut a,path,destination,tag)}
+        if op!="move_file" && op!="move_directory" {return "null"}
+    }
+    if !transfer_link(mut a,path,destination,tag,directory) {return "null"}
+    "{\"path\":${quoted(destination)}}"
+}
+
+@tag("generated")
+test "Drive transfers reject descendants and recovery stays inside its namespace" (seed:u64,mut tape:std.Tape) {
+    let path="dir-${tape.pick(1000)}/item-${tape.pick(1000)}"
+    assert !transfer_paths(path,path)
+    assert !transfer_paths(path,"$path/child")
+    assert !transfer_paths(path,"../$path")
+    assert transfer_paths(path,"new/$path")
+    assert !recovery_allowed("trash_drive_item","VultiMail Versions/$path","")
+    assert !recovery_allowed("restore_drive_item",path,"new/$path")
+    assert !recovery_allowed("restore_drive_item","VultiMail Recovery/$path","VultiMail Recovery/other")
+    assert recovery_allowed("restore_drive_item","VultiMail Recovery/$path","new/$path")
+}

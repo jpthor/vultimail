@@ -251,6 +251,8 @@ func driveCrypto(r *Request) []byte {
 	}
 	defer node.ClearPrivateParams()
 	switch q.Kind {
+	case "rewrap":
+		return driveRewrap(node, &q)
 	case "invite":
 		return driveInvitation(node, &q)
 	case "open":
@@ -305,4 +307,45 @@ func driveCrypto(r *Request) []byte {
 		return driveNew(&q, node, signer)
 	}
 	return nil
+}
+
+// On a cross-directory move Proton expects the original data packet. Bind
+// its session key to the new parent using the provider's OpenPGP library.
+func driveRewrap(parent *pgp.KeyRing, q *driveArgs) []byte {
+	target := driveRing(q.Signer)
+	if target == nil {
+		return nil
+	}
+	defer target.ClearPrivateParams()
+	message, err := pgp.NewPGPMessageFromArmored(q.Data)
+	if err != nil {
+		return nil
+	}
+	parts, err := message.SplitMessage()
+	if err != nil {
+		return nil
+	}
+	session, err := parent.DecryptSessionKey(parts.GetBinaryKeyPacket())
+	if err != nil {
+		return nil
+	}
+	defer session.Clear()
+	data := parts.GetBinaryDataPacket()
+	plain, err := session.Decrypt(data)
+	if err != nil {
+		return nil
+	}
+	defer clear(plain.GetBinary())
+	if len(plain.GetBinary()) == 0 || len(plain.GetBinary()) > 8192 {
+		return nil
+	}
+	packet, err := target.EncryptSessionKey(session)
+	if err != nil {
+		return nil
+	}
+	wrapped, err := pgp.NewPGPSplitMessage(packet, data).GetArmored()
+	if err != nil {
+		return nil
+	}
+	return []byte(wrapped)
 }

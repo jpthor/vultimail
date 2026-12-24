@@ -131,12 +131,19 @@ fn drive_upload(mut a: Account,op: str,args: std.json.DocNode) -> str needs { Va
         return drive_store_file(mut a,path,provider_string(doc.root(),"base64"),"application/octet-stream")
     }
     if !owner_fields(args,["path","content","content_base64","etag"]) {return "null"}
-    if args.get("etag") is .Some(v) && (v.as_str() ?? "?")!="" {return "null"}
+    if args.get("etag") is .Some(v) && !v.is_str() {return "null"}
     let text=provider_string(args,"content")
     let encoded=provider_string(args,"content_base64")
     if args.get("content") is .Some(v) && !v.is_null() && (!v.is_str() || text=="") {return "null"}
     if args.get("content_base64") is .Some(v) && !v.is_null() && (!v.is_str() || encoded=="") {return "null"}
     if (text=="")== (encoded=="") {return "null"}
     if text!="" {encoded=drive_rpc("encode","\"Data\":${quoted(text)}")}
-    drive_store_file(mut a,path,encoded,if text!="" {"text/plain"} else {"application/octet-stream"})
+    let mime=if text!="" {"text/plain"} else {"application/octet-stream"}
+    let tag=provider_string(args,"etag")
+    if tag!="" {
+        if !drive_permitted(a.drive_grants,"snapshot_file") || encoded.len()>6990508 ||
+           drive_rpc("validate","\"Block\":${quoted(encoded)}")!="ok" {return "null"}
+        return drive_replace(mut a,path,tag,encoded,mime)
+    }
+    drive_store_file(mut a,path,encoded,mime)
 }

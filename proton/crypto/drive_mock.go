@@ -4,6 +4,7 @@ package main
 
 import (
 	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -31,9 +32,23 @@ func driveTransfer(q driveWire, target string, data []byte) (int, []byte) {
 			return 0, nil
 		}
 	}
-	payload := readPrivate(path)
+	payload := driveFixtureListing(dir, path)
 	if payload == nil {
 		return 0, nil
 	}
 	return 200, payload
+}
+
+// State transitions are optional fixture files, keyed entirely by two
+// route digests. They simulate the next provider listing after a write.
+func driveFixtureListing(dir, path string) []byte {
+	trigger := readPrivate(path + ".after")
+	if len(trigger) == 64 {
+		if _, err := hex.DecodeString(string(trigger)); err == nil {
+			if _, err := os.Lstat(filepath.Join(dir, "drive-"+string(trigger)+".request")); err == nil {
+				return readPrivate(path + ".changed")
+			}
+		}
+	}
+	return readPrivate(path)
 }

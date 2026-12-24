@@ -16,8 +16,8 @@ type driveWire struct {
 // Enforce a second boundary at the transport. Only the owner's fixed JSON
 // endpoints receive a Proton UID/bearer token. Storage receives only a block token.
 var driveRead = regexp.MustCompile(`^/drive/shares(/[a-zA-Z0-9_=-]{1,512}(/(links/[a-zA-Z0-9_=-]{1,512}(/revisions/[a-zA-Z0-9_=-]{1,512}/verification)?|folders/[a-zA-Z0-9_=-]{1,512}/children\?Page=[0-9]{1,3}&PageSize=100|files/[a-zA-Z0-9_=-]{1,512}/revisions/[a-zA-Z0-9_=-]{1,512}\?FromBlockIndex=[0-9]{1,3}&PageSize=50))?)?$`)
-var drivePost = regexp.MustCompile(`^/drive/(blocks|shares/[a-zA-Z0-9_=-]{1,512}/(files|folders|folders/[a-zA-Z0-9_=-]{1,512}/trash_multiple))$`)
-var drivePut = regexp.MustCompile(`^/drive/shares/[a-zA-Z0-9_=-]{1,512}/(links/[a-zA-Z0-9_=-]{1,512}/rename|files/[a-zA-Z0-9_=-]{1,512}/revisions/[a-zA-Z0-9_=-]{1,512})$`)
+var drivePost = regexp.MustCompile(`^/drive/(blocks|shares/[a-zA-Z0-9_=-]{1,512}/(files|folders|folders/[a-zA-Z0-9_=-]{1,512}/(trash_multiple|delete_multiple)))$`)
+var drivePut = regexp.MustCompile(`^/drive/shares/[a-zA-Z0-9_=-]{1,512}/(links/[a-zA-Z0-9_=-]{1,512}/(rename|move)|files/[a-zA-Z0-9_=-]{1,512}/revisions/[a-zA-Z0-9_=-]{1,512})$`)
 var driveAudience = regexp.MustCompile(`^/drive/(v2/shares/[a-zA-Z0-9_=-]{1,512}/(members|invitations|external-invitations)|shares/[a-zA-Z0-9_=-]{1,512}/urls)$`)
 var driveInvite = regexp.MustCompile(`^/drive/v2/shares/[a-zA-Z0-9_=-]{1,512}/(invitations|external-invitations)$`)
 var driveMember = regexp.MustCompile(`^/drive/v2/shares/[a-zA-Z0-9_=-]{1,512}/(members|invitations|external-invitations)/[a-zA-Z0-9_=-]{1,512}$`)

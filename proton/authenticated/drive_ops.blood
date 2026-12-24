@@ -1,6 +1,8 @@
 namespace proton
 
 fn drive_operation(op: str, args: std.json.DocNode) -> bool {
+    if op=="delete_resource" {return provider_string(args,"service")=="drive"}
+    if drive_tree_op(op) {return true}
     match op {
         "list_drive_acl" | "manage_drive_acl" => true,
         "list_file_versions" | "snapshot_file" | "restore_file_version" |
@@ -13,6 +15,7 @@ fn drive_operation(op: str, args: std.json.DocNode) -> bool {
 }
 
 fn drive_permitted(grants: Vec<str>, op: str) -> bool {
+    if drive_tree_op(op) {return drive_copy_scope(grants) && grants.contains("tree_write")}
     match op {
         "list_drive_acl" | "manage_drive_acl" => drive_copy_scope(grants) && grants.contains("shares") && grants.contains("acl"),
         "list_file_versions" | "snapshot_file" | "restore_file_version" => drive_copy_scope(grants) && grants.contains("tree_write"),
@@ -35,9 +38,12 @@ fn drive_split(path: str) -> Option<(str,str)> {
 }
 
 fn drive_handle(a: Account, folder: DriveNode, row: DriveRow) -> str {
-    if !a.drive_grants.contains("file_edit") || row.directory || row.revision=="" || a.seed=="" {return ""}
+    if !a.drive_grants.contains("file_edit") || a.seed=="" {return ""}
+    if row.directory {
+        if !drive_permitted(a.drive_grants,"move_directory") {return ""}
+    } else if row.revision=="" {return ""}
     let fields: Vec<str> = [a.seed.clone(),a.expected.clone(),folder.share.clone(),folder.id.clone(),
-        row.name.clone(),row.id.clone(),row.revision.clone()]
+        folder.path.clone(),if row.directory {"folder"} else {"file"},row.name.clone(),row.id.clone(),row.revision.clone()]
     fixture_digest(std.json.encode(fields))
 }
 
@@ -143,7 +149,7 @@ fn drive_change(mut a: Account, op: str, args: std.json.DocNode) -> str needs { 
     let hash=""
     for row in rows {
         if target!="" && filter_fold(target)==filter_fold(row.name) {return "null"}
-        if !creating && row.name==name {
+        if !creating && !row.directory && row.name==name {
             let expected=drive_handle(a,folder,row)
             if expected=="" || !std.crypto.ct_eq(expected,provider_string(args,"file_id")) {return "null"}
             id=row.id.clone()
@@ -175,6 +181,7 @@ fn drive_change(mut a: Account, op: str, args: std.json.DocNode) -> str needs { 
 
 fn drive_request(mut a: Account, op: str, args: std.json.DocNode) -> str needs { Vault, ProtonCurl, std.sys.Random } {
     if a.failed || a.drive_root=="" || !drive_permitted(a.drive_grants,op) {return "null"}
+    if drive_tree_op(op) {return drive_manage_tree(mut a,op,args)}
     match op {
         "list_drive_acl" | "manage_drive_acl" => drive_acl(mut a,op,args),
         "probe" | "drive" | "search_files" => drive_listing(mut a,op,args),
@@ -258,7 +265,9 @@ impl verify.Model<DriveAccess,DriveAction> for DriveModel {
                 broken.push(verify.FailureId.invariant("drive",.Custom("incorrect sharing scope")))
             }
         }
-        for name in ["list_file_versions","snapshot_file","restore_file_version"] {
+        for name in ["list_file_versions","snapshot_file","restore_file_version","create_directory","move_file",
+                     "move_directory","copy_directory","delete_directory","delete_resource","list_drive_trash",
+                     "trash_drive_item","restore_drive_item"] {
             if drive_permitted(grants,name)!=(copy && state.versions) {
                 broken.push(verify.FailureId.invariant("drive",.Custom("incorrect version scope")))
             }
@@ -270,7 +279,7 @@ impl verify.Model<DriveAccess,DriveAction> for DriveModel {
            drive_permitted(grants,"copy_file")!=(state.upload && state.download) ||
            drive_permitted(grants,"trash_file")!=state.edit ||
            drive_permitted(grants,"rename_file")!=state.edit ||
-           drive_permitted(grants,"delete_directory") || drive_permitted(grants,"api") {
+           drive_permitted(grants,"api") {
             broken.push(verify.FailureId.invariant("drive",.Custom("incorrect Drive scope")))
         }
     }
