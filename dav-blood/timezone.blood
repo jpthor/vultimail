@@ -233,7 +233,7 @@ fn local_times(text:str) -> Option<CivilEvent> needs {std.os.Libc} {
 }
 
 fn civil_time(card:str) -> bool {
-    card.contains("DTSTART;") && card.replace("\r\n ","").replace("\r\n\t","").contains("DTSTART;TZID=")
+    card.replace("\r\n","\n").replace("\n ","").replace("\n\t","").contains("\nDTSTART;TZID=")
 }
 
 // Modern TZif files supply a POSIX rule after their final explicit change.

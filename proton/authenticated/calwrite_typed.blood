@@ -90,7 +90,8 @@ fn typed_edit(fields: std.json.DocNode, previous: str) -> Option<str> needs { st
         let key = line.split(":")[0].split(";")[0]
         if !inside {
             if line=="BEGIN:VEVENT" {inside=true}
-            else if line!="BEGIN:VCALENDAR" && line!="VERSION:2.0" && !line.starts_with("PRODID:") {return .None}
+            else if line!="BEGIN:VCALENDAR" && line!="VERSION:2.0" && line!="CALSCALE:GREGORIAN" &&
+                !line.starts_with("PRODID:") {return .None}
             body.push("$line\r\n")
             continue
         }
@@ -99,7 +100,8 @@ fn typed_edit(fields: std.json.DocNode, previous: str) -> Option<str> needs { st
             replacements.lookup("DTSTART").is_some() {return .None}
         if key!="EXDATE" && !seen.insert(key.clone()) {return .None}
         if replacements.lookup(key).is_some() && line.starts_with("$key;") &&
-            !line.starts_with("DTSTART;TZID=") && !line.starts_with("DTEND;TZID=") {return .None}
+            !line.starts_with("DTSTART;TZID=") && !line.starts_with("DTEND;TZID=") &&
+            !line.starts_with("DTSTART;VALUE=DATE-TIME:") && !line.starts_with("DTEND;VALUE=DATE-TIME:") {return .None}
         if replacements.lookup(key).is_some() { continue }
         if line=="END:VEVENT" {
             for name in ["DTSTART","DTEND","SUMMARY","LOCATION","DESCRIPTION"] {
@@ -147,5 +149,10 @@ test "typed description changes retain all-day and local-zone timing" {
         assert typed_edit(times.root(),day).is_none()
         let moved=typed_edit(times.root(),event) ?? {assert false;return}
         assert !moved.contains("TZID=") && moved.contains("DTSTART:20261224T120000Z")
+        let explicit=event.replace("VERSION:2.0","CALSCALE:GREGORIAN\r\nVERSION:2.0")
+            .replace("TZID=Asia/Kathmandu:20261224T100000","VALUE=DATE-TIME:20261224T100000Z")
+            .replace("TZID=Asia/Kathmandu:20261224T110000","VALUE=DATE-TIME:20261224T110000Z")
+        let retimed=typed_edit(times.root(),explicit) ?? {assert false;return}
+        assert retimed.contains("DTSTART:20261224T120000Z") && !retimed.contains(";VALUE=DATE-TIME")
     }
 }

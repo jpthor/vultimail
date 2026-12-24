@@ -20,7 +20,7 @@ fn configured_event(body:str,reading:bool) -> Option<Metadata> needs {std.os.Lib
         if (c<32 && c!=9 && c!=10 && c!=13) || c==65534 || c==65535 {return .None}
     }
     let text=body.clone()
-    if reading && body.contains("ATTENDEE") {
+    if reading && (body.contains("ATTENDEE") || body.contains("\n ") || body.contains("\n\t")) {
         text=""
         for line in body.replace("\r\n","\n").replace("\n ","").replace("\n\t","").split("\n") {
             if line.starts_with("ATTENDEE;") || line.starts_with("ATTENDEE:") {continue}
@@ -29,16 +29,20 @@ fn configured_event(body:str,reading:bool) -> Option<Metadata> needs {std.os.Lib
     }
     if !civil_time(text) {return configured_resource(text,false,true)}
     let civil=local_times(text) ?? return .None
-    let meta=configured_resource(civil.normalized,false,true) ?? return .None
-    meta.window.zone=.Some(civil.zone.clone())
+    // local_times already excludes detached components. Resolve UNTIL
+    // against the actual first instant, never its synthetic civil Z stamp.
+    let meta=one_resource(civil.normalized,false,true,.Some(civil.zone.clone())) ?? return .None
+    if meta.window.until<(seconds(civil.utc_start) ?? return .None) {return .None}
     .Some(move meta)
 }
 
 fn configured_resource(body: str, card: bool, own_event: bool) -> Option<Metadata> {
-    if card || !body.contains("RECURRENCE-ID") { return one_resource(body,card,own_event) }
+    if card || (!body.contains("RECURRENCE-ID") && !body.contains("\n ") && !body.contains("\n\t")) {
+        return one_resource(body,card,own_event,.None)
+    }
     let pieces=split_calendar(body) ?? return .None
-    if pieces.len()<2 {return .None}
-    let result=one_resource(pieces[0],false,own_event) ?? return .None
+    if pieces.len()==1 {return one_resource(body,card,own_event,.None)}
+    let result=one_resource(pieces[0],false,own_event,.None) ?? return .None
     for i in 1..pieces.len() {
         let child=detached(pieces[i],result.uid) ?? return .None
         if !own_event && child.card.contains("\nORGANIZER:") {return .None}
@@ -50,7 +54,7 @@ fn configured_resource(body: str, card: bool, own_event: bool) -> Option<Metadat
     .Some(move result)
 }
 
-priv fn one_resource(body:str,card:bool,own_event:bool) -> Option<Metadata> {
+priv fn one_resource(body:str,card:bool,own_event:bool,zone:Option<ZoneRules>) -> Option<Metadata> {
     if body.is_empty() || body.len() > 65536 { return .None }
     for c in body.chars() {
         if (c < 32 && c != 9 && c != 10 && c != 13) || c == 65534 || c == 65535 { return .None }
@@ -67,6 +71,7 @@ priv fn one_resource(body:str,card:bool,own_event:bool) -> Option<Metadata> {
         }
     }
     let result = Metadata {}
+    result.window.zone=zone.clone()
     let outer = if card { "VCARD" } else { "VCALENDAR" }
     let open = false
     let version = false
@@ -157,6 +162,12 @@ test "local recurring windows follow the New York spring clock change" {
     provide {std.os.Libc} {
         let event="BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:x\r\nDTSTART;TZID=America/New_York:20240309T100000\r\nDTEND;TZID=America/New_York:20240309T110000\r\nRRULE:FREQ=DAILY;COUNT=2\r\nSUMMARY:Private\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
         let .Some(meta)=configured_event(event,false) else {assert false;return}
+        let tokyo=event.replace("America/New_York","Asia/Tokyo").replace("COUNT=2","UNTIL=20240309T010000Z")
+        let eastern=configured_event(tokyo,false) ?? {assert false;return}
+        assert overlaps(Window {start:"20240309T010000Z",end:"20240309T020000Z"},eastern.window)
+        assert !overlaps(Window {start:"20240310T010000Z"},eastern.window)
+        assert configured_event(tokyo.replace("010000Z","005959Z"),false).is_none()
+        assert configured_event(event.replace("COUNT=2","UNTIL=20240309T145959Z"),false).is_none()
         assert overlaps(Window {start:"20240309T150000Z",end:"20240309T160000Z"},meta.window)
         assert overlaps(Window {start:"20240310T140000Z",end:"20240310T150000Z"},meta.window)
         assert !overlaps(Window {start:"20240310T150000Z",end:"20240310T160000Z"},meta.window)
@@ -165,5 +176,10 @@ test "local recurring windows follow the New York spring clock change" {
         let meeting=event.replace("SUMMARY:","ATTENDEE:mailto:user@example.invalid\r\nSUMMARY:")
         assert configured_event(meeting,true).is_some()
         assert configured_event(meeting,false).is_none()
+        let folded=meeting.replace("ATTENDEE","ATTEN\r\n DEE").replace("DTSTART","DTS\r\n TART")
+        assert configured_event(folded,true).is_some()
+        assert configured_event(folded,false).is_none()
+        let utc=initial_store(1).items[5].body.replace("Fixture meeting","Discuss RECURRENCE-ID and DTSTART;TZID= examples")
+        assert configured_event(utc,false).is_some()
     }
 }

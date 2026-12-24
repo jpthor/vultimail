@@ -23,7 +23,7 @@ priv fn cal_parts(text: str, uid: str, address: str, previous: bool, sequence: u
 fn master_parts(text:str,uid:str,address:str,previous:bool,sequence:u64) -> Option<CalParts> needs {std.os.Libc} {
     if !civil_time(text) {return cal_parts(text,uid,address,previous,sequence)}
     let civil=local_times(text) ?? return .None
-    let parts=cal_parts(civil.normalized,uid,address,previous,sequence) ?? return .None
+    let parts=component_in_zone(civil.normalized,uid,address,previous,sequence,"",.Some(civil.zone.clone())) ?? return .None
     let at=seconds(civil.utc_start) ?? return .None
     if parts.window.until<at {return .None}
     let start=sdk_fold("DTSTART;TZID=${civil.zone.name}:${civil.start[0..15]}")
@@ -47,6 +47,10 @@ fn master_parts(text:str,uid:str,address:str,previous:bool,sequence:u64) -> Opti
 }
 
 fn cal_component(text:str,uid:str,address:str,previous:bool,sequence:u64,at:str) -> Option<CalParts> {
+    component_in_zone(text,uid,address,previous,sequence,at,.None)
+}
+
+priv fn component_in_zone(text:str,uid:str,address:str,previous:bool,sequence:u64,at:str,zone:Option<ZoneRules>) -> Option<CalParts> {
     if text.len()>65536 || uid.is_empty() || uid.len()>512 || !address_allowed(address) { return .None }
     let flat = text.replace("\r\n","\n").replace("\n ","").replace("\n\t","")
     if flat.contains("\r") || flat.contains("\x00") { return .None }
@@ -61,7 +65,10 @@ fn cal_component(text:str,uid:str,address:str,previous:bool,sequence:u64,at:str)
     for line in lines {
         if phase==0 && line=="BEGIN:VCALENDAR" { phase=1; continue }
         if phase==1 && line=="VERSION:2.0" { phase=2; continue }
-        if phase==2 && line.starts_with("PRODID:") { continue }
+        if phase==1 || phase==2 {
+            if line.starts_with("PRODID:") && seen.insert("PRODID") {continue}
+            if line=="CALSCALE:GREGORIAN" && seen.insert("CALSCALE") {continue}
+        }
         if phase==2 && line=="BEGIN:VEVENT" { phase=3; continue }
         if phase==3 && line=="END:VEVENT" { phase=4; continue }
         if phase==4 && line=="END:VCALENDAR" { phase=5; continue }
@@ -69,6 +76,12 @@ fn cal_component(text:str,uid:str,address:str,previous:bool,sequence:u64,at:str)
         if phase!=3 { return .None }
         let pair = std.text.splitn(line,":",2)
         if pair.len()!=2 || clean_text(pair[1],16384)!=pair[1] { return .None }
+        if pair[0]=="DTSTART;VALUE=DATE-TIME" || pair[0]=="DTEND;VALUE=DATE-TIME" {
+            let name=pair[0].split(";")[0]
+            if !seen.insert(name.clone()) {return .None}
+            fields.insert(name.clone(),pair[1].clone())
+            continue
+        }
         if pair[0]=="DTSTART;VALUE=DATE" || pair[0]=="DTEND;VALUE=DATE" {
             let name=pair[0].split(";")[0]
             let date=event_stamp(pair[1],true)
@@ -106,7 +119,7 @@ fn cal_component(text:str,uid:str,address:str,previous:bool,sequence:u64,at:str)
         (previous && organizer=="") { return .None }
     let rule = fields.get("RRULE") ?? ""
     if day_start!=day_end || (day_start && at!="") || (!exceptions.is_empty() && day_start!=day_exceptions) {return .None}
-    let series = Window { start:start.clone(), end:end.clone(),all_day:day_start }
+    let series = Window { start:start.clone(), end:end.clone(),all_day:day_start,zone:zone.clone() }
     let recurrence_lines = ""
     if seen.contains("RECURRENCE-ID") {
         if !utc_stamp(at) || (fields.get("RECURRENCE-ID") ?? "")!=at || seen.contains("RRULE") {return .None}
@@ -119,12 +132,16 @@ fn cal_component(text:str,uid:str,address:str,previous:bool,sequence:u64,at:str)
         let first = seconds(start) ?? return .None
         for stamp in exceptions {
             let at = seconds(stamp) ?? return .None
-            if !series_between(series,first,first+1,at,at+1) { return .None }
+            let instant=at
+            if zone is .Some(rules) {instant=zone_instant(rules,at) ?? return .None}
+            if !series_between(series,first,first+1,instant,instant+1) { return .None }
             series.except.push(at)
             if day_start {recurrence_lines.push("EXDATE;VALUE=DATE:${stamp[0..8]}\r\n")}
             else {recurrence_lines.push("EXDATE:$stamp\r\n")}
         }
     } else if !exceptions.is_empty() { return .None }
+    // master_parts replaces civil coordinates with UTC for provider calls.
+    series.zone=.None
     let prior = fields.get("SEQUENCE") ?? "0"
     if prior.len()>9 || prior.is_empty() { return .None }
     let count = 0u64
@@ -413,6 +430,13 @@ test "calendar edits isolate private properties and exclude scheduling" {
     assert !parts.timing.contains("Private") && parts.details.contains("SUMMARY:Private")
     assert parts.timing.contains("ORGANIZER:mailto:a@example.invalid")
     assert cal_parts(card,"b","a@example.invalid",false,0).is_none()
+    let exported=card.replace("VERSION:2.0","PRODID:Client\r\nCALSCALE:GREGORIAN\r\nVERSION:2.0")
+        .replace("DTSTART:","DTSTART;VALUE=DATE-TIME:").replace("DTEND:","DTEND;VALUE=DATE-TIME:")
+    let client=cal_parts(exported,"a","a@example.invalid",false,0) ?? {assert false;return}
+    assert client.timing==parts.timing && client.details==parts.details
+    for bad in ["CALSCALE:OTHER","VERSION:2.0","METHOD:REQUEST","PRODID:Duplicate"] {
+        assert cal_parts(exported.replace("VERSION:2.0","$bad\r\nVERSION:2.0"),"a","a@example.invalid",false,0).is_none()
+    }
     for bad in ["ATTENDEE","METHOD","ORGANIZER","RRULE","DURATION","DTSTAMP","VALARM","ATTACH","RELATED-TO"] {
         assert cal_parts(card.replace("SUMMARY:", "$bad:x\r\nSUMMARY:"),"a","a@example.invalid",false,0).is_none()
     }
@@ -569,6 +593,12 @@ test "local exclusions resolve once through daylight changes and stay in the sig
     provide {std.os.Libc} {
         let card="BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:e1\r\nDTSTAMP:20240301T090000Z\r\nDTSTART;TZID=America/New_York:20240309T100000\r\nDTEND;TZID=America/New_York:20240309T110000\r\nRRULE:FREQ=DAILY;COUNT=4\r\nEXDATE;TZID=America/New_York:20240310T100000\r\nSUMMARY:Morning\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
         let local="EXDATE;TZID=America/New_York:20240310T100000"
+        let eastern=card.replace("America/New_York","Asia/Tokyo").replace("COUNT=4","UNTIL=20240310T010000Z")
+        let boundary=master_parts(eastern,"e1","a@example.invalid",false,0) ?? {assert false;return}
+        assert boundary.excluded.len()==1 && boundary.excluded[0]==boundary.window.until
+        assert boundary.window.zone.is_none() && boundary.window.start=="20240309T010000Z"
+        assert master_parts(eastern.replace("010000Z","005959Z"),"e1","a@example.invalid",false,0).is_none()
+        assert master_parts(eastern.replace("0310T010000Z","0309T010000Z").replace("0310T100000","0309T100000"),"e1","a@example.invalid",false,0).is_some()
         let input=master_parts(card,"e1","a@example.invalid",false,0) ?? {assert false;return}
         assert input.excluded.len()==1 && utc_text(input.excluded[0])=="20240310T140000Z"
         assert input.timing.contains(local)
