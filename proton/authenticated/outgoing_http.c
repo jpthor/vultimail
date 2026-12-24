@@ -6,34 +6,8 @@
 #include <stdio.h>
 
 #ifndef VM_MOCK
-#include <curl/curl.h>
-struct upload_reply { uint8_t *data; size_t used, cap; };
-static size_t upload_receive(char *data, size_t size, size_t count, void *arg) {
-    struct upload_reply *r=arg;
-    if (!size || count>(r->cap-r->used)/size) return 0;
-    memcpy(r->data+r->used,data,size*count);
-    r->used+=size*count;
-    return size*count;
-}
-static void clear_header(char *p) {
-    volatile char *s=p;
-    while (*s) *s++=0;
-}
-static int add_upload_header(struct curl_slist **headers,const char *tag,const uint8_t *value,size_t len) {
-    char line[8300];
-    size_t n=strlen(tag);
-    if (n+len>=sizeof(line)) return 0;
-    memcpy(line,tag,n);
-    if(len) memcpy(line+n,value,len);
-    line[n+len]=0;
-    struct curl_slist *next=curl_slist_append(*headers,line);
-    clear_header(line);
-    if (!next) return 0;
-    *headers=next;
-    return 1;
-}
+#include "exchange.h"
 #endif
-
 uint64_t vm_auth_mail_upload(const uint8_t *uid,size_t ulen,const uint8_t *token,size_t tlen,
                              const uint8_t *body,size_t n,uint8_t *out,size_t cap) {
     if(!ulen || ulen>512 || !tlen || tlen>8192 || n<64 || n>8388608 || cap!=65536 ||
@@ -62,39 +36,15 @@ uint64_t vm_auth_mail_upload(const uint8_t *uid,size_t ulen,const uint8_t *token
     }
     return size;
 #else
-    CURL *curl=curl_easy_init();
-    if(!curl) return 0;
-    struct curl_slist *headers=NULL;
-    struct upload_reply buffer={out,0,cap};
-    long status=0;
-    size_t result=0;
-    if(!add_upload_header(&headers,"Accept: application/vnd.protonmail.v1+json",NULL,0) ||
-       !add_upload_header(&headers,"Content-Type: multipart/form-data; boundary=",body+2,60) ||
-       !add_upload_header(&headers,"x-pm-appversion: Other",NULL,0) ||
-       !add_upload_header(&headers,"x-pm-uid: ",uid,ulen) ||
-       !add_upload_header(&headers,"Authorization: Bearer ",token,tlen)) goto done;
-#define SET(k,v) do { if (curl_easy_setopt(curl,k,v)!=CURLE_OK) goto done; } while(0)
-    SET(CURLOPT_URL,"https://mail.proton.me/api/mail/v4/attachments");
-    SET(CURLOPT_HTTPHEADER,headers);
-    SET(CURLOPT_PROXY,"");
-    SET(CURLOPT_FOLLOWLOCATION,0L);
-    SET(CURLOPT_NETRC,(long)CURL_NETRC_IGNORED);
-    SET(CURLOPT_SSL_VERIFYHOST,2L);
-    SET(CURLOPT_SSL_VERIFYPEER,1L);
-    SET(CURLOPT_SSLVERSION,(long)CURL_SSLVERSION_TLSv1_2);
-    SET(CURLOPT_NOSIGNAL,1L);
-    SET(CURLOPT_CONNECTTIMEOUT,10L);
-    SET(CURLOPT_TIMEOUT,30L);
-    SET(CURLOPT_WRITEFUNCTION,upload_receive);
-    SET(CURLOPT_WRITEDATA,&buffer);
-    SET(CURLOPT_POSTFIELDSIZE,(long)n);
-    SET(CURLOPT_POSTFIELDS,(const char*)body);
-    if(curl_easy_perform(curl)==CURLE_OK && curl_easy_getinfo(curl,CURLINFO_RESPONSE_CODE,&status)==CURLE_OK &&
-       status>=200 && status<300) result=buffer.used;
-done:
-    curl_easy_cleanup(curl);
-    for(struct curl_slist *h=headers;h;h=h->next) clear_header(h->data);
-    curl_slist_free_all(headers);
-    return result;
+    char headers[9216];
+    int len=snprintf(headers,sizeof(headers),
+      "Accept: application/vnd.protonmail.v1+json\r\nContent-Type: multipart/form-data; boundary=%.60s\r\n"
+      "x-pm-appversion: Other\r\nx-pm-uid: %.*s\r\nAuthorization: Bearer %.*s\r\n",
+      body+2,(int)ulen,uid,(int)tlen,token);
+    uint64_t meta[3]={0};
+    int ok=len>0 && (size_t)len<sizeof(headers) &&
+        vm_exchange("mail.proton.me","/api/mail/v4/attachments","POST",headers,body,n,out,cap,meta,10,30)==1;
+    for(size_t i=0;i<sizeof(headers);++i) ((volatile char*)headers)[i]=0;
+    return ok && meta[0]<300?meta[1]:0;
 #endif
 }

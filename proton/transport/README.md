@@ -1,7 +1,7 @@
 # Authenticated transport
 
-The owner binary runs Blood and calls two native dependencies. The libcurl
-binding in this directory transports JSON over HTTPS. The Go archive
+The owner uses Blood HTTP framing and bounded gzip and deflate decoding.
+OpenSSL handles verified TLS. The Go archive
 integrates Proton's SRP and OpenPGP libraries, and connects protected
 session storage to the owner's GPG environment in the real build. No
 Python interpreter is needed to build or run either owner variant.
@@ -9,7 +9,7 @@ Python interpreter is needed to build or run either owner variant.
 ## Build variants
 
 From the repository root, use Blood 0.0.22, Go 1.25 or later with cgo,
-a C compiler and libcurl development files. The first build fetches the
+a C compiler and OpenSSL development files. The first build fetches the
 pinned test package and Go modules.
 
 ```sh

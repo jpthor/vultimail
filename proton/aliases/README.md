@@ -16,7 +16,7 @@ permissions independently and limits requests to the 13 SimpleLogin
 operations. Each call produces at most three HTTP requests, with no
 automatic retries. Custom aliases without forwarding permission require
 a single verified default destination. Deletion requires a matching
-address. Only libcurl handles network I/O, with a fixed HTTPS origin,
+address. Blood frames HTTP over OpenSSL, with a fixed HTTPS origin,
 no redirects and bounded replies.
 
 Run `proton/aliases/build.sh --mock` and `tests/check_aliases.sh` from

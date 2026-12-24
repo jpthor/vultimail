@@ -21,6 +21,8 @@ done
 mkdir -p ../build
 outdir=$(cd ../build && pwd)
 ../vmdb/build.sh "$@"
+if ! "$mock" || "$check"; then ../vmhttp/build.sh "$@"; fi
+if [[ $(uname -s) == Darwin ]]; then export CGO_LDFLAGS="$CGO_LDFLAGS -L$(brew --prefix openssl@3)/lib"; fi
 out="$outdir/vultimail-auth"
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
@@ -59,16 +61,14 @@ if "$mock"; then
     cp mock.c "$stage/https.c"
     (cd ../crypto && GOFLAGS= GOWORK=off go build -mod=readonly -tags vmfixture -buildmode=c-archive -o "$outdir/libvmcryptomock.a" .)
     cp ../build/libvmcryptomock.{a,h} "$stage/"
-    libs='"vmcryptomock", "vmdb"'
+    libs='"vmcryptomock", "vmdb", "m"'
 else
     cp https.c "$stage/"
     (cd ../crypto && GOFLAGS= GOWORK=off go build -mod=readonly -buildmode=c-archive -o "$outdir/libvmcrypto.a" .)
     cp ../build/libvmcrypto.{a,h} "$stage/"
-    libs='"vmcrypto", "curl", "vmdb"'
-    if [[ -n ${VM_STATIC_LIBS:-} ]]; then
-        cp -R "$VM_STATIC_LIBS"/{curl,libvm_*.a} "$stage/"
-        libs='"vmcrypto", "vmdb", "vm_curl", "vm_ssl", "vm_crypto", "vm_z", "m"'
-    fi
+    http_dir=../vmhttp
+    source "$http_dir/link.sh"
+    libs="\"vmcrypto\", \"vmdb\", $http_libs"
 fi
 cat > "$stage/package.blood" <<EOF
 Package {

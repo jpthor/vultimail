@@ -7,13 +7,9 @@ activation are separate. Use the migration option for an existing systemd connec
 ## Build from a trusted checkout
 
 Use Blood 0.0.22, Go 1.25+ with cgo and the Clang AddressSanitizer runtime.
-On Ubuntu 24.04 install `build-essential pkg-config autoconf automake libtool
-libcurl4-openssl-dev libssl-dev sqlite3 zlib1g-dev clang-18
-libclang-rt-18-dev`. Enable matching Ubuntu source repositories (`deb-src`)
-and refresh the package indexes. The release build uses `apt-get source curl`
-to build a distribution-patched HTTP(S) client with OpenSSL and zlib.
-Alternatively set `VULTIMAIL_CURL_SOURCE` to an absolute path to a trusted,
-clean, patched curl source directory containing its configure script.
+On Ubuntu 24.04 install `build-essential libssl-dev openssl sqlite3 clang-18 libclang-rt-18-dev`.
+Blood HTTP frames requests and responses over verified OpenSSL connections.
+The build does not need curl source archives or a source repository.
 The first build fetches dependencies. Run as a regular user from the repository root.
 
 ```sh
@@ -25,7 +21,7 @@ the Blood stdio relay, systemd units, licenses, a staging script and a sample
 TLS proxy configuration. The DAV server generates its own QR codes.
 DAV uses pinned Blood bsqlite for SQLite files and Blood time for TZif rules.
 The sqlite3 CLI is used only to check database compatibility during testing.
-The release statically links curl, OpenSSL and zlib where used.
+The release links OpenSSL statically. Blood std.compress handles gzip and deflate.
 The release check rejects shared third-party libraries in all seven executables.
 Rebuild and redeploy when those libraries receive security updates.
 Python is absent from the application and runtime.

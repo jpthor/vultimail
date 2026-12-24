@@ -32,9 +32,8 @@ jobs:
           cache-dependency-path: proton/crypto/go.sum
       - name: Install pinned Blood and build dependencies
         run: |
-          sudo sed -i 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/ubuntu.sources
           sudo apt-get update
-          sudo apt-get install -y libcurl4-openssl-dev sqlite3 libssl-dev clang-18 libclang-rt-18-dev gnupg tzdata zlib1g-dev build-essential pkg-config autoconf automake libtool
+          sudo apt-get install -y openssl sqlite3 libssl-dev clang-18 libclang-rt-18-dev gnupg tzdata build-essential
           mkdir "$RUNNER_TEMP/blood"
           curl -fsSL https://github.com/anomalyco/blood/releases/download/v0.0.22/blood-0.0.22-linux-${{ matrix.arch }}.tar.gz -o "$RUNNER_TEMP/blood.tar.gz"
           echo "${{ matrix.sha }}  $RUNNER_TEMP/blood.tar.gz" | sha256sum --check

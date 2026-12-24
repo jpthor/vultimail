@@ -1,0 +1,71 @@
+namespace vmhttp
+
+// Pure HTTP framing only. TLS, certificate verification and deadlines stay
+// outside the Blood HTTP client. Never invoke http.Client.Host.
+@export("vmhttp_head")
+pub fn head(verb:[u8], host:[u8], target:[u8], lines:[u8], size:u64, mut out:[u8]) -> u64 {
+    let method:http.Method=match std.text.from_utf8_slice(verb) ?? return 0 {
+        "GET"=>.Get, "PUT"=>.Put, "POST"=>.Post, "DELETE"=>.Delete, "PATCH"=>.Patch,
+        _=>return 0,
+    }
+    let name=std.text.from_utf8_slice(host) ?? return 0
+    let path=std.text.from_utf8_slice(target) ?? return 0
+    let headers=std.text.from_utf8_slice(lines) ?? return 0
+    if !path.starts_with("/") || path.contains("#") || path.contains("\\") || size>8388608 {return 0}
+    let url=http.Url {scheme:.Https,host:move name,port:443,target:move path}
+    let raw=http.format_request_head(method,url,"*/*",headers,size,false) ?? return 0
+    if raw.len()>out.len() {return 0}
+    std.slice.copy_from(mut out,std.bytes.of_str(raw))
+}
+
+fn decode(coding:str,data:[u8],limit:u64) -> Option<Vec<u8>> {
+    if coding=="gzip" {
+        let v=std.compress.gzip.decompress(data,limit) ?? return .None
+        return .Some(move v)
+    }
+    if coding=="deflate" {
+        let v=std.compress.deflate.inflate_zlib(data,std.compress.deflate.Options {max_out:limit}) ?? return .None
+        return .Some(move v)
+    }
+    .None
+}
+
+// meta = status, decoded length, Retry-After in seconds. Never treat a
+// truncated TLS stream as a successful close-delimited response.
+@export("vmhttp_reply")
+pub fn reply(raw:[u8],closed:bool,now:i64,mut out:[u8],mut meta:[u64]) -> bool {
+    if meta.len()!=3 || out.len()>8388608 || raw.len()>9437184 {return false}
+    let at=0u64
+    for _ in 0..9 {
+        let h=http.parse_reply_head_span(raw[at..raw.len()],false) ?? return false
+        if h.body_start>65536 || h.body_start>raw.len()-at {return false}
+        if h.status<200 {
+            if h.status==101 {return false}
+            at+=h.body_start
+            continue
+        }
+        if h.status>599 || (h.status>=300 && h.status<400) || (!closed && h.framing is .UntilClose) {return false}
+        let r=http.parse_reply_bounded(raw[at..raw.len()],false,out.len()) ?? return false
+        let delay=http.reply_header(r,"retry-after") ?? ""
+        let seconds=std.num.parse_u64(delay) ?? 0
+        if seconds==0 {
+            if http.parse_date(delay) is .Some(date) {
+                let stamp=date.ns/1000000000
+                if now>=0 && stamp>now {seconds=(stamp-now).to_u64()}
+            }
+        }
+        let encoding=std.text.ascii_lower_str(http.reply_header(r,"content-encoding") ?? "")
+        let n=0u64
+        if encoding=="" || encoding=="identity" {
+            n=std.slice.copy_from(mut out,r.body.view_of())
+        } else {
+            let .Some(v)=decode(encoding,r.body.view_of(),out.len()) else {return false}
+            n=std.slice.copy_from(mut out,v.view_of())
+        }
+        meta[0]=r.status.to_u64()
+        meta[1]=n
+        meta[2]=seconds
+        return true
+    }
+    false
+}

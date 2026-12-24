@@ -1,0 +1,18 @@
+namespace vmhttp.tests
+
+test "interim, chunked binary, timeout metadata and exact cap" {
+    let out:Vec<u8>=[0,0,0]
+    let meta:Vec<u64>=[0,0,0]
+    assert vmhttp.reply(b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 429 Slow\r\nRetry-After: 17\r\nTransfer-Encoding: chunked\r\n\r\n3\r\na\0b\r\n0\r\n\r\n",false,0,mut out.view_of_mut(),mut meta.view_of_mut())
+    assert meta[0]==429 && meta[1]==3 && meta[2]==17
+    assert out[0]==97 && out[1]==0 && out[2]==98
+}
+
+test "no redirects, truncated bodies or oversized responses" {
+    let out:Vec<u8>=[0,0,0]
+    let meta:Vec<u64>=[0,0,0]
+    assert !vmhttp.reply(b"HTTP/1.1 302 Found\r\nLocation: https://example.org\r\n\r\n",true,0,mut out.view_of_mut(),mut meta.view_of_mut())
+    assert !vmhttp.reply(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nab",true,0,mut out.view_of_mut(),mut meta.view_of_mut())
+    assert !vmhttp.reply(b"HTTP/1.1 200 OK\r\n\r\nab",false,0,mut out.view_of_mut(),mut meta.view_of_mut())
+    assert !vmhttp.reply(b"HTTP/1.1 200 OK\r\n\r\nabcd",true,0,mut out.view_of_mut(),mut meta.view_of_mut())
+}

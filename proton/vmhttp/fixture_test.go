@@ -1,0 +1,82 @@
+package fixture
+
+import (
+	"compress/gzip"
+	"compress/zlib"
+	"crypto/tls"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestExchange(t *testing.T) {
+	tmp := t.TempDir()
+	crt, key := filepath.Join(tmp, "cert.pem"), filepath.Join(tmp, "key.pem")
+	cmd := exec.Command("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=mail.proton.me", "-addext", "subjectAltName=DNS:mail.proton.me,DNS:app.simplelogin.io", "-keyout", key, "-out", crt)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("%v %s", err, out)
+	}
+	cert, err := tls.LoadX509KeyPair(crt, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.TLS == nil || r.TLS.ServerName != r.Host || !r.Close {
+			t.Error("bad TLS host or connection policy")
+		}
+		b, _ := io.ReadAll(r.Body)
+		switch r.URL.Path {
+		case "/api/mail/test":
+			if r.Method != "GET" || r.Header.Get("Authorization") != "Bearer fixture" || r.Header.Get("X-Pm-Uid") != "uid" {
+				t.Error("mail credentials")
+			}
+			w.Header().Set("Retry-After", "12")
+			w.Header().Set("Content-Encoding", "gzip")
+			w.WriteHeader(429)
+			w.(http.Flusher).Flush()
+			z := gzip.NewWriter(w)
+			z.Write([]byte("a\x00bcd"))
+			z.Close()
+		case "/api/alias/5":
+			if r.Method != "PATCH" || r.Header.Get("Authentication") != "alias" || r.Header.Get("Authorization") != "" || string(b) != "{}" {
+				t.Error("alias boundary")
+			}
+			w.WriteHeader(204)
+		case "/api/mail/v4/attachments":
+			if r.Method != "POST" || len(b) != 67 || !strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/form-data; boundary=") {
+				t.Error("multipart")
+			}
+			w.Header().Set("Content-Encoding", "deflate")
+			z := zlib.NewWriter(w)
+			z.Write([]byte("yes"))
+			z.Close()
+		case "/redirect":
+			http.Redirect(w, r, "/unexpected", 302)
+		case "/large":
+			w.Header().Set("Content-Encoding", "gzip")
+			z := gzip.NewWriter(w)
+			z.Write(make([]byte, 4096))
+			z.Close()
+		case "/slow":
+			time.Sleep(1200 * time.Millisecond)
+		default:
+			t.Errorf("unexpected request %q", r.URL.Path)
+		}
+	}))
+	s.TLS = &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}
+	s.StartTLS()
+	defer s.Close()
+	_, port, _ := net.SplitHostPort(s.Listener.Addr().String())
+	cmd = exec.Command(os.Getenv("VM_TEST_EXCHANGE"), port)
+	cmd.Env = append(os.Environ(), "SSL_CERT_FILE="+crt, "HTTPS_PROXY=http://127.0.0.1:1")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("%v %s", err, out)
+	}
+}

@@ -2,13 +2,13 @@
 
 The owner runs Blood for authorization, account binding, session refresh,
 mail and contact operations and conversion to DAV records. Native dependencies include
-libcurl, Proton's Go SRP and OpenPGP libraries, and GnuPG for local session
+Blood HTTP framing over OpenSSL, Proton's Go SRP and OpenPGP libraries, and GnuPG for local session
 storage. The owner and gateway run without Python. The native installer leaves services disabled.
 See [private enrollment and migration](ENROLLMENT.md).
 
 ## Offline validation
 
-With Blood 0.0.22, Go 1.25 or newer, cgo, a C compiler and libcurl development
+With Blood 0.0.22, Go 1.25 or newer, cgo, a C compiler and OpenSSL development
 headers installed, run these commands from the repository root.
 
 ```sh

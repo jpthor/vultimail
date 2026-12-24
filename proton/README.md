@@ -2,7 +2,7 @@
 
 Blood handles the account policy, MCP and DAV requests, request validation,
 resource conversion, review and write decisions. Go provides the SRP and
-OpenPGP libraries and cryptographic bindings. Native HTTPS uses libcurl.
+OpenPGP libraries and cryptographic bindings. Blood HTTP uses OpenSSL for TLS.
 The owner uses GnuPG to protect its local session.
 
 - [Private enrollment and migration](ENROLLMENT.md)

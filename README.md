@@ -4,8 +4,8 @@ VultiMail connects a local MCP client to Proton Mail, Calendar, Contacts
 and Drive. A separate service handles SimpleLogin. The native Linux
 distribution includes the Blood worker, owner, DAV gateway and installer.
 It builds and runs without Python. Cryptography and transport use Go
-libraries, GnuPG and libcurl. The Linux package includes a Blood MCP relay
-and QR renderer and links curl, OpenSSL, zlib and SQLite statically.
+libraries, GnuPG and OpenSSL. The Linux package includes a Blood MCP relay
+and QR renderer. Blood handles HTTP framing, compression, time zones and SQLite files. OpenSSL is statically linked.
 
 ## Getting started
 

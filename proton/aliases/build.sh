@@ -14,13 +14,13 @@ sed 's/^namespace proton$/namespace vultimail/' proton/blood/aliases.blood > "$s
 cp proton/aliases/*.blood "$stage/"
 case ${1:-} in
     --mock) cp proton/aliases/mock.c "$stage/http.c"; out="$out-mock"; libs='' ;;
-    '') cp proton/aliases/http.c "$stage/"; libs='"curl"' ;;
+    "") cp proton/aliases/http.c "$stage/"
+        http_dir=proton/vmhttp
+        "$http_dir/build.sh"
+        source "$http_dir/link.sh"
+        libs=$http_libs ;;
     *) exit 2 ;;
 esac
-if [[ -n ${VM_STATIC_LIBS:-} && -n $libs ]]; then
-    cp -R "$VM_STATIC_LIBS"/{curl,libvm_{curl,ssl,crypto,z}.a} "$stage/"
-    libs='"vm_curl", "vm_ssl", "vm_crypto", "vm_z", "dl", "pthread"'
-fi
 cd "$stage"
 cat >package.blood <<EOF2
 Package {
