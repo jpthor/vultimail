@@ -95,7 +95,7 @@ fn import_pin(mut c:Client,account:str) -> str needs {ToolIPC,std.os.Libc} {
 
 fn scan_missing(mut c:Client,cards:Vec<Card>,log:BatchLog,account:str,pin:str) -> Option<Vec<u64>> needs {ToolIPC,std.os.Libc} {
     if pin=="" || import_pin(mut c,account)!=pin {return .None}
-    let .Some(current)=contacts(mut c) else {return .None}
+    let .Some(current)=verified_contacts(mut c) else {return .None}
     if import_pin(mut c,account)!=pin {return .None}
     import_plan(cards,current,log)
 }

@@ -32,10 +32,8 @@ fn parse_import(args:Vec<str>) -> Option<ImportArgs> {
     .Some(move opts)
 }
 
-fn import_file(path:str) -> str needs {std.os.Libc} fails {std.os.Errno} {
+fn import_file(fd:std.os.Fd) -> str needs {std.os.Libc} fails {std.os.Errno} {
     let .Some(uid)=std.os.current_euid() else {return ""}
-    let fd=std.os.open(path,std.os.O_RDONLY | std.os.O_CLOEXEC | std.os.o_nofollow() | std.os.O_NONBLOCK,0)?
-    defer std.os.close(move fd)?
     let st=fd.fstat()?
     let mode=std.sys.stat_mode(st)
     if std.sys.stat_uid(st)!=uid || (mode!=0o100600 && mode!=0o100400) || std.sys.stat_nlink(st)!=1 ||
@@ -89,7 +87,15 @@ fn import_main(args:Vec<str>) -> u8 needs {ToolIPC,std.os.Libc,std.sys.Stdio} {
         std.sys.Stdio.eprintln("Usage: vultimail-tools import /absolute/path.vcf --account EMAIL --expected COUNT --sha256 DIGEST [--offline | --apply [--limit N]] [--batch-size 1-100]")
         return 2
     }
-    let raw=import_file(opts.path) ?? ""
+    do_import(opts) ?? {std.sys.Stdio.eprintln("Unable to open or lock the private Android export.");return 2}
+}
+
+// Keep the advisory lock for the entire preview or apply, including the
+// uncertainty window. A second invocation on the same source must stop.
+fn do_import(opts:ImportArgs) -> u8 needs {ToolIPC,std.os.Libc,std.sys.Stdio} fails {std.os.Errno} {
+    let fd=std.os.open(opts.path,std.os.O_RDONLY | std.os.O_CLOEXEC | std.os.o_nofollow() | std.os.O_NONBLOCK,0)?
+    defer std.os.close(move fd)?
+    let raw=import_file(fd)?
     if raw=="" || std.enc.hex_32(std.crypto.sha256(raw))!=opts.digest {
         std.sys.Stdio.eprintln("Private input or digest invalid. No connector calls made.")
         return 2

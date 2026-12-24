@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -35,12 +36,11 @@ func importContact(n int) string {
 	return importBody(importUID(name, 1), name)
 }
 
-func TestMain(m *testing.M) {
-	if d := os.Getenv("VM_IMPORT_TEST_DIR"); d != "" {
-		fakeImportMCP(d)
+func init() {
+	if filepath.Base(os.Args[0]) == "import-fixture-relay" {
+		fakeImportMCP(filepath.Dir(os.Args[0]))
 		os.Exit(0)
 	}
-	os.Exit(m.Run())
 }
 
 // This fake stdio relay is used only by the separately linked mock. It
@@ -67,6 +67,9 @@ func fakeImportMCP(dir string) {
 	}
 	if mode == "collision" {
 		db = append(db, strings.Replace(importContact(0), "Private", "Changed", 1))
+	}
+	if mode == "revision" {
+		db = append(db, importContact(0))
 	}
 	if mode == "duplicate" {
 		db = append(db, importContact(0), importContact(0))
@@ -126,7 +129,7 @@ func fakeImportMCP(dir string) {
 				size := 500
 				if !a.Export && a.Page == 0 {
 					scans++
-					if scans == 3 && delayed != "" {
+					if scans == 5 && delayed != "" {
 						db = append(db, delayed)
 					}
 				}
@@ -143,6 +146,9 @@ func fakeImportMCP(dir string) {
 				rows := []obj{}
 				for i := a.Page * size; i < len(db) && i < (a.Page+1)*size; i++ {
 					row := obj{"contact_id": fmt.Sprint(i)}
+					if mode == "revision" && !a.Export {
+						row["revision"] = fmt.Sprint(scans)
+					}
 					if a.Export {
 						if i == 0 && mode == "resume" {
 							rows = append(rows, obj{"contact_id": "1", "content": db[1]})
@@ -216,7 +222,7 @@ func TestImport(t *testing.T) {
 	if !filepath.IsAbs(bin) || filepath.Base(bin) != "vultimail-tools-mock" {
 		t.Fatal("invalid fixture")
 	}
-	for _, mode := range []string{"android", "resume", "preview", "offline", "pilot", "collision", "duplicate", "mismatch", "denied", "acknowledged", "digest", "permissions"} {
+	for _, mode := range []string{"android", "resume", "preview", "offline", "pilot", "collision", "duplicate", "mismatch", "denied", "acknowledged", "digest", "permissions", "locked", "revision"} {
 		t.Run(mode, func(t *testing.T) {
 			d, err := os.MkdirTemp("/tmp", "vm-import-")
 			if err != nil {
@@ -232,7 +238,9 @@ func TestImport(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			write("relay", "#!/bin/sh\nexport VM_IMPORT_TEST_DIR="+d+"\nexec '"+strings.ReplaceAll(exe, "'", "'\\''")+"'\n", 0700)
+			if err := os.Symlink(exe, d+"/import-fixture-relay"); err != nil {
+				t.Fatal(err)
+			}
 			write("scenario", mode, 0600)
 			count := 20
 			if mode == "resume" {
@@ -249,6 +257,16 @@ func TestImport(t *testing.T) {
 				f.WriteString("END:VCARD\r\n")
 			}
 			write("input", f.String(), 0600)
+			if mode == "locked" {
+				lock, err := os.Open(d + "/input")
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer lock.Close()
+				if err = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+					t.Fatal(err)
+				}
+			}
 			hash := fmt.Sprintf("%x", sha256.Sum256([]byte(f.String())))
 			if mode == "digest" {
 				hash = strings.Repeat("0", 64)
@@ -271,11 +289,11 @@ func TestImport(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 			defer cancel()
 			cmd := exec.CommandContext(ctx, bin, args...)
-			cmd.Env = []string{"VULTIMAIL_TOOLS_RELAY=" + d + "/relay"}
+			cmd.Env = []string{"VULTIMAIL_TOOLS_RELAY=" + d + "/import-fixture-relay"}
 			out, err := cmd.CombinedOutput()
 			log, _ := os.ReadFile(d + "/calls")
 			calls := string(log)
-			fail := map[string]bool{"permissions": true, "digest": true, "duplicate": true, "mismatch": true, "collision": true, "denied": true, "acknowledged": true}[mode]
+			fail := map[string]bool{"locked": true, "revision": true, "permissions": true, "digest": true, "duplicate": true, "mismatch": true, "collision": true, "denied": true, "acknowledged": true}[mode]
 			if fail != (err != nil) || ctx.Err() != nil || bytes.Contains(out, []byte("Private 0")) || bytes.Contains(out, []byte("example.invalid")) {
 				t.Fatalf("case %s, err %v, calls %s", mode, err, calls)
 			}
