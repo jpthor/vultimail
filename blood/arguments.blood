@@ -130,3 +130,14 @@ test "all declared MCP names have unique consistent schemas" {
         assert doc.root().get("inputSchema").is_some()
     }
 }
+
+// SHA-256 of the full tools/list result reconstructed from 1952659.
+// Covers property defaults, annotations, argument order and tool visibility.
+test "fully authorized discovery preserves all 104 legacy MCP contracts" {
+    let raw=r#"{"backend":"protonlite","protonlite":{"uid":1,"token":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","services":["contacts","calendar","drive"],"grants":["send","draft","schedule","attachments","content","organize","folders","filters","empty_trash","empty_spam","calendar_admin","event_create","event_edit","rsvp","contact_create","contact_edit","contact_details","groups","tree","tree_write","download","upload","file_edit","acl","shares"],"folders":["INBOX","Sent","Drafts","Archive","Trash","Spam"],"senders":["fixture@example.invalid"]},"simplelogin":{"token":"synthetic","write":true,"forwarding":true,"delete":true}}"#
+    let scope=parse_scope(raw)
+    assert scope.ok && tool_names().len()==104
+    for name in tool_names() {assert visible(scope,name)}
+    let digest=std.enc.hex_32(std.crypto.sha256(catalog(scope)))
+    assert digest=="beb8e48e1dc38b654b4d1f1fe88e087cd1bfff30fbe117e2e0cbd6829254e657"
+}
