@@ -107,7 +107,7 @@ fn deploy(bot:str,owner:str,uid:str,migration:bool) -> bool needs { std.sys.Proc
        !run(["/usr/bin/cp","-R","licenses/.","$base/licenses/"]) { return false }
     if !run(["/usr/bin/install","-m755","install","$base/install"]) ||
        !(create_private("$base/installation", "$uid $name") ?? false) { return false }
-    for binary in ["vultimail-blood","vultimail-auth","vultimail-aliases","vultimail-dav-blood"] {
+    for binary in ["vultimail-blood","vultimail-auth","vultimail-aliases","vultimail-dav-blood","vultimail-tools"] {
         if !run(["/usr/bin/install","-m755","libexec/$binary","$base/libexec/$binary"]) { return false }
     }
     for unit in users {

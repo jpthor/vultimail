@@ -14,8 +14,8 @@ fn release_inventory(name:str) -> Vec<ReleaseFile> {
     let files:Vec<ReleaseFile>=[]
     if name!="vultimail" && name!="vultimail-native" {return files}
     let base="/opt/vultimail-native"
-    for bin in ["vultimail-blood","vultimail-auth","vultimail-aliases","vultimail-dav-blood"] {
-        files.push(ReleaseFile {src:"libexec/$bin",dest:"$base/libexec/$bin"})
+    for bin in ["vultimail-blood","vultimail-auth","vultimail-aliases","vultimail-dav-blood","vultimail-tools"] {
+        files.push(ReleaseFile {src:"libexec/$bin",dest:"$base/libexec/$bin",optional_old:bin=="vultimail-tools"})
     }
     for unit in ["vultimail-auth.service","vultimail-auth@.service","vultimail-aliases.socket","vultimail-aliases@.service","vultimail-dav-blood.service"] {
         files.push(ReleaseFile {src:"systemd/user/$unit",dest:"/etc/systemd/user/$unit",mode:"644",
@@ -64,7 +64,7 @@ fn release_copy(src:str,dest:str,mode:str) -> bool needs {std.sys.Process} {
 }
 
 // Store an inventory digest for both sides so rollback cannot install a
-// corrupted snapshot. Old releases lack the per-label owner template.
+// corrupted snapshot. Old releases lack the tools and per-label owner template.
 fn release_digest(dir:str,files:Vec<ReleaseFile>) -> str needs {std.sys.Process,std.os.Libc} fails {std.os.Errno} {
     let argv:Vec<str>=["/usr/bin/sha256sum"]
     for i in 0..files.len() {
@@ -218,9 +218,9 @@ fn upgrade(action:str) -> bool needs {std.os.Libc,std.sys.Process,std.sys.Stdio}
 }
 
 test "native upgrades preserve legacy units and isolate release paths" {
-    assert release_inventory("vultimail").len()==13
+    assert release_inventory("vultimail").len()==14
     let migrated=release_inventory("vultimail-native")
-    assert migrated.len()==12
+    assert migrated.len()==13
     for file in migrated {
         assert !file.dest.starts_with("/etc/systemd/system/vultimail.")
         assert !file.dest.starts_with("/etc/systemd/system/vultimail@")

@@ -31,6 +31,7 @@ deny "$admin" --commit-upgrade
 # prior binaries and units from this release even when rebuilding the same source.
 temp=$(mktemp -d)
 if [[ -f $family ]]; then mv "$family" "$temp/prior-family"; fi
+if [[ -f $base/libexec/vultimail-tools ]]; then mv "$base/libexec/vultimail-tools" "$temp/prior-tools"; fi
 printf '\n# synthetic previous release\n' >>/etc/systemd/user/vultimail-auth.service
 printf 'old release' >>"$base/libexec/vultimail-blood"
 previous() {
@@ -48,6 +49,7 @@ unlink "$family"
 grep -Fxq "ConditionUser=$uid" "$family"
 grep -Fxq "LoadCredential=config.json:/etc/$name/config.json" "/etc/systemd/system/$name@.service"
 cmp libexec/vultimail-blood "$base/libexec/vultimail-blood"
+cmp libexec/vultimail-tools "$base/libexec/vultimail-tools"
 deny ./install --upgrade
 # Refuse to erase an intervening administrator edit on rollback.
 cp "$family" "$temp/staged"
@@ -56,7 +58,7 @@ deny "$admin" --rollback-upgrade
 deny "$admin" --commit-upgrade
 cp "$temp/staged" "$family"
 "$admin" --rollback-upgrade
-[[ ! -e $family && ! -e $base/pending-release && $(previous) == "$prior" && $(state) == "$before" ]]
+[[ ! -e $family && ! -e $base/libexec/vultimail-tools && ! -e $base/pending-release && $(previous) == "$prior" && $(state) == "$before" ]]
 ./install --upgrade
 "$admin" --commit-upgrade
 [[ ! -e $base/pending-release && $(state) == "$before" ]]
