@@ -1,0 +1,118 @@
+namespace vultimail
+
+priv const ADAPTER_LIMIT: u64 = 8388608
+priv const POLLIN: i16 = 1
+priv const POLLOUT: i16 = 4
+
+/// Keep one absolute deadline across all partial reads and writes.
+priv fn ready(fd: std.os.Fd, events: i16, deadline: u64) -> bool needs { std.os.Libc } {
+    loop {
+        let now = std.perf.now_ns()
+        if now >= deadline { return false }
+        let ms = (deadline - now + 999999) / 1000000
+        let rc = std.os.term_poll(fd.borrow().raw_fd(), events, ms.to_i32())
+        if rc != -std.os.EINTR { break rc > 0 }
+    }
+}
+
+priv fn transact(fd: std.os.Fd, uid: u64, request: str, deadline: u64, limit: u64) -> str
+    needs { std.os.Libc } fails { std.os.Errno } {
+    // Check peer credentials before sending even the first byte of the token.
+    let peer = std.os.unix_peer(fd)?
+    if peer.uid().to_u64() != uid { return "" }
+    let tx = std.bytes.Bytes.with_capacity(request.len() + 1)
+    tx.push_str(request)
+    tx.push_byte('\n')
+    loop (pos: u64 = 0) {
+        if pos == tx.len() { break }
+        if !ready(fd, POLLOUT, deadline) { return "" }
+        let n = try { std.os.send(fd, tx.view_range(pos, tx.len()))? }
+            catch { err => if err.code == std.os.EAGAIN { continue(pos) } else { fail err } }
+        if n == 0 { return "" }
+        continue(pos + n)
+    }
+    let rx = std.bytes.Bytes.with_capacity(4096)
+    loop {
+        let pos = rx.len()
+        if pos >= limit || !ready(fd, POLLIN, deadline) { return "" }
+        let cap = std.num.min(65536, limit - pos)
+        let n = try { rx.read_from_fd_upto(fd, cap)? }
+            catch { err => if err.code == std.os.EAGAIN { continue } else { fail err } }
+        if n == 0 { return "" }
+        let end = std.bytes.find_byte(rx, pos, rx.len(), '\n')
+        if end < rx.len() {
+            if end + 1 != rx.len() { return "" }
+            break rx.to_str_range(0, end) ?? ""
+        }
+    }
+}
+
+priv fn connected(path: str, uid: u64, request: str, deadline: u64, limit: u64) -> str
+    needs { std.os.Libc } fails { std.os.Errno } {
+    let fd = std.os.unix_connect_nonblocking(path)?
+    defer std.os.close(move fd)?
+    transact(fd, uid, request, deadline, limit)?
+}
+
+priv fn valid_frame(request: str) -> bool {
+    request.len() > 0 && request.len() <= ADAPTER_LIMIT
+        && !request.contains("\n") && !request.contains("\r")
+}
+
+/// One JSON request, one UTF-8 reply, no retry. Empty means failure.
+pub fn exchange(path: str, uid: u64, request: str, seconds: u64) -> str needs { std.os.Libc } {
+    if seconds == 0 || seconds > 3600 || !valid_frame(request) { return "" }
+    let deadline = std.perf.now_ns() + seconds * 1000000000
+    connected(path, uid, request, deadline, ADAPTER_LIMIT) ?? ""
+}
+
+test "adapter socket pair sends one line and receives UTF-8" {
+    provide { std.os.Libc } {
+        let (client, server) = std.os.unix_pair_nonblocking()?
+        defer std.os.close(move client)?
+        defer std.os.close(move server)?
+        let uid = std.os.unix_peer(client)?.uid().to_u64()
+        let reply = "{\"name\":\"林\"}\n"
+        let tx = std.bytes.Bytes.with_capacity(32)
+        tx.push_str(reply)
+        assert std.os.send(server, tx.view_of())? == reply.len()
+        let result = transact(client, uid, "[]", std.perf.now_ns() + 1000000000, ADAPTER_LIMIT)?
+        assert result == "{\"name\":\"林\"}"
+        let buf = std.bytes.Bytes.with_capacity(16)
+        assert buf.read_from_fd_upto(server, 16)? == 3
+        assert buf.to_str()? == "[]\n"
+    }
+}
+
+test "adapter wrong peer and expired deadline send no bytes" {
+    provide { std.os.Libc } {
+        let (client, server) = std.os.unix_pair_nonblocking()?
+        defer std.os.close(move client)?
+        defer std.os.close(move server)?
+        let uid = std.os.unix_peer(client)?.uid().to_u64()
+        assert transact(client, uid + 1, "[]", std.perf.now_ns() + 1000000000, ADAPTER_LIMIT)? == ""
+        assert transact(client, uid, "[]", 0, ADAPTER_LIMIT)? == ""
+        assert std.os.term_poll(server.borrow().raw_fd(), POLLIN, 0) == 0
+    }
+}
+
+test "adapter times out on an incomplete frame" {
+    provide { std.os.Libc } {
+        let (client, server) = std.os.unix_pair_nonblocking()?
+        defer std.os.close(move client)?
+        defer std.os.close(move server)?
+        let uid = std.os.unix_peer(client)?.uid().to_u64()
+        let tx = std.bytes.Bytes.with_capacity(2)
+        tx.push_str("{}")
+        assert std.os.send(server, tx.view_of())? == 2
+        assert transact(client, uid, "[]", std.perf.now_ns() + 10000000, ADAPTER_LIMIT)? == ""
+    }
+}
+
+test "adapter rejects oversized or multiline requests" {
+    assert valid_frame("[]")
+    assert !valid_frame("[]\n[]")
+    assert !valid_frame("[]\r")
+    assert valid_frame(std.text.repeat("x", ADAPTER_LIMIT))
+    assert !valid_frame(std.text.repeat("x", ADAPTER_LIMIT + 1))
+}

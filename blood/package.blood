@@ -1,0 +1,6 @@
+Package {
+    name: "vultimail"
+    version: "0.1.0"
+    entry: "vultimail.main"
+    ffi: .Some { value: Ffi { symbols: [] } }
+}

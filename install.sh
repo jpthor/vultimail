@@ -2,6 +2,7 @@
 set -euo pipefail
 args=()
 dav_only=no
+worker=blood
 calendar_refresh=no
 owner=
 while (( $# )); do
@@ -9,6 +10,7 @@ while (( $# )); do
   shift
   case "$arg" in
     --dav-only) dav_only=yes ;;
+    --python-worker) worker=python ;;
     --calendar-refresh) calendar_refresh=yes ;;
     --owner)
       [[ -z $owner && -n ${1:-} ]] || { echo 'Specify --owner OWNER_LINUX_USER once.' >&2; exit 1; }
@@ -21,7 +23,8 @@ while (( $# )); do
 done
 set -- "${args[@]}"
 if [[ $# -gt 1 || ${1:-} == --help ]]; then
-  echo 'Usage: sudo ./install.sh [BOT_LINUX_USER] [--owner OWNER_LINUX_USER]'
+  echo 'Usage: sudo ./install.sh [BOT_LINUX_USER] [--owner OWNER_LINUX_USER] [--python-worker]'
+  echo 'Blood is the default. Select --python-worker to restore the Python MCP worker.'
   echo 'Existing connector: sudo ./install.sh BOT_LINUX_USER --dav-only'
   echo 'Current ProtonLite owner and DAV commands: sudo ./install.sh BOT_LINUX_USER --calendar-refresh'
   echo 'Use --owner to delegate native setup and reset to a separate trusted login account.'
@@ -49,6 +52,7 @@ install_dav_tools() {
   echo 'After Contacts enrollment: sudo vultimail-setup --dav --funnel (public) or --dav --private --url https://YOUR_HOST'
 }
 if [[ $dav_only == yes || $calendar_refresh == yes ]]; then
+  [[ $worker == blood ]] || { echo 'Use --python-worker only with a full install.' >&2; exit 1; }
   base=/opt/vultimail
   [[ -z $owner && -x /usr/local/bin/vultimail-mcp && -f $base/owner.py ]] &&
     vultimail_bot_user_ok "$bot" && [[ " $(id -Gn "$bot") " == *" vultimail-clients "* ]] ||
@@ -89,9 +93,24 @@ mode=$(vultimail_init_mode)
 packages=(python3-venv socat ca-certificates tmux sudo gnupg pinentry-curses)
 cd -- "$root"
 umask 022
+if [[ $worker == blood ]]; then
+  # Never run a compiler or worker as root. Reject missing or stale assets
+  # before package changes, then verify the private staged copy again.
+  blood/verify-linux.sh
+  case $(uname -m) in
+    x86_64) arch=x86_64 ;;
+    aarch64) arch=arm64 ;;
+  esac
+fi
 apt-get update
 apt-get install -y --no-install-recommends "${packages[@]}"
 install -d -o root -g root -m 0755 "$base"
+if [[ $worker == blood ]]; then
+  stage=$(mktemp -d "$base/.worker.XXXXXXXX")
+  trap 'rm -rf -- "$stage"' EXIT
+  install -o root -g root -m 0755 "dist/vultimail-blood-linux-$arch" "$stage/worker"
+  blood/verify-linux.sh "$stage/worker"
+fi
 install -d -o root -g root -m 0700 /etc/vultimail
 python3 -m venv "$base/lite-venv"
 "$base/lite-venv/bin/python" -Im pip --isolated install --only-binary=:all: --require-hashes -r requirements-protonlite.txt
@@ -115,11 +134,22 @@ install -m 0644 vultimail_cleanup.py vultimail_backup.py vultimail.py lite.py pr
 install -m 0755 deploy/vultimail-{mcp,ctl,login,status,connect,arm} /usr/local/bin/
 "$base/venv/bin/python" -I -B -c 'import sys; sys.path.insert(0, "/opt/vultimail"); import vultimail'
 "$base/venv/bin/python" -I -B deploy/cutover.py
+if [[ $worker == blood ]]; then
+  mv -fT "$stage/worker" "$base/vultimail-blood"
+  rmdir "$stage"
+  trap - EXIT
+  rm -f "$base/use-python-worker"
+else
+  install -o root -g root -m 0644 /dev/null "$base/use-python-worker"
+fi
 if [[ $mode == systemd ]]; then
   if [[ -x /usr/local/bin/vultimail-ctl ]]; then
     /usr/local/bin/vultimail-ctl stop >/dev/null 2>&1 || true
   fi
   install -m 0644 deploy/vultimail.socket deploy/vultimail@.service /etc/systemd/system/
+  if [[ $worker == python ]]; then
+    sed -i 's|^ExecStart=.*|ExecStart=/opt/vultimail/venv/bin/python -I -B /opt/vultimail/vultimail.py|' /etc/systemd/system/vultimail@.service
+  fi
   systemctl daemon-reload
   systemctl enable --now vultimail.socket
 else
@@ -158,6 +188,7 @@ if [[ -n $owner ]]; then
 fi
 usermod -aG vultimail-clients "$bot"
 install_dav_tools
+echo "Installed $worker MCP worker ($mode)."
 echo "Restart the bot's login or service to pick up its new group."
 echo 'Agents use only local MCP. Never open a Proton login page or request credentials.'
 echo 'For manual setup, run vultimail-login privately as the owner without sudo. Reconnect MCP after setup.'

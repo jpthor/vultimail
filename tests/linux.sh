@@ -108,6 +108,10 @@ PROFILE
   [[ $before == "$(sha256sum /etc/vultimail/config.json "$owner_state/protonlite.json" "$owner_state/agent.json")" ]]
   delegated --reset-lite
 fi
+worker=/opt/vultimail/vultimail-blood
+[[ $(stat -c %U:%G:%a "$worker") == root:root:755 ]]
+[[ ! -e /opt/vultimail/use-python-worker ]]
+blood/verify-linux.sh "$worker"
 bash tests/dav_linux.sh
 python=/opt/vultimail/venv/bin/python
 # Use a copy accessible to the unprivileged test account on both runners.
@@ -119,7 +123,7 @@ runuser -u box -- /opt/vultimail/dav-venv/bin/python -B -m unittest discover -s 
 "$python" -I -c 'import importlib.util; assert importlib.util.find_spec("protonlite") is None; assert importlib.util.find_spec("protonlite_provider.provider") is None'
 runuser -u box -- /opt/vultimail/lite-venv/bin/python -B -m unittest discover -s tests -p test_invites.py -v
 runuser -u box -- /opt/vultimail/lite-venv/bin/python -B -m unittest discover -s tests -p test_owner_workflows.py -v
-runuser -u box -- env VULTIMAIL_TEST_LITE_PYTHON=/opt/vultimail/lite-venv/bin/python "$python" -B -m unittest discover -s tests -v
+runuser -u box -- env VULTIMAIL_BLOOD_BIN="$worker" VULTIMAIL_TEST_LITE_PYTHON=/opt/vultimail/lite-venv/bin/python "$python" -B -m unittest discover -s tests -v
 # Discover native grants through the same relay, without contacting the owner service.
 "$python" -I - <<'PY' >/etc/vultimail/config.json
 import json
@@ -139,7 +143,8 @@ from mcp.client.stdio import stdio_client
 async def smoke():
     params = StdioServerParameters(command="/usr/local/bin/vultimail-mcp")
     async with stdio_client(params) as streams, ClientSession(*streams) as session:
-        await session.initialize()
+        info = await session.initialize()
+        assert info.serverInfo.version == "0.1.0", info.serverInfo
         names = {tool.name for tool in (await session.list_tools()).tools}
         assert {"empty_trash", "empty_spam", "rsvp_event"} <= names
         assert "send_email" not in names

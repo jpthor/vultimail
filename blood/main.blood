@@ -1,0 +1,51 @@
+namespace vultimail
+
+struct Endpoints {
+    proton: str,
+    aliases: str,
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Clock } {
+    let dir = std.sys.Env.var("CREDENTIALS_DIRECTORY") ?? ""
+    if dir == "" { return 1 }
+    let raw = std.sys.Fs.read_text("$dir/config.json") ?? ""
+    let scope = parse_scope(raw)
+    if !scope.ok { return 1 }
+    let path = "/var/lib/vultimail-protonlite/adapter.sock"
+    // Only the public fixture token may ever be sent to a test endpoint.
+    if std.sys.Env.var("VULTIMAIL_TEST_SOCKET") is .Some(test_path) {
+        if scope.token != "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" ||
+            test_path != "$dir/socket" { return 1 }
+        path = test_path
+    }
+    let aliases = "/var/lib/vultimail-simplelogin/adapter.sock"
+    if std.sys.Env.var("VULTIMAIL_TEST_SL_SOCKET") is .Some(test_sl) {
+        if (scope.sl_token != "" && scope.sl_token != "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb") ||
+            test_sl != "$dir/sl_socket" || path != "$dir/socket" { return 1 }
+        aliases = test_sl
+    } else if path == "$dir/socket" && scope.sl_token != "" {
+        return 1
+    }
+    serve(scope, Endpoints { proton: move path, aliases: move aliases }) ?? 1
+}
+
+fn serve(scope: Scope, path: Endpoints) -> u8 needs { std.sys.Stdio, std.os.Libc, std.sys.Clock } fails { std.sys.IoError } {
+    let chunk = std.bytes.Bytes.new()
+    let frame = std.bytes.Bytes.new()
+    let phase = 0u64
+    while std.sys.Stdio.read_in(mut chunk)? > 0 {
+        for byte in chunk.view_of() {
+            if byte == 10 {
+                let line = frame.to_str() ?? ""
+                frame.clear()
+                let response = handle(line, mut phase, scope, path)
+                if response != "" { std.sys.Stdio.write_out("$response\n")? }
+            } else {
+                if frame.len() >= 8388608 { return 1 }
+                frame.push_byte(byte)
+            }
+        }
+        chunk.clear()
+    }
+    if frame.is_empty() { 0 } else { 1 }
+}

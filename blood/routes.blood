@@ -1,0 +1,131 @@
+namespace vultimail
+
+// The tool name has passed discovery and schema validation before routing.
+// Private adapter operations can only be constructed here.
+struct Route {
+    op: str,
+    fields: str,
+    seconds: u64,
+}
+
+fn denied_route() -> Route { Route { op: "", fields: "", seconds: 0 } }
+
+fn bool_field(obj: std.json.DocNode, name: str) -> bool {
+    let .Some(v) = obj.get(name) else { return false }
+    v.as_bool() ?? false
+}
+
+fn present(obj: std.json.DocNode, name: str) -> bool {
+    let .Some(v) = obj.get(name) else { return false }
+    !v.is_null()
+}
+
+fn number(obj: std.json.DocNode, key: str, fallback: u64) -> u64 {
+    let .Some(v) = obj.get(key) else { return fallback }
+    v.as_u64() ?? fallback
+}
+
+fn valid_identity(identity: str) -> bool {
+    if identity.len() != 64 { return false }
+    for c in identity.chars() {
+        if !(c >= 48 && c <= 57) && !(c >= 97 && c <= 102) { return false }
+    }
+    true
+}
+
+priv fn operation_seconds(name: str, invitation: bool, export_records: bool) -> u64 {
+    let slow: Vec<str> = ["create_contacts", "merge_contact_batch", "undo_contact_batch",
+        "manage_calendar_share", "respond_calendar_share", "reply_all", "schedule_email"]
+    if invitation || slow.contains(name) { return 215 }
+    if name == "list_contact_records" && export_records { return 125 }
+    45
+}
+
+fn mail_folder(scope: Scope, folder: str) -> bool {
+    if folder_allowed(scope, folder) { return true }
+    // The owner service resolves custom labels and verifies access.
+    scope.grants.contains("folders") && (folder.starts_with("Folders/") || folder.starts_with("Labels/"))
+}
+
+fn route(scope: Scope, name: str, args: std.json.DocNode) -> Route {
+    let op = name.clone()
+    let extra = ""
+    let sender = string_field(args, "sender")
+    let senders: Vec<str> = ["send_email", "save_draft", "schedule_email", "reply_all",
+        "dav_invitation_info", "invite_dav_member", "verify_dav_reply"]
+    if senders.contains(name) && !scope.senders.contains(sender) { return denied_route() }
+    if (name == "reply_all" || name == "schedule_email") && string_field(args, "send_at") != ""
+        && !operation_allowed(scope, "schedule_email") { return denied_route() }
+    if name == "manage_calendar_share" && string_field(args, "action") == "invite"
+        && !operation_allowed(scope, "send_email") { return denied_route() }
+
+    if name == "search_emails" || name == "list_unread_emails" {
+        let limit = number(args, "limit", 0)
+        let page = number(args, "page", if name == "search_emails" { 1001 } else { 0 })
+        let offset = number(args, "offset", if name == "search_emails" { 100 } else { 0 })
+        let cursor = string_field(args, "after_id")
+        let query = string_field(args, "query")
+        let full = bool_field(args, "full_text")
+        if !mail_folder(scope, string_field(args, "folder")) || limit == 0 || limit > 50 ||
+            std.text.char_count(query) > 160 || page > 1000 || offset >= 100 ||
+            ((full || page != 0 || offset != 0 || cursor != "") && !operation_allowed(scope, "read_email")) ||
+            (full && query == "") || (cursor != "" && (query != "" || page != 0 || offset != 0)) {
+            return denied_route()
+        }
+        op = "mail"
+        extra = if name == "list_unread_emails" { "\"unread\":true" } else { "\"unread\":false" }
+    } else if name == "list_events" {
+        op = "calendar"
+    } else if name == "list_contacts" || name == "search_contacts" || name == "list_contact_records" {
+        op = "contacts"
+        if name == "list_contact_records" { extra = "\"records\":true" }
+    } else if name == "list_files" {
+        op = "drive"
+    } else if name == "list_calendars" {
+        extra = "\"supports_pins\":true"
+    }
+
+    let events: Vec<str> = ["create_event", "update_event", "save_event", "delete_event"]
+    let event = events.contains(name)
+    let invitation = event && (present(args, "attendees") || present(args, "remove_attendees")
+        || sender != "" || string_field(args, "confirmation") != "")
+    if invitation && (!operation_allowed(scope, "send_email") || !scope.senders.contains(sender) ||
+        (name == "save_event" && string_field(args, "path") == "" && !operation_allowed(scope, "create_event"))) {
+        return denied_route()
+    }
+    let identity = string_field(args, "calendar_identity")
+    let payload = "{"
+    payload.push(extra)
+    let fields = args.fields()
+    while fields.next(args) is .Some(field) {
+        if field.key_eq("calendar_identity") { continue }
+        if event && !invitation && (field.key_eq("attendees") || field.key_eq("remove_attendees")
+            || field.key_eq("sender") || field.key_eq("confirmation")) { continue }
+        if payload.len() > 1 { payload.push(",") }
+        payload.push("${std.json.encode(field.key_str())}:${field.value.encode()}")
+    }
+    payload.push("}")
+    if invitation {
+        payload = "{\"action\":${std.json.encode(op)},\"fields\":$payload}"
+        op = "calendar_invitation"
+    }
+    if identity != "" {
+        if !valid_identity(identity) { return denied_route() }
+        payload = "{\"action\":${std.json.encode(op)},\"fields\":$payload,\"identity\":\"$identity\"}"
+        op = "bound_calendar"
+    }
+    Route { op: move op, fields: move payload, seconds: operation_seconds(name, invitation, bool_field(args, "export")) }
+}
+
+test "calendar identities require 64 lowercase hex digits" {
+    assert valid_identity(std.text.repeat("a0", 32))
+    assert !valid_identity(std.text.repeat("A", 64))
+    assert !valid_identity(std.text.repeat("a", 63))
+}
+
+test "long-running operations match adapter deadlines" {
+    assert operation_seconds("list_contact_records", false, true) == 125
+    assert operation_seconds("save_event", true, false) == 215
+    assert operation_seconds("reply_all", false, false) == 215
+    assert operation_seconds("list_events", false, false) == 45
+}

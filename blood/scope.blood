@@ -1,0 +1,183 @@
+namespace vultimail
+
+/// The adapter credentials stay local. Only effective grants enter discovery.
+pub struct Scope {
+    pub ok: bool = false,
+    pub uid: u64 = 0,
+    pub token: str = "",
+    pub folders: Vec<str> = [],
+    pub services: Vec<str> = [],
+    pub grants: Vec<str> = [],
+    pub senders: Vec<str> = [],
+    pub sl_token: str = "",
+    pub sl_write: bool = false,
+    pub sl_delete: bool = false,
+    pub sl_forwarding: bool = false,
+    pub operations: Vec<str> = [],
+}
+
+pub fn valid_address(value: str) -> bool {
+    let domain = false
+    let count = 0u64
+    for b in std.bytes.of_str(value) {
+        if b == '@' {
+            if domain || count == 0 || count > 64 { return false }
+            domain = true
+            count = 0
+        } else {
+            let special = b == '_' || b == '%' || b == '+' || b == 39
+            if !std.text.is_ascii_alnum(b) && b != '.' && b != '-' && (domain || !special) {
+                return false
+            }
+            count += 1
+        }
+    }
+    domain && count > 0 && count <= 189
+}
+
+/// Check decoded keys, including duplicates expressed using Unicode escapes.
+pub fn keys_allowed(obj: std.json.Cursor, allowed: Vec<str>) -> bool fails { std.json.Bad } {
+    let cursor = obj
+    let seen: Vec<str> = []
+    while true {
+        let .Some(member) = cursor.next_field()? else { break }
+        let key = member.key_str()?
+        if !allowed.contains(key) || seen.contains(key) { return false }
+        seen.push(move key)
+    }
+    true
+}
+
+priv fn scope_flag(cfg: std.json.Cursor, key: str) -> bool fails { std.json.Bad } {
+    if cfg.get_field(key)? is .Some(value) { value.as_bool()? } else { false }
+}
+
+priv fn decode_scope(raw: str) -> Scope fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(raw)
+    let root = std.json.Cursor.new(bytes)
+    if !keys_allowed(root, ["backend", "protonlite", "simplelogin"])? ||
+       root.field("backend")?.as_str()? != "protonlite" { return Scope {} }
+    let doc = root
+    doc.skip_value()?
+    if !doc.at_end() { return Scope {} }
+    let cfg = root.field("protonlite")?
+    if !keys_allowed(cfg, ["uid", "token", "services", "grants", "senders", "folders"])? {
+        return Scope {}
+    }
+    let scope = Scope {}
+    scope.uid = cfg.field("uid")?.as_u64()?
+    scope.token = cfg.field("token")?.as_str()?
+    if scope.uid == 0 || scope.uid >= 4294967295 || std.text.char_count(scope.token) != 64 {
+        return Scope {}
+    }
+    scope.services = cfg.field("services")?.decode<Vec<str>>()?
+    for service in scope.services {
+        if service != "calendar" && service != "contacts" && service != "drive" { return Scope {} }
+    }
+    if cfg.get_field("grants")? is .Some(values) {
+        for grant in values.decode<Vec<str>>()? {
+            let service = grant_service(grant)
+            if service == "" { return Scope {} }
+            if service == "mail" || scope.services.contains(service) {
+                scope.grants.push(grant.clone())
+            }
+        }
+    }
+    if cfg.get_field("senders")? is .Some(values) {
+        scope.senders = values.decode<Vec<str>>()?
+    }
+    if (scope.grants.contains("draft") || scope.grants.contains("send")) && scope.senders.is_empty() {
+        return Scope {}
+    }
+    for sender in scope.senders {
+        if !valid_address(sender) { return Scope {} }
+    }
+    scope.folders = if cfg.get_field("folders")? is .Some(value) {
+        value.decode<Vec<str>>()?
+    } else { ["INBOX"] }
+    if !scope.folders.contains("INBOX") { return Scope {} }
+    let labels: Vec<str> = ["INBOX", "Archive", "Spam", "Trash", "Sent", "Drafts"]
+    for folder in scope.folders {
+        if !labels.contains(folder) { return Scope {} }
+    }
+    if root.get_field("simplelogin")? is .Some(sl) {
+        if !keys_allowed(sl, ["token", "write", "delete", "forwarding"])? { return Scope {} }
+        scope.sl_token = sl.field("token")?.as_str()?
+        if scope.sl_token == "" { return Scope {} }
+        let armed = !scope.grants.is_empty()
+        scope.sl_write = scope_flag(sl, "write")? && armed
+        scope.sl_delete = scope_flag(sl, "delete")? && armed
+        scope.sl_forwarding = scope_flag(sl, "forwarding")? && armed
+    }
+    scope.ok = true
+    let ops = allowed_operations(scope)
+    scope.operations = move ops
+    scope
+}
+
+pub fn parse_scope(raw: str) -> Scope {
+    decode_scope(raw) ?? Scope {}
+}
+
+pub fn folder_allowed(scope: Scope, folder: str) -> bool {
+    scope.ok && scope.folders.contains(folder)
+}
+
+test "metadata scope defaults to INBOX without disclosing the adapter token" {
+    let cfg = parse_scope(r#"{"backend":"protonlite","protonlite":{"uid":17,"token":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","services":[]}}"#)
+    assert cfg.ok && cfg.uid == 17
+    assert folder_allowed(cfg, "INBOX")
+    assert !folder_allowed(cfg, "Archive")
+    assert !capabilities_json(cfg, "").contains("status")
+    let status = capabilities_json(cfg, r#"{"calendar":"disabled"}"#)
+    assert status.contains("disabled")
+    assert !status.contains(cfg.token)
+    let _ = std.json.decode<std.json.Value>(status)?
+}
+
+test "metadata scope only advertises configured folders" {
+    let raw = r#"{"backend":"protonlite","protonlite":{"token":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","uid":502,"services":[],"grants":[],"senders":[],"folders":["INBOX","Archive"]}}"#
+    let cfg = parse_scope(raw)
+    assert cfg.ok && folder_allowed(cfg, "Archive")
+    assert !folder_allowed(cfg, "archive")
+    assert !folder_allowed(cfg, "Spam")
+    let result = capabilities_json(cfg, "")
+    assert result.contains(r#""folders":["INBOX","Archive"]"#)
+    assert result.contains(r#""operations":["mail"]"#)
+    assert result.contains(r#""read_only":true"#)
+}
+
+test "malformed and unknown configurations fail closed" {
+    let raw = r#"{"backend":"protonlite","protonlite":{"token":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","uid":502,"services":[]}}"#
+    assert !parse_scope(raw.replace("502", "0")).ok
+    assert !parse_scope(raw.replace("502", "4294967296")).ok
+    assert !parse_scope(raw.replace("502", "true")).ok
+    assert !parse_scope(raw.replace("AAAA", "AAA")).ok
+    assert !parse_scope(raw.replace("services", "grants")).ok
+    assert !parse_scope(raw.replace("[]", "null")).ok
+    assert !parse_scope(raw.replace("[]", r#"["unknown"]"#)).ok
+    assert !parse_scope(raw.replace("[]", r#"[],"grants":["send"]"#)).ok
+    assert !parse_scope(raw.replace("[]", r#"[],"senders":["a@@example.org"]"#)).ok
+    assert !parse_scope(raw.replace("[]", r#"[],"folders":["Archive"]"#)).ok
+    assert !parse_scope(raw.replace("[]", r#"[],"folders":["INBOX","Custom"]"#)).ok
+    assert !parse_scope(raw.replace("[]", r#"[],"password":"other""#)).ok
+    assert !parse_scope(raw.replace("[]", r#"[],"serv\u0069ces":["drive"]"#)).ok
+    assert !parse_scope(raw.replace("backend", "simplelogin")).ok
+    assert !parse_scope(raw.replace("}}", r#"},"simplelogin":{}}"#)).ok
+    assert !parse_scope(raw.replace("}}", "}}{}")).ok
+    assert !parse_scope(raw.replace("}}", "}")).ok
+    assert !parse_scope("").ok
+}
+
+test "approved sender grammar matches bare ASCII addresses" {
+    assert valid_address("a_b+tag.5%'@example-test.org")
+    assert valid_address("${std.text.repeat("x", 64)}@${std.text.repeat("x", 189)}")
+    assert !valid_address("${std.text.repeat("x", 65)}@x")
+    assert !valid_address("a@${std.text.repeat("x", 190)}")
+    assert !valid_address("a@b\n")
+    assert !valid_address("a@b_")
+    assert !valid_address("a@@example.org")
+    assert !valid_address("@example.org")
+    assert !valid_address("a@")
+    assert !valid_address("雪@test")
+}

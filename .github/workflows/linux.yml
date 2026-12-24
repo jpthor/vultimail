@@ -8,7 +8,7 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-24.04
-    timeout-minutes: 12
+    timeout-minutes: 18
     strategy:
       fail-fast: false
       matrix:
@@ -17,12 +17,21 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+      - name: Build a verified Linux worker and stage the offline worker package
+        run: |
+          mkdir "$RUNNER_TEMP/blood" "$RUNNER_TEMP/install"
+          curl -fsSL https://github.com/anomalyco/blood/releases/download/v0.0.22/blood-0.0.22-linux-x86_64.tar.gz -o "$RUNNER_TEMP/blood.tar.gz"
+          echo "f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b  $RUNNER_TEMP/blood.tar.gz" | sha256sum --check
+          tar -xzf "$RUNNER_TEMP/blood.tar.gz" -C "$RUNNER_TEMP/blood"
+          PATH="$RUNNER_TEMP/blood:$PATH" blood/build-linux.sh
+          blood/package-linux.sh
+          tar -xzf dist/VultiMail-linux-x86_64.tar.gz -C "$RUNNER_TEMP/install"
       - name: Debian 13 without systemd
         if: matrix.host == 'debian-standalone'
-        run: docker run --rm --init -v "$PWD:/src:ro" -w /src debian:13 bash tests/linux.sh standalone
+        run: docker run --rm --init -v "$RUNNER_TEMP/install/VultiMail:/src:ro" -w /src debian:13 bash tests/linux.sh standalone
       - name: Ubuntu 24.04 with systemd
         if: matrix.host == 'ubuntu-systemd'
-        run: sudo bash tests/linux.sh systemd
+        run: cd "$RUNNER_TEMP/install/VultiMail" && sudo bash tests/linux.sh systemd
   dav:
     runs-on: ubuntu-24.04
     steps:

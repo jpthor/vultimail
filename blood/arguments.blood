@@ -1,0 +1,115 @@
+namespace vultimail
+
+fn catalog(scope: Scope) -> str {
+    let result = r#"{"tools":["#
+    let first = true
+    for name in tool_names() {
+        if !visible(scope, name) { continue }
+        if !first { result.push(",") }
+        result.push(definition_json(name))
+        first = false
+    }
+    result.push("]}")
+    result
+}
+
+// Recursion follows the trusted generated schema, never arbitrary input depth.
+// Only JSON types actually used by the FastMCP registry are supported.
+priv fn matches_schema(schema: std.json.DocNode, value: std.json.DocNode) -> bool {
+    if schema.get("anyOf") is .Some(options) {
+        let variants = options.elems()
+        while variants.next(options) is .Some(variant) {
+            if matches_schema(variant, value) { return true }
+        }
+        return false
+    }
+    match string_field(schema, "type") {
+        "null" => value.is_null(),
+        "boolean" => value.is_bool(),
+        "integer" => value.as_i64().is_some(),
+        "string" => value.is_str(),
+        "array" => {
+            if !value.is_array() { return false }
+            let .Some(item) = schema.get("items") else { return false }
+            let items = value.elems()
+            while items.next(value) is .Some(element) {
+                if !matches_schema(item, element) { return false }
+            }
+            true
+        },
+        "object" => {
+            if !value.is_object() { return false }
+            let .Some(item) = schema.get("additionalProperties") else { return false }
+            let keys = Set.new<str>()
+            let entries = value.fields()
+            while entries.next(value) is .Some(entry) {
+                if !keys.insert(entry.key_str()) || !matches_schema(item, entry.value) { return false }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+// FastMCP supplies every optional argument, including explicit null defaults.
+// Reject duplicates, unknown fields and mismatched types before adapter dispatch.
+fn normalize(name: str, args: std.json.DocNode) -> str {
+    let definition = definition_json(name)
+    if definition == "" { return "" }
+    let doc = std.json.Doc.parse(definition) ?? std.json.Doc.new()
+    if doc.is_empty() { return "" }
+    let .Some(schema) = doc.root().get("inputSchema") else { return "" }
+    let .Some(props) = schema.get("properties") else { return "" }
+    if !unique(args, props.len()) { return "" }
+    let out = "{"
+    let supplied = 0u64
+    let fields = props.fields()
+    while fields.next(props) is .Some(field) {
+        let key = field.key_str()
+        let spec = field.value
+        if out.len() > 1 { out.push(",") }
+        out.push(std.json.encode(key))
+        out.push(":")
+        if args.get(key) is .Some(value) {
+            if !matches_schema(spec, value) { return "" }
+            out.push(value.encode())
+            supplied += 1
+        } else {
+            let .Some(fallback) = spec.get("default") else { return "" }
+            out.push(fallback.encode())
+        }
+    }
+    if supplied != args.len() { return "" }
+    out.push("}")
+    out
+}
+
+test "FastMCP default arguments for native calls and aliases" {
+    let empty = std.json.Doc.parse("{}")?
+    assert normalize("list_filters", empty.root()) == r#"{"offset":0,"limit":20}"#
+    assert normalize("list_aliases", empty.root()) == r#"{"query":"","page":0}"#
+    assert normalize("simplelogin_stats", empty.root()) == "{}"
+    assert normalize("not_registered", empty.root()) == ""
+    assert normalize("manage_filter", empty.root()) == ""
+    let pause = std.json.Doc.parse(r#"{"action":"pause"}"#)?
+    assert normalize("manage_filter", pause.root()) == r#"{"action":"pause","filter_id":"","order":null,"confirmation":""}"#
+}
+
+test "strict argument validation rejects malformed or ambiguous inputs" {
+    for text in [
+        r#"{"limit":true}"#, r#"{"limit":"1"}"#, r#"{"limit":1.5}"#,
+        r#"{"limit":1,"l\u0069mit":2}"#, r#"{"extra":true}"#, "[]",
+    ] {
+        let args = std.json.Doc.parse(text)?
+        assert normalize("list_filters", args.root()) == ""
+    }
+    let valid = std.json.Doc.parse(r#"{"pairs":[{"target":"abc","source":"xyz"}]}"#)?
+    assert normalize("merge_contact_batch", valid.root()) != ""
+    for text in [
+        r#"{"pairs":[{"source":false}]}"#, r#"{"pairs":null}"#,
+        r#"{"pairs":[{"source":"a","source":"b"}]}"#, r#"{"pairs":["a"]}"#,
+    ] {
+        let args = std.json.Doc.parse(text)?
+        assert normalize("merge_contact_batch", args.root()) == ""
+    }
+}

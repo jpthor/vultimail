@@ -5,7 +5,7 @@ After=network.target
 [Service]
 DynamicUser=yes
 LoadCredential=config.json:/etc/vultimail/config.json
-ExecStart=/opt/vultimail/venv/bin/python -I -B /opt/vultimail/vultimail.py
+ExecStart=/opt/vultimail/vultimail-blood
 StandardInput=socket
 StandardOutput=inherit
 StandardError=journal

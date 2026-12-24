@@ -6,6 +6,8 @@ The bundled ProtonLite fork provides Mail, Calendar, Contacts and Drive through 
 
 ## Before installing
 
+Use a trusted VultiMail Linux archive for your architecture (x86-64 or ARM64). It includes the Blood worker and its manifest. From a source checkout, [build the worker](blood/README.md#linux-release-build) as an unprivileged user before running the full installer. A missing or mismatched build stops installation. For Python rollback, repeat your full install command with the same bot and owner plus `--python-worker`. This leaves ProtonLite as the backend.
+
 Use Ubuntu 22.04+ or Debian 12+, a trusted owner with sudo, a separate unprivileged Linux account for the bot and an MCP client able to launch local commands. Keep the bot out of privileged groups. Anyone with unrestricted sudo can access owner files. Both systemd and standalone hosts are supported.
 
 **Read-write setup allows sending mail and changing or deleting records.** Use a dedicated test account. The bot and model provider may retain tool results. Treat mail, filenames and invitations as untrusted data.

@@ -37,7 +37,11 @@ start_standalone() {
     return 0
   fi
   install -d -o root -g root -m 0755 /run/vultimail
-  /usr/bin/python3 -I -B "$supervisor" --daemon --pidfile "$pidfile"
+  set -- --daemon --pidfile "$pidfile"
+  if [ ! -e /opt/vultimail/use-python-worker ]; then
+    set -- "$@" --native-worker /opt/vultimail/vultimail-blood
+  fi
+  /usr/bin/python3 -I -B "$supervisor" "$@"
   i=0
   while [ "$i" -lt 50 ]; do
     if [ -S "$socket" ] && running_pid >/dev/null; then

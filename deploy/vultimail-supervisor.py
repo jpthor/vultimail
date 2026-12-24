@@ -47,7 +47,9 @@ def parse_args(argv=None):
     parser.add_argument("--worker-user", default=DEFAULT_WORKER_USER)
     parser.add_argument("--client-group", default=DEFAULT_CLIENT_GROUP)
     parser.add_argument("--python", default=DEFAULT_PYTHON)
-    parser.add_argument("--worker", default=DEFAULT_WORKER)
+    workers = parser.add_mutually_exclusive_group()
+    workers.add_argument("--worker", default=DEFAULT_WORKER)
+    workers.add_argument("--native-worker", help="Absolute path to the optional Blood MCP executable")
     parser.add_argument("--max-connections", type=int, default=MAX_CONNECTIONS)
     parser.add_argument("--daemon", action="store_true")
     return parser.parse_args(argv)
@@ -209,7 +211,10 @@ def spawn_worker(conn, args, sessions, log_fd, listen_fd, seq):
         harden_worker()
         drop_privileges(args.worker_user)
         os.chdir(session_dir)
-        os.execve(args.python, [args.python, "-I", "-B", args.worker], os.environ)
+        if args.native_worker:
+            os.execve(args.native_worker, [args.native_worker], os.environ)
+        else:
+            os.execve(args.python, [args.python, "-I", "-B", args.worker], os.environ)
     except Exception as exc:
         print(f"vultimail worker failed: {exc}", file=sys.stderr, flush=True)
         os._exit(1)
@@ -330,6 +335,10 @@ def serve_locked(args, runtime, log_path):
 
 def main(argv=None):
     args = parse_args(argv)
+    if args.native_worker is not None:
+        worker = Path(args.native_worker)
+        if not worker.is_absolute() or not worker.is_file() or not os.access(worker, os.X_OK):
+            raise SystemExit("--native-worker requires an absolute path to an executable file.")
     if args.max_connections < 1:
         raise SystemExit("max-connections must be at least 1.")
     serve(args)
