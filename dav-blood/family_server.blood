@@ -139,11 +139,11 @@ priv fn tenant_owns(dir:str,cfg:Config,request:Request) -> bool needs {std.os.Li
     false
 }
 
-fn site_route(mut pending:Pending,mut family:FamilyState,mut outer:Store,request:Request,body:str) -> str needs {std.sys.Process,std.sys.Random,std.sys.Clock,std.os.Libc} {
+fn site_route(mut setup:SetupBudget,mut pending:Pending,mut family:FamilyState,mut outer:Store,request:Request,body:str) -> str needs {std.sys.Process,std.sys.Random,std.sys.Clock,std.os.Libc} {
     let unknown=error_reply("404 Not Found")
     let browser=family.site.auth!="" && request.host==family.site.auth[8..family.site.auth.len()]
     if !browser && request.host!=std.text.ascii_lower_str(family.site.origin[8..family.site.origin.len()].clone()) {return unknown}
-    if !allow_auth(mut outer,std.perf.now_ns()) {return response("429 Too Many Requests","Retry-After: 60\r\n","",false)}
+    if !browser && !allow_auth(mut outer,std.perf.now_ns()) {return response("429 Too Many Requests","Retry-After: 60\r\n","",false)}
     let match_index=family.gateways.len()
     let landing=family.gateways.len()
     let cookie=setup_token(request.cookie)
@@ -177,7 +177,7 @@ fn site_route(mut pending:Pending,mut family:FamilyState,mut outer:Store,request
         if match_index==family.gateways.len() {match_index=landing}
         if match_index==family.gateways.len() {return unknown}
         if family.users[match_index].calendars.is_empty() && body.contains("cal=") {return error_reply("403 Forbidden")}
-        return browser_route(family.gateways[match_index].config_dir,req,body) ?? unknown
+        return browser_route(mut setup,family.gateways[match_index].config_dir,req,body) ?? unknown
     }
     if match_index==family.gateways.len() {
         if req.authorization!="" || req.path.starts_with("/pair/") {outer.failure_count+=1}

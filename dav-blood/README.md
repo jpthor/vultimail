@@ -160,6 +160,23 @@ The following commands use the native JSON configuration above.
   grants remain valid. Assign each a unique `label` in the configuration
   before revoking by name. Revoke and pair again if credential display fails.
 
+The native command also accepts these management flags.
+
+- `--status` reports the local worker lock and device count. `--health`
+  returns bounded per-collection counts, phases and timestamps from the
+  current instance. A restart invalidates the old report until the next
+  collection scan. `--report-health MARKER` also checks the supplied
+  `X-VultiMail-DAV` instance marker.
+- `--pair LABEL --url HTTPS_ORIGIN` selects QR pairing. Use `--password`
+  for direct credentials, `--username NAME` for a custom Basic username,
+  or `--with-calendar` for the configured calendars. A matching
+  `browser.json` can supply the DAV origin when `--url` is omitted.
+- `--device-calendars LABEL` grants the currently mounted calendar pins
+  to a named read-only device. Confirm the intended device and each
+  calendar first. `--device-contacts-only LABEL` removes calendar
+  access from a read-only contact device. Both preserve the credential
+  and refuse to change write grants. `--revoke LABEL` removes the grant.
+
 ### Standalone family server
 
 The same binary also accepts the standalone TOML layout. Leave
@@ -232,7 +249,8 @@ Host and Origin. On the setup site publish only GET `/`, GET `/setup`,
 POST `/begin` and POST `/device`. If using [family invitations](../proton/transport/FAMILY.md),
 route POST `/family/join` separately to the registration receiver. Keep
 headers, body data, query strings and ticket paths out of logs. Apply rate
-limits. Keep the gateway bound to loopback.
+limits. Keep the gateway bound to loopback. The four setup endpoints
+share a separate 60-request limit per minute, independent of DAV authentication.
 
 1. Open the trusted setup site in a private browser. Start setup and leave
    the browser open. The site never asks for a Proton password.

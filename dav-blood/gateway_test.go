@@ -165,6 +165,9 @@ func TestPinnedGateway(t *testing.T) {
 	manage(true, "enroll")
 	manage(false, "enroll")
 	manage(true, "check")
+	if !strings.Contains(manage(true, "--status"), `"running":false`) {
+		t.Fatal("inactive gateway reported running")
+	}
 	if calls.Swap(0) != 2 {
 		t.Fatal("unexpected owner operations during enrollment")
 	}
@@ -276,6 +279,11 @@ func TestPinnedGateway(t *testing.T) {
 	}
 	must(json.Unmarshal(health, &metrics))
 	h := metrics.Collections["contacts"]
+	if !strings.Contains(manage(true, "--status"), `"running":true`) || !strings.Contains(manage(true, "--health"), `"phase":"quarantine"`) {
+		t.Fatal("health command")
+	}
+	manage(false, "--report-health", digest("wrong-marker"))
+	manage(true, "--report-health", metrics.Instance)
 	if h.Phase != "quarantine" || h.Failed != 1 || h.Blocked != 2 || h.Groups != 1 || h.Report == 0 || strings.Contains(string(health), "person") || strings.Contains(string(health), ".vcf") {
 		t.Fatal("health boundary")
 	}
@@ -345,6 +353,7 @@ func TestPinnedGateway(t *testing.T) {
 	url := "/pair/" + ticket + ".json"
 	call("HEAD", url, "", 404)
 	credentials := call("GET", url, "", 200)
+
 	call("GET", url, "", 404)
 	var profile struct {
 		BaseRoot  string
@@ -364,13 +373,20 @@ func TestPinnedGateway(t *testing.T) {
 		t.Fatal("invalid pairing state")
 	}
 	launch()
+	manage(false, "--health")
 	call("GET", url, "", 404)
 	call("PROPFIND", "/vulti/", "", 207)
+	manage(true, "--device-calendars", "phone")
+	if !strings.Contains(call("PROPFIND", "/vulti/", "", 207), "/vulti/default/") {
+		t.Fatal("missing calendar access")
+	}
+	manage(true, "--device-contacts-only", "phone")
+	call("PROPFIND", "/vulti/default/", "", 403)
 	if manage(true, "devices") != "phone contacts\n" {
 		t.Fatal("device list")
 	}
 	manage(false, "revoke", "other")
-	manage(true, "revoke", "phone")
+	manage(true, "--revoke", "phone")
 	manage(false, "revoke", "phone")
 	call("PROPFIND", "/vulti/", "", 401)
 }

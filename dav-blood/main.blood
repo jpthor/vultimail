@@ -84,8 +84,10 @@ fn run(mut store: Store, selected: u16,mut family:FamilyState) -> u8 needs {std.
     let server = std.os.tcp_listen(0x7f000001, selected, 16)?
     defer std.os.close(move server)?
     let port = std.os.port_of(server)?
-    std.sys.Stdio.write_out("$port\n")?
     let configured=store.config_dir!="" || !family.gateways.is_empty()
+    if store.config_dir!="" && !start_health(mut store)? {return 3}
+    for index in mut family.gateways {if !start_health(mut index)? {return 3}}
+    std.sys.Stdio.write_out("$port\n")?
     let gate=std.sync.Mutex.new(ServerState {store:store.clone(),family:family.clone()})
     if configured {
         scope {
@@ -108,6 +110,7 @@ fn run(mut store: Store, selected: u16,mut family:FamilyState) -> u8 needs {std.
 }
 
 struct ServerState {
+    setup:SetupBudget = SetupBudget {},
     store:Store, family:FamilyState,
     active:Set<str> = Set.new<str>(),
 }
@@ -121,9 +124,9 @@ fn listener(server:std.os.Fd,gate:std.sync.Mutex<ServerState>) needs {std.sys.Pr
 
 fn prepare_request(mut state:ServerState,mut job:Pending,request:Request,body:str) -> str needs {std.sys.Process,std.sys.Random,std.sys.Clock,std.os.Libc} {
     let req=request
-    if !state.family.gateways.is_empty() {return site_route(mut job,mut state.family,mut state.store,req,body)}
+    if !state.family.gateways.is_empty() {return site_route(mut state.setup,mut job,mut state.family,mut state.store,req,body)}
     if state.store.config_dir!="" {
-        if browser_route(state.store.config_dir,req,body) is .Some(reply) {return move reply}
+        if browser_route(mut state.setup,state.store.config_dir,req,body) is .Some(reply) {return move reply}
         return gateway(mut job,mut state.store,req,body)
     }
     if state.store.read_only {req.writable=false}

@@ -162,11 +162,14 @@ priv fn setup_device(dir:str,code:str,body:str,origins:BrowserOrigins) -> str ne
     setup_page("Connect your phone",text,true)
 }
 
-fn browser_route(dir:str,req:Request,body:str) -> Option<str> needs {std.sys.Clock,std.sys.Random,std.os.Libc,std.sys.Process} {
+fn browser_route(mut setup:SetupBudget,dir:str,req:Request,body:str) -> Option<str> needs {std.sys.Clock,std.sys.Random,std.os.Libc,std.sys.Process} {
     if !(std.os.exists("$dir/browser.json") ?? true) {return .None}
     let .Some(origins)=browser_origins(dir) else {return .Some(error_reply("503 Service Unavailable"))}
     if req.host==origins.dav[8..origins.dav.len()] {return .None}
     if req.host!=origins.auth[8..origins.auth.len()] {return .Some(error_reply("404 Not Found"))}
+    if !setup_available(mut setup,req.path,std.perf.now_ns()) {
+        return .Some(response("429 Too Many Requests","Retry-After: 60\r\n","",false))
+    }
     let denied=error_reply("403 Forbidden")
     if req.method=="GET" && req.path=="/" {
         return .Some(setup_page("Connect a phone",r#"<p>Ask the account owner to approve this device. Never enter a Proton password here.</p><form method=post action="/begin"><button>Start setup</button></form>"#,false))
@@ -216,4 +219,28 @@ test "browser approvals require one private cookie and one exact phone form" (se
     for bad in ["$form&phone=pixel","$form&label=b","$form&cal=../x","$form&scope=all","$form&origin=other"] {
         assert setup_args(bad,origin).is_none()
     }
+}
+
+// The setup budget is held under the gateway mutex. A burst of login page
+// requests cannot consume the quota for an already paired DAV device.
+struct SetupBudget {start:u64=0,count:u64=0}
+fn setup_available(mut budget:SetupBudget,path:str,now:u64) -> bool {
+    if path!="/" && path!="/setup" && path!="/begin" && path!="/device" {return true}
+    if budget.count==0 || now<budget.start || now-budget.start>=60000000000 {
+        budget.start=now
+        budget.count=0
+    }
+    if budget.count>=60 {return false}
+    budget.count+=1
+    true
+}
+
+test "setup budget excludes unrelated paths and renews after one minute" {
+    let budget=SetupBudget {}
+    for i in 0..60 {
+        assert setup_available(mut budget,"/begin",1000+i)
+        assert setup_available(mut budget,"/vulti/",1000+i)
+    }
+    assert !setup_available(mut budget,"/device",60000000999)
+    assert setup_available(mut budget,"/setup",60000001000)
 }

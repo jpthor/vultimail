@@ -1,0 +1,120 @@
+namespace davpilot
+
+// Rotate calendar access without changing the device's credential or
+// promoting a calendar-only device to a contact reader.
+fn retarget_device(raw:str,cfg:Config,label:str,calendar:bool) -> str {
+    if !device_label(label) {return ""}
+    let doc=std.json.Doc.parse(raw) ?? return ""
+    if doc.is_empty() {return ""}
+    let .Some(list)=doc.root().get("devices") else {return ""}
+    let it=list.elems()
+    while it.next(list) is .Some(row) {
+        if field(row,"label")!=label {continue}
+        let scope=field(row,"scope")
+        if scope!="contacts" && scope!="all" && (!calendar || scope!="calendar") {return ""}
+        let fields:Vec<str>=[]
+        let entries=row.fields()
+        while entries.next(row) is .Some(entry) {
+            let key=entry.key_str()
+            if key!="scope" && key!="calendar_identities" {fields.push("${std.json.encode(key)}:${entry.value.encode()}")}
+        }
+        if calendar {
+            let pins:Vec<str>=[cfg.calendar_identity.clone()]
+            for mount in cfg.calendars {if mount.alias!="default" {pins.push(mount.identity.clone())}}
+            fields.push("\"calendar_identities\":${std.json.encode(pins)}")
+            fields.push(if scope=="calendar" {r#""scope":"calendar""#} else {r#""scope":"all""#})
+        } else {fields.push(r#""scope":"contacts""#)}
+        let removed=edit_devices(raw,label,"")
+        return edit_devices(removed,label,"{${std.text.join(fields,",")}}")
+    }
+    ""
+}
+
+fn local_running(dir:str,uid:u32) -> bool needs {std.os.Libc} fails {std.os.Errno} {
+    let path="$dir/sync.lock"
+    if !std.os.exists(path)? {return false}
+    let fd=std.os.open(path,std.os.O_WRONLY | std.os.O_NONBLOCK | std.os.O_CLOEXEC | std.os.o_nofollow(),0)?
+    defer std.os.close(move fd)?
+    let st=fd.fstat()?
+    if std.sys.stat_uid(st)!=uid || std.sys.stat_mode(st)!=0o100600 || std.sys.stat_nlink(st)!=1 {return false}
+    try {
+        std.os.flock(fd,.ExclusiveNonBlocking)?
+        false
+    } catch {std.os.Errno {code}=>code==std.os.EAGAIN}
+}
+
+fn local_health(raw:str) -> str {
+    let doc=std.json.Doc.parse(raw) ?? return ""
+    if doc.is_empty() || !pin(field(doc.root(),"instance")) {return ""}
+    let .Some(rows)=doc.root().get("collections") else {return ""}
+    if !rows.is_object() || rows.len()>34 {return ""}
+    let result:Vec<str>=[]
+    let it=rows.fields()
+    while it.next(rows) is .Some(row) {
+        let key=row.key_str()
+        if key!="contacts" && !calendar_alias(key) {return ""}
+        let phase=field(row.value,"phase")
+        if phase!="loading" && phase!="ready" && phase!="retrying" && phase!="quarantine" {return ""}
+        let fields:Vec<str>=["\"phase\":\"$phase\""]
+        for name in ["records","scan","report","write","blocked","groups","failed"] {
+            let .Some(value)=row.value.get(name) else {return ""}
+            let n=value.as_u64() ?? return ""
+            fields.push("\"$name\":$n")
+        }
+        result.push("\"$key\":{${std.text.join(fields,",")}}")
+    }
+    "{\"collections\":{${std.text.join(result,",")}}}\n"
+}
+
+fn device_alias(args:Vec<str>,cfg:Config,dir:str) -> Vec<str> needs {std.os.Libc} {
+    if args.len()<2 || !device_label(args[1]) {return []}
+    let commands:Vec<str>=["pair",args[1].clone(),""]
+    let password=false
+    let calendar=false
+    let username=""
+    let i=2u64
+    while i<args.len() {
+        let arg=args[i]
+        i+=1
+        if arg=="--password" && !password {password=true;continue}
+        if arg=="--with-calendar" && !calendar {calendar=true;continue}
+        if i>=args.len() || args[i]=="" {return []}
+        if arg=="--url" && commands[2]=="" {commands[2]=args[i].clone()}
+        else if arg=="--username" && username=="" {username=args[i].clone()}
+        else {return []}
+        i+=1
+    }
+    if commands[2]=="" {
+        let .Some(origins)=browser_origins(dir) else {return []}
+        commands[2]=origins.dav.clone()
+    }
+    if !password {commands.push("--qr")}
+    if username!="" {commands.push("--username");commands.push(move username)}
+    if calendar {
+        commands.push("--calendar")
+        commands.push("default")
+        for mount in cfg.calendars {
+            if mount.alias!="default" {commands.push("--calendar");commands.push(mount.alias.clone())}
+        }
+    }
+    move commands
+}
+
+// Create the marker after acquiring all tenant locks. Do not report an
+// earlier worker's stale checkpoint, even when this worker has not scanned.
+fn start_health(mut state:Store) -> bool needs {std.os.Libc,std.sys.Random} fails {std.os.Errno} {
+    let bytes=std.sys.Random.bytes(32)?
+    state.instance=digest(std.enc.base64_str(bytes.view_of(),.Standard))
+    replace_record(state.config_dir,"instance",std.json.encode(state.instance))?
+}
+
+fn checked_health(dir:str,uid:u32,expected:str) -> str needs {std.os.Libc} fails {std.os.Errno} {
+    if !local_running(dir,uid)? {return ""}
+    let before=private_file(dir,"instance.json",256)?
+    let marker=std.json.decode<str>(before) ?? return ""
+    if !pin(marker) || (expected!="" && marker!=expected) {return ""}
+    let raw=private_file(dir,"health.json",262144)?
+    let doc=std.json.Doc.parse(raw) ?? return ""
+    if doc.is_empty() || field(doc.root(),"instance")!=marker || !local_running(dir,uid)? || private_file(dir,"instance.json",256)?!=before {return ""}
+    local_health(raw)
+}

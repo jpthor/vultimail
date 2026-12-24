@@ -10,7 +10,7 @@ fn device_label(label:str) -> bool {
 
 // Keep every prior entry, including unlabelled legacy grants. Only a
 // single explicitly named entry may be removed. Refuse silent replacement.
-priv fn edit_devices(raw:str,label:str,add:str) -> str {
+fn edit_devices(raw:str,label:str,add:str) -> str {
     if !device_label(label) {return ""}
     let doc=std.json.Doc.parse(raw) ?? return ""
     if doc.is_empty() || parse_config(raw).is_none() {return ""}
@@ -48,6 +48,7 @@ priv fn plan_device(cfg:Config,args:Vec<str>,secret:str,expires:i64) -> Option<D
     let p=Pairing {username:"vulti",origin:origin.clone(),ticket_sha256:digest(secret),expires:expires}
     if !valid_pairing(p) {return .None}
     let ticket=false
+    let custom_user=false
     let scope=""
     let pins:Vec<str>=[]
     let i=3u64
@@ -59,6 +60,12 @@ priv fn plan_device(cfg:Config,args:Vec<str>,secret:str,expires:i64) -> Option<D
         if i>=args.len() {return .None}
         let value=args[i]
         i+=1
+        if key=="--username" && !custom_user {
+            p.username=value.clone()
+            if !valid_pairing(p) {return .None}
+            custom_user=true
+            continue
+        }
         if key=="--scope" && scope=="" && value!="" {scope=value.clone();continue}
         if key!="--calendar" {return .None}
         let pin=""
@@ -72,14 +79,14 @@ priv fn plan_device(cfg:Config,args:Vec<str>,secret:str,expires:i64) -> Option<D
     let selections=if pins.is_empty() {""} else {",\"calendar_identities\":${std.json.encode(pins)}"}
     let prefix="\"label\":\"$label\",\"scope\":${std.json.encode(scope)}$selections"
     if ticket {
-        let entry="{$prefix,\"username\":\"vulti\",\"origin\":\"$origin\",\"ticket_sha256\":\"${p.ticket_sha256}\",\"expires\":$expires}"
+        let entry="{$prefix,\"username\":\"${p.username}\",\"origin\":\"$origin\",\"ticket_sha256\":\"${p.ticket_sha256}\",\"expires\":$expires}"
         let output="davx5://setup?config=$origin/pair/$secret.json\n"
         return .Some(DeviceGrant {entry:move entry,output:move output})
     }
-    let plain=std.bytes.of_str("vulti:$secret")
+    let plain=std.bytes.of_str("${p.username}:$secret")
     let hash=digest("Basic ${std.enc.base64_str(plain.view_of(),.Standard)}")
     let entry="{$prefix,\"authorization_sha256\":\"$hash\"}"
-    let output="Server $origin/\nUsername vulti\nPassword $secret\n"
+    let output="Server $origin/\nUsername ${p.username}\nPassword $secret\n"
     .Some(DeviceGrant {entry:move entry,output:move output})
 }
 
@@ -105,10 +112,21 @@ priv fn issue_device(dir:str,raw:str,cfg:Config,args:Vec<str>) -> u8 needs {std.
 fn manage_devices(dir:str,args:Vec<str>) -> u8 needs {std.sys.Process,std.os.Libc,std.sys.Stdio,std.sys.Random,std.sys.Clock} fails {std.os.Errno} {
     let .Some(uid)=std.os.current_euid() else {return 2}
     if uid==0 || args.is_empty() {return 2}
-    let op=args[0]
+    let op=if args[0]=="--revoke" {"revoke"} else {args[0].clone()}
     let enroll=op=="enroll"
     let raw=if enroll {private_file(dir,"candidate.json",65536)?} else {private_config(dir)?}
     let .Some(cfg)=parse_config(raw) else {return 3}
+    if (args.len()==1 && (op=="--status" || op=="--health")) || (args.len()==2 && op=="--report-health" && pin(args[1])) {
+        let running=local_running(dir,uid)?
+        if op=="--status" {
+            std.sys.Stdio.write_out("{\"running\":$running,\"devices\":${cfg.devices.len()}}\n") ?? return 3
+        } else {
+            let health=checked_health(dir,uid,if args.len()==2 {args[1].clone()} else {""})?
+            if health=="" {return 3}
+            std.sys.Stdio.write_out(health) ?? return 3
+        }
+        return 0
+    }
     if args.len()==1 && op=="check" {
         std.sys.Stdio.write_out("Valid configuration. Devices = ${cfg.devices.len()}.\n") ?? return 3
         return 0
@@ -135,6 +153,16 @@ fn manage_devices(dir:str,args:Vec<str>) -> u8 needs {std.sys.Process,std.os.Lib
         return 0
     }
     if op=="pair" && args.len()>=3 {return issue_device(dir,raw,cfg,args)?}
+    if op=="--pair" {
+        let commands=device_alias(args,cfg,dir)
+        if commands.is_empty() {return 2}
+        return issue_device(dir,raw,cfg,commands)?
+    }
+    if args.len()==2 && (op=="--device-calendars" || op=="--device-contacts-only") {
+        let updated=retarget_device(raw,cfg,args[1],op=="--device-calendars")
+        if updated=="" || private_config(dir)?!=raw || !replace_record(dir,"config",updated)? {return 3}
+        return 0
+    }
     if op!="revoke" || args.len()!=2 {return 2}
     let updated=edit_devices(raw,args[1],"")
     if updated=="" || private_config(dir)?!=raw || !replace_record(dir,"config",updated)? {return 3}

@@ -71,7 +71,7 @@ fn health_record(data:Vec<CollectionHealth>,marker:str) -> str {
 // A diagnostic failure cannot undo or trigger replay of a provider write.
 fn gateway(mut pending:Pending,mut index:Store,request:Request,body:str) -> str needs {std.sys.Random,std.sys.Clock,std.os.Libc} {
     let reply=gateway_request(mut pending,mut index,request,body)
-    let marker=digest("dav:${index.epoch}")
+    let marker=index.instance.clone()
     let header="HTTP/1.1 401 Unauthorized\r\n"
     if reply.starts_with(header) {return "${header}X-VultiMail-DAV: $marker\r\n${reply[header.len()..reply.len()]}"}
     reply
@@ -81,7 +81,7 @@ fn publish_health(mut index:Store,health:CollectionHealth) needs {std.os.Libc} {
     for i in 0..index.health.len() {
         if index.health[i].name==health.name {index.health[i]=health.clone();break}
     }
-    let marker=digest("dav:${index.epoch}")
+    let marker=index.instance.clone()
     let _=replace_record(index.config_dir,"health",health_record(index.health,marker)) ?? false
 }
 

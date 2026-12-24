@@ -21,6 +21,7 @@ struct Store {
     conflicts: Vec<Item> = [],
     journal: Vec<Change> = [],
     names:Vec<Reservation> = [],
+    instance:str="",
     failure_count:u64 = 0,
     failure_start:u64 = 0,
 }
