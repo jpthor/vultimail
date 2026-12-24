@@ -14,6 +14,17 @@ fn alias_token(s:Scope) -> bool {
     true
 }
 
+fn alias_ready(data:str,s:Scope) -> bool {
+    if !alias_token(s) {return false}
+    if s.sl_token=="" || !s.grants.is_empty() {return true}
+    let doc=std.json.Doc.parse(data) ?? return false
+    let .Some(sl)=doc.root().get("simplelogin") else {return false}
+    for key in ["write","delete","forwarding"] {
+        if sl.get(key) is .Some(value) && value.encode()!="false" {return false}
+    }
+    true
+}
+
 fn single_change(before:Scope,next:Scope,op:str) -> bool {
     if !before.ok || !next.ok || next.uid!=before.uid || before.token!=next.token ||
        before.event_delete!=next.event_delete || std.json.encode(before.services)!=std.json.encode(next.services) ||
@@ -42,7 +53,7 @@ fn revised_policy(old:str,op:str,data:str) -> Option<str> {
         if before.sl_token!="" {return .None}
         result="{\"backend\":\"protonlite\",\"protonlite\":$raw,\"simplelogin\":$data}"
         let next=parse_scope(result)
-        if !next.ok || next.sl_token=="" || !alias_token(next) {return .None}
+        if !next.ok || next.sl_token=="" || !alias_ready(result,next) {return .None}
     } else {
         let next=parse_scope(data)
         if !single_change(before,next,op) || next.sl_token!="" {return .None}
@@ -66,7 +77,9 @@ fn change_access(path:str,uid:str,op:str,data:str) -> bool needs {std.os.Libc} f
     let prior="$path.previous"
     let pending="$path.proposed"
     if std.os.exists(prior)? || std.os.exists(pending)? {return false}
-    if !create_private(prior,old)? || !create_private(pending,result)? {return false}
+    // Bind the recovery point to the exact bytes that may be published.
+    let journal="${std.enc.hex_32(std.crypto.sha256(result))}\n$old"
+    if journal.len()>65536 || !create_private(prior,journal)? || !create_private(pending,result)? {return false}
     if root_file(path)?!=old {return false}
     std.os.rename(pending,path)?
     true
@@ -74,10 +87,25 @@ fn change_access(path:str,uid:str,op:str,data:str) -> bool needs {std.os.Libc} f
 
 fn finish_access(path:str,rollback:bool) -> bool needs {std.os.Libc} fails {std.os.Errno} {
     let previous="$path.previous"
-    let old=parse_scope(root_file(previous)?)
-    let now=parse_scope(root_file(path)?)
-    if !old.ok || !now.ok || old.uid!=now.uid || old.token!=now.token {return false}
-    if rollback {std.os.rename(previous,path)?} else {std.os.unlink(previous)?}
+    let journal=root_file(previous)?
+    if journal.len()<66 || journal.byte(64)!='\n' {return false}
+    let old=journal[65..journal.len()].clone()
+    let current=root_file(path)?
+    let digest=journal[0..64].clone()
+    let staged="$path.proposed"
+    if !parse_scope(old).ok || !parse_scope(current).ok {return false}
+    let published=std.enc.hex_32(std.crypto.sha256(current))==digest
+    if !published && (!rollback || current!=old) {return false}
+    if std.os.exists(staged)? {
+        let partial=root_file(staged)?
+        if !rollback || (partial!=old && std.enc.hex_32(std.crypto.sha256(partial))!=digest) {return false}
+        std.os.unlink(staged)?
+    }
+    if rollback && published {
+        if !create_private(staged,old)? || root_file(path)?!=current {return false}
+        std.os.rename(staged,path)?
+    }
+    std.os.unlink(previous)?
     true
 }
 
@@ -86,6 +114,7 @@ test "administrator changes preserve the owner, existing grants and alias policy
     let alias=r#"{"token":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","write":true}"#
     let linked=revised_policy(raw,"--attach-simplelogin",alias) ?? {assert false;return}
     assert parse_scope(linked).sl_write
+    assert revised_policy(raw.replace("\"content\"",""),"--attach-simplelogin",alias).is_none()
     assert revised_policy(linked,"--attach-simplelogin",alias).is_none()
     assert !alias_token(Scope {token:"same",sl_token:"same"})
     let add=raw.replace("org\"]","org\",\"two@example.org\"]")

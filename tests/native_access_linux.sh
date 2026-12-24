@@ -23,8 +23,22 @@ handoff '["content","send"]' '["one@example.invalid"]' | deny --refresh-senders
 handoff '["content"]' '["one@example.invalid"]' | "$admin" --refresh-senders
 grep -q 'one@example.invalid' "$config"
 grep -q "$alias_token" "$config"
+cp -p "$config" "$config.reviewed"
+sed -i 's/one@example.invalid/stale@example.invalid/' "$config"
+deny --rollback-access
+deny --commit-access
+grep -q 'stale@example.invalid' "$config"
+mv "$config.reviewed" "$config"
 "$admin" --rollback-access
 [[ $(sha256sum "$config") == "$original" ]]
+# Interrupt between staging and publishing, then recover without replacing a third policy.
+handoff '["content"]' '["two@example.invalid"]' | "$admin" --refresh-senders
+mv "$config" "$config.proposed"
+umask 077
+tail -n +2 "$config.previous" > "$config"
+deny --commit-access
+"$admin" --rollback-access
+[[ ! -e $config.proposed && $(sha256sum "$config") == "$original" ]]
 handoff '["content","filters"]' '[]' | "$admin" --enable-filters
 "$admin" --commit-access
 grep -q '"filters"' "$config"
