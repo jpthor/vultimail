@@ -1,62 +1,39 @@
 # VultiMail
 
-**Already enrolled?** [Connect SimpleLogin from Vulti](HEADLESS.md#add-simplelogin-to-an-existing-installation) without entering the API key in a terminal or signing in to Proton again.
+VultiMail connects a local MCP client to Proton Mail, Calendar, Contacts
+and Drive. A separate service handles SimpleLogin. The native Linux
+distribution includes the Blood worker, owner, DAV gateway and installer.
+It builds and runs without Python. Cryptography and transport use Go
+libraries, GnuPG and libcurl.
 
-Connect a local agent to Proton Mail, Calendar, Contacts and Drive through one owner session and one MCP command. SimpleLogin has a separate authorization in the same wizard.
+## Getting started
 
-[Set up reviewed Proton Mail filters](PROTONLITE.md#manage-proton-mail-filters) to file future mail in folders or apply labels. Filter access requires a separate owner opt-in.
+1. Follow the [Linux installation guide](native/README.md). Build as an
+   unprivileged user with `./install.sh --build`. For a legacy systemd
+   installation, read the migration procedure before installing.
+2. The human login owner completes [private enrollment](proton/ENROLLMENT.md).
+   Migration requires a fresh private login. It leaves the old session in place.
+3. The administrator provisions the worker configuration and schedules
+   the service cutover. [Connect the bot](CONNECTOR.md) using MCP stdio.
 
-See [reviewed workflows](WORKFLOWS.md) for rule backfills, mail threads, scheduled sending, calendar sharing and reversible contact cleanup.
+The installer leaves services disabled. Live interoperability remains
+unverified. Review [coverage and limits](native/COVERAGE.md) before rollout.
+Use [CalDAV series editing](dav-blood/README.md) for detached occurrences
+and [Drive access control](proton/transport/DRIVE.md#direct-access-control)
+for reviewed membership changes.
 
-## Native Linux installation
+## Development
 
-On a fresh Linux systemd host, build as a regular user with
-`./install.sh --build`, then run
-`sudo ./install.sh BOT_LINUX_USER --owner OWNER_LINUX_USER`.
-Read the [prerequisites and installation guide](native/README.md) first.
-The Blood installer deploys the worker, Proton owner, DAV and SimpleLogin
-without Python. It leaves services disabled until private configuration.
-The native enrollment wizard and migration of existing accounts are pending.
+Run `native/export-source.sh` in a Git checkout to create a source archive
+from HEAD. The [CI workflow](.github/workflows/blood.yml) builds and tests
+the archive on Linux ARM64 and x86-64. Never run installation tests on a
+host containing real accounts.
 
-For a source distribution without Python, run `native/export-source.sh` in
-a Git checkout. It exports the committed sources to
-`dist/vultimail-native-source.tar.gz`. See [feature coverage](native/COVERAGE.md)
-and [Linux measurements](benchmarks/SUITE.md). Existing installations and
-the interactive setup instructions below use the legacy installer and Python.
-
-## Phone sync
-
-
-For independent phone sync on a VPS, deploy [VultiDAV](VULTIDAV.md). One pinned Linux executable serves multiple Proton accounts with separate device grants and a shared concurrency limit. Use `vultimail` as the VPS service username and on every phone, with a unique password per pairing. The agent keeps using VultiMail. Configure a separate HTTPS host for [browser pairing](VULTIDAV.md#private-owner-setup) and optionally [invite family members by email](DAV-INVITES.md).
-
-See [contact sync and duplicate review](SYNC.md), [encrypted snapshots and recovery](BACKUP.md), [sync health](DAV.md#sync-health-and-duplicate-uids) and [meeting invitations and cancellations](PROTONLITE.md#send-a-calendar-invitation).
-
-The optional [CardDAV and CalDAV gateway](DAV.md) connects iPhone and DAVx⁵ to the complete Proton address book, including phone-only contacts, and selected calendars. See [Android contact import and upgrade](IMPORT.md). For [multiple calendars with names and colours](DAV.md#multiple-calendars-with-names-and-colours) or the default Proton calendar on a running gateway, follow the [managed CardDAV and CalDAV upgrade](DAV.md#managed-carddav-and-caldav). For [managed contacts-only sync](DAV.md#managed-contacts-only-setup), enable read-write Contacts during enrollment. Older connectors require a full upgrade for phone-only contacts. Then choose `sudo vultimail-setup --dav --funnel` for a public Tailscale HTTPS endpoint or `sudo vultimail-setup --dav --private --url https://dav.example.org` for your existing private proxy. Both issue a private five-minute pairing QR. Review the sync limits before enabling either option.
-
-## Agent-triggered setup
-
-For a bot with an existing Vulti MCP pairing and no owner terminal, use [headless setup](HEADLESS.md). **For SimpleLogin in the same one-shot enrollment**, use the [SimpleLogin profile](HEADLESS.md#one-shot-setup-with-simplelogin) before approval. The metadata-only example excludes aliases.
-
-An owner can authorize Grok or another local bot to complete the first login using any [local credential helper](ENROLLMENT.md). The bot runs `vultimail-connect` with no arguments. The owner controls the account, helper, GPG key and service permissions.
-
-## Interactive quick start
-
-Use a trusted owner account with sudo and a separate unprivileged bot account on Ubuntu 22.04+ or Debian 12+. From the extracted directory run
-
-    sudo ./install-legacy.sh
-    vultimail-login
-
-Enter the bot's Linux username when prompted. The owner privately sets up encrypted storage, signs in and chooses services. **The default wizard grants read-write access, including sending and deletion.** Use a dedicated test account. For metadata only, use `vultimail-setup --read-only` in place of the login command.
-
-For SimpleLogin during interactive setup, answer `y` at `Set up SimpleLogin now? [y/N]` and enter the separate API key privately. Enter skips it. On an existing read-write installation the owner can run `vultimail-setup --simplelogin` and reconnect MCP clients.
-
-Restart the bot to pick up group membership. Run `vultimail-status` as the bot, then configure its MCP command as `/usr/local/bin/vultimail-mcp` without arguments or credentials.
-
-- [Grok Bot upgrade with a separate login owner](CONNECTOR.md#grok-bot-upgrade-with-a-separate-login-owner)
-- [Install and check the connector](CONNECTOR.md)
-- [Native operations, limitations and recovery](PROTONLITE.md)
-
-The [provider interface](PROVIDERS.md) connects VultiMail to the bundled ProtonLite fork, which uses unofficial APIs. **Upgrading from Bridge requires a new private sign-in.** The installer archives the old configuration and access pauses until native login succeeds. Native operation requires the local owner service to be running.
+The [legacy reference](https://github.com/jpthor/vultimail/tree/1952659)
+preserves the previous Python application and comparison harness. This
+branch no longer ships the old installers, standalone supervisor, separate
+VultiDAV web application, or Python maintenance and import tools.
+Historical benchmarks describe the builds named in those reports.
 
 ## Optional custom domain
 

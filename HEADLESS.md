@@ -1,3 +1,5 @@
+> **Legacy reference.** These instructions describe the [previous implementation](https://github.com/jpthor/vultimail/tree/1952659). The current branch uses the [native installer](native/README.md) and [private enrollment](proton/ENROLLMENT.md). Check [current coverage](native/COVERAGE.md) before using any workflow.
+
 # Headless setup with Vulti MCP
 
 This optional source supports [Vulti v0.1.25 secret keys](https://github.com/vultisig/vulti/blob/v0.1.25/desktop/src/main/kotlin/com/vulti/desktop/agent/AgentMcp.kt) and login entries from the [Vulti v0.1.22 MCP interface](https://github.com/vultisig/vulti/blob/v0.1.22/desktop/src/main/kotlin/com/vulti/desktop/agent/AgentMcp.kt). The generic [owner-side credential helper](ENROLLMENT.md) remains available.

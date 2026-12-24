@@ -1,3 +1,5 @@
+> **Legacy reference.** These instructions describe the [previous implementation](https://github.com/jpthor/vultimail/tree/1952659). The current branch uses the [native installer](native/README.md) and [private enrollment](proton/ENROLLMENT.md). Check [current coverage](native/COVERAGE.md) before using any workflow.
+
 # Contact sync and duplicate review
 
 Save contacts in the VultiMail address book on iPhone or the DAVx⁵ account on Android. VultiMail passes phone numbers through as entered. It never infers a country or adds a dialing prefix. Previous region settings are ignored.

@@ -1,10 +1,9 @@
-# Blood DAV candidate
+# Blood DAV gateway
 
 The native server runs without Python on IPv4 loopback. Its two launch modes
 are mutually exclusive. Configured mode reads records through an authenticated
 owner socket. Synthetic mode serves in-memory fixtures. Only synthetic records
-have been tested. The installed gateway still uses Python, Radicale, Waitress
-and the MCP bridge.
+have been tested.
 
 ## Build and run the synthetic mode
 
@@ -73,7 +72,7 @@ No public fixture credentials are accepted in this mode. The scopes
 allow contact or calendar mutations as described below. Atomically replace the file to update or
 revoke devices. An empty list disables all access. Changing owner or window
 settings requires a restart. See the synthetic configuration in
-[the HTTP tests](../tests/test_dav_blood.py) for a complete example.
+[the HTTP tests](../proton/crypto/calendar_override_test.go) for a complete example.
 
 Each authorized collection request refreshes only its own collection.
 The gateway checks the peer UID before sending a token and checks the
@@ -189,7 +188,7 @@ For changes to a series schedule, submit the complete reviewed master via
 `save_event`. Pinned `delete_event` requires
 `worker_event_delete` in addition to the edit permissions. Use the
 `read_event` ETag as the reviewed snapshot. The
-[calendar tests](../tests/test_authenticated_calendar.py) exercise these
+[calendar tests](../proton/crypto/calendar_override_test.go) exercise these
 paths with generated keys and mock HTTP responses only.
 
 ## Optional Linux staging templates
@@ -220,21 +219,8 @@ public DNS, public certificates, device provisioning, abuse controls or
 remote writes. The underlying HTTP hop is plaintext on loopback. Do not
 expose a configured gateway on an untrusted host or to outside clients.
 
-## Offline comparison
+## Offline verification
 
-The optional Python harness uses dependencies from requirements-dav.txt.
-After building both servers with the command above and `proton/native.sh`,
-run
-
-```sh
-VULTIMAIL_OWNER_BIN="$PWD/proton/build/vultimail-owner" \
-VULTIDAV_BLOOD_BIN="$PWD/dav-blood/davpilot" \
-  .venv/bin/python -m unittest discover -s tests -p test_dav_blood.py -v
-```
-
-The 23 tests include a private Unix socket between both Blood processes
-and comparisons with Radicale through an in-memory database and mock MCP
-calls. Optional comparisons skip when their dependencies are missing.
 The Blood verification model covers all six combinations of client grant,
 resource existence and current tag reachable through 42 transitions. A
 negative control must detect a stale update. Another model covers all 32
@@ -244,7 +230,7 @@ multiget path isolation and stale deletes after resource recreation.
 
 ## Before and after
 
-| Path | Installed Python gateway | Native Blood candidate |
+| Path | Legacy gateway | Blood gateway |
 | --- | --- | --- |
 | HTTP | Waitress and Radicale | Loopback TCP, one request per connection |
 | Identity | Enrolled devices and per-device grants | Reloadable device grants or six synthetic scopes |
@@ -292,17 +278,7 @@ production packaging until these gaps are addressed.
 
 ## Authenticated backend regression suite
 
-With a separately built `vultimail-auth-mock` binary, the following command
-exercises the configured gateway with a mock-linked account service. The
-test generates synthetic inputs in a temporary directory. The real transport
-must never be used for this comparison.
-
-```sh
-VULTIMAIL_AUTH_MOCK_BIN="$PWD/proton/build/vultimail-auth-mock" \
-VULTIDAV_BLOOD_BIN="$PWD/dav-blood/davpilot" \
-  .venv/bin/python -m unittest discover -s tests -p test_authenticated_dav.py -v
-```
-
-These tests cover a refreshed account, contact and event discovery,
-identity mismatch, remote updates and removal, and invalidation after
-failed credential refresh. They do not validate real Proton connectivity.
+Run `tests/build_native.sh` and `tests/check_auth.sh` from the repository
+root. The mock-linked owner and the native gateway exchange encrypted
+synthetic data in the detached occurrence regression. No live account
+or production service is required.

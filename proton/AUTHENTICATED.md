@@ -4,7 +4,7 @@ The owner runs Blood for authorization, account binding, session refresh,
 mail and contact operations and conversion to DAV records. Native dependencies include
 libcurl, Proton's Go SRP and OpenPGP libraries, and GnuPG for local session
 storage. The owner and gateway run without Python. The native installer leaves services disabled.
-The separate legacy installer provisions Python services.
+See [private enrollment and migration](ENROLLMENT.md).
 
 ## Offline validation
 
@@ -16,8 +16,7 @@ tests/build_native.sh
 tests/check_auth.sh
 ```
 
-The second script uses the development environment at `.venv/bin/python`
-to drive integration tests. It runs Blood verification, generated tests,
+The second script runs Blood verification, generated tests,
 fuzz cases, release and AddressSanitizer tests and builds two executables.
 Only `proton/build/vultimail-auth-mock` runs in integration tests. Its
 transport and storage are replaced at link time. The fixture supplies
@@ -28,12 +27,12 @@ See [transport](transport/README.md) and [Linux results](../benchmarks/LINUX.md)
 ## Service boundary
 
 The [user unit](deploy/vultimail-auth.service) describes the private owner
-process. It expects the real binary under `~/.local/libexec`, a dedicated
+process. The installer rewrites the template to use `/opt/vultimail-native/libexec`, a dedicated
 non-root account and an owner-controlled absolute `VULTIMAIL_AUTH_DIR`
 with mode 0700. The directory holds a private `policy.json` (0600), an
 exclusive lock and a GPG-encrypted session. The unit never enrolls an
 account or automatically retries a failed login. The owner needs a working
-`/usr/bin/gpg` and access to its own key. No unit is installed automatically.
+`/usr/bin/gpg` and access to its own key. The installer does not activate the units.
 
 | Policy field | Meaning |
 | --- | --- |
@@ -45,7 +44,7 @@ account or automatically retries a failed login. The owner needs a working
 | grants | Optional array of `content`, `organize`, `folders`, `draft`, `send`, `schedule`, `attachments` and `filters`. See [mail operations](transport/README.md#mail-operations) |
 | senders | Exact approved addresses required for draft or send. Scheduling also requires `send` and host tzdata. See [delivery limits](transport/OUTGOING.md) |
 | drive_root | Set to a safe relative folder path or explicitly allow the whole root with `/`. Omit to disable Drive |
-| drive_grants | Subset of `tree`, `download`, `upload`, `file_edit`, `tree_write`, `shares`. Each of the last two requires all four base grants |
+| drive_grants | Subset of `tree`, `download`, `upload`, `file_edit`, `tree_write`, `shares`. Each of the last two requires all four base grants. Direct membership also requires `acl` and `shares` |
 | drive_shares | Approved alias to dedicated folder map. See [Drive sharing and snapshots](transport/DRIVE.md) |
 | calendar_write, calendar_delete | Independent DAV write and delete switches for the pinned calendar. Device authorization is also required |
 | worker_event_create, worker_event_edit, worker_event_delete | Independent MCP event permissions for the pinned calendar |
@@ -85,12 +84,12 @@ uses an independent socket and policy.
 The tests cover simulated login, server proof and second-factor decisions,
 session rotation, account mismatches and encrypted records. Real Proton
 interoperability, owner-side setup, GPG persistence and live service
-operation remain unvalidated. Enrollment needs a separate private launcher.
+operation remain unvalidated. Use the private CLI for enrollment.
 Unsupported challenges stop enrollment. Calendar key signatures are checked.
 Record rendering does not establish authenticity of every record signature.
 
 The [coverage matrix](../native/COVERAGE.md) lists outstanding workflows.
-Calendar writes support UTC events and recurring series masters without
-attendees. See [recurrence limits](../dav-blood/README.md). There is no general migration of existing policies.
+Calendar writes support UTC events and series with detached overrides without
+attendees. See [recurrence limits](../dav-blood/README.md). Migration requires owner confirmation of the private policy.
 Keep the existing services for production until the necessary workflows
 and deployment checks are covered.

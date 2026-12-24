@@ -1,3 +1,5 @@
+> **Legacy reference.** These instructions describe the [previous implementation](https://github.com/jpthor/vultimail/tree/1952659). The current branch uses the [native installer](native/README.md) and [private enrollment](proton/ENROLLMENT.md). Check [current coverage](native/COVERAGE.md) before using any workflow.
+
 # CardDAV and CalDAV for VultiMail
 
 This optional Linux user service connects one ProtonLite account to iPhone and DAVx⁵. It is experimental. Only offline tests have run. Start with a test account or disposable records, keep backups, and leave your existing phone defaults in place until both directions work on both phones.

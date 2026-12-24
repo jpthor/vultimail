@@ -1,3 +1,5 @@
+> **Legacy reference.** These instructions describe the [previous implementation](https://github.com/jpthor/vultimail/tree/1952659). The current branch uses the [native installer](native/README.md) and [private enrollment](proton/ENROLLMENT.md). Check [current coverage](native/COVERAGE.md) before using any workflow.
+
 # Reply to join a family DAV server
 
 This opt-in feature requires the updated VultiMail connector and VultiDAV 0.2.0. The published 0.1.1 server lacks the registration endpoint. Test with a disposable account before wider use.

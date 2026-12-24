@@ -1,3 +1,5 @@
+> **Legacy reference.** These instructions describe the [previous implementation](https://github.com/jpthor/vultimail/tree/1952659). The current branch uses the [native installer](native/README.md) and [private enrollment](proton/ENROLLMENT.md). Check [current coverage](native/COVERAGE.md) before using any workflow.
+
 # Encrypted contacts and calendar snapshots
 
 Use this tool before a cleanup, migration or significant edit. Each file captures the vCards and iCalendar entries returned by the selected ProtonLite tools during a scan. You can extract any snapshot offline or recreate missing records in the same account. Existing records are never edited or deleted. Calendar recovery sends no invitations.

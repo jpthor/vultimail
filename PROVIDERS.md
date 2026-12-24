@@ -1,3 +1,5 @@
+> **Legacy reference.** These instructions describe the [previous implementation](https://github.com/jpthor/vultimail/tree/1952659). The current branch uses the [native installer](native/README.md) and [private enrollment](proton/ENROLLMENT.md). Check [current coverage](native/COVERAGE.md) before using any workflow.
+
 # Account providers
 
 VultiMail selects one account provider per native MCP server. The production registry in [vultimail.py](vultimail.py) currently has one entry, ProtonLite. The MCP server requires an explicit provider. Unknown names, provider mismatches and service failures stop the operation. There is no automatic fallback. Configuration cannot import a plugin or supply executable code.

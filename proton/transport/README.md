@@ -27,13 +27,7 @@ proton/transport/build.sh
 * `--check` exercises response bounds, Go bridge fixtures and Blood tests
   including the verifier, seeded properties, fuzzing, ASan and release mode.
 
-Run the optional synthetic enrollment comparison with Python 3.12 on
-an unprivileged account. It uses the test binary and ephemeral inputs only.
-
-```sh
-VULTIMAIL_AUTH_MOCK_BIN="$PWD/proton/build/vultimail-auth-mock" \
-  python3 -m unittest discover -s tests -p test_authenticated_enrollment.py
-```
+Run `tests/check_enrollment.sh` as an unprivileged user after building the mock.
 
 The mock peer uses the upstream go-srp interoperability fixture, fresh
 challenges and generated in-memory keys. Its fixed second-factor input only
@@ -43,21 +37,20 @@ exercises the control flow. No production login or keyring is needed.
 
 Blood validates the API path and each allowed query key before dispatch.
 Account scope and permission checks belong to the authenticated owner.
-The transport accepts enumerated GETs, fixed authentication operations,
-four mail PUT endpoints for read status and labels, and single-contact
-create, update and delete requests. It constrains HTTPS to
-the compiled Proton Mail origin, checks
+The main transport accepts a fixed set of operations for authentication,
+mail, calendar, contacts and filters. Drive uses a separate constrained
+transport for API and storage requests. The main transport checks
 certificates and hostnames, disables proxies, redirects and netrc, and never
 logs response data. The owner controls refresh and retries. The FFI returns
 one response through a 16 KiB initial span. Larger responses grow on demand
 up to 8 MiB and transfer once without repeating the request.
 
-Private enrollment runs separately from the MCP service. It rejects direct
-TTY, file and socket input, requires a single bounded record from an inherited
-anonymous pipe and fails closed on unsupported challenges. The persistence
+Private enrollment runs separately from the MCP service. The [owner CLI](../ENROLLMENT.md)
+reads private input from a foreground terminal. The synthetic enrollment
+peer is restricted to mock builds. The persistence
 gate requires a confirmed server proof, completion of required second-factor
 checks, matching account and address, and an unlocked primary key. The
-verifier covers these decisions; it does not prove the security of the
+verifier covers these decisions. It does not prove the security of the
 libraries, the remote endpoint or the entire application.
 
 ## Mail operations
@@ -95,7 +88,7 @@ the folder and sender policy. The owner issues each PUT once and checks the
 provider's single-message result. An error can leave the result uncertain.
 Inspect the source folder before attempting another action.
 
-The [mail tests](../../tests/test_authenticated_mail.py) exercise only the
+The [mail tests](../../tests/check_native_mcp.sh) exercise only the
 mock-linked owner with temporary inputs and ephemeral OpenPGP keys. Real
 account and provider interoperability are unverified.
 

@@ -1,3 +1,5 @@
+> **Legacy reference.** These instructions describe the [previous implementation](https://github.com/jpthor/vultimail/tree/1952659). The current branch uses the [native installer](native/README.md) and [private enrollment](proton/ENROLLMENT.md). Check [current coverage](native/COVERAGE.md) before using any workflow.
+
 # Android contacts to Proton
 
 This is a one-time copy from an Android Contacts vCard 2.1 export into the enrolled Proton address book. The importer creates contacts with and without email. It never requests an edit, merge or deletion. DAVx⁵ syncs its own account, so enabling it alone will not upload contacts from the device, Google or messaging accounts.

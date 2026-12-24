@@ -35,7 +35,7 @@ func TestDriveBoundary(t *testing.T) {
 	}
 }
 
-// Synthetic material generated exclusively for tests/test_authenticated_drive.py.
+// Generate ephemeral OpenPGP material only for the isolated Drive fixtures.
 func TestDriveFixture(t *testing.T) {
 	dir := os.Getenv("VM_DRIVE_FIXTURE")
 	if dir == "" {

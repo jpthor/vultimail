@@ -43,6 +43,5 @@ jobs:
           ./install.sh --build
       - name: Verify installation on a disposable runner
         run: |
-          cp tests/native_install_linux.sh "$RUNNER_TEMP/vultimail-source/tests/"
           cd "$RUNNER_TEMP/vultimail-source"
           sudo bash tests/native_install_linux.sh --disposable-guest

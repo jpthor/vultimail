@@ -1,3 +1,5 @@
+> **Legacy reference.** These instructions describe the [previous implementation](https://github.com/jpthor/vultimail/tree/1952659). The current branch uses the [native installer](native/README.md) and [private enrollment](proton/ENROLLMENT.md). Check [current coverage](native/COVERAGE.md) before using any workflow.
+
 # VultiDAV on a small VPS
 
 The agent keeps running VultiMail through `/usr/local/bin/vultimail-mcp`. Phones sync over HTTPS with a separate Linux x86-64 executable, `vultidav`. It includes Python, the pinned ProtonLite fork and the DAV stack. The VPS can serve multiple accounts while the agent machine is off. Each user authorizes a new Proton session on the VPS. Existing VultiMail enrollments and phone pairings stay on the old host.
