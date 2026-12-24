@@ -1,0 +1,11 @@
+namespace vmdb.tests
+
+test "DAV transactions roll back and address uniqueness uses NOCASE" {
+    let db: u64 = 0
+    assert vmdb.c_bs_open(b":memory:", bsqlite.ABI_WRITER, mut db) == bsqlite.ABI_OK
+    defer { let _ = vmdb.c_bs_close(db) }
+    assert vmdb.c_bs_exec(db, b"CREATE TABLE members(label TEXT PRIMARY KEY,address TEXT UNIQUE COLLATE NOCASE,origin TEXT)") == bsqlite.ABI_OK
+    assert vmdb.c_bs_exec(db, b"BEGIN IMMEDIATE; INSERT INTO members VALUES('one','A@example.org','x'); ROLLBACK") == bsqlite.ABI_OK
+    assert vmdb.c_bs_exec(db, b"INSERT INTO members VALUES('two','a@example.org','x')") == bsqlite.ABI_OK
+    assert vmdb.c_bs_exec(db, b"INSERT INTO members VALUES('one','A@example.org','x')") == bsqlite.ABI_CONSTRAINT
+}

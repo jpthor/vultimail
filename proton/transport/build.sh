@@ -20,9 +20,11 @@ for arg in "$@"; do
 done
 mkdir -p ../build
 outdir=$(cd ../build && pwd)
+../vmdb/build.sh "$@"
 out="$outdir/vultimail-auth"
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
+cp ../build/libvmdb.a "$stage/"
 if "$check"; then
     "${CC:-cc}" -std=c11 -Wall -Wextra -Werror test_response.c -o "$stage/response-test"
     "$stage/response-test"
@@ -36,7 +38,7 @@ for file in ../blood/*.blood; do
     esac
     cp "$file" "$stage/"
 done
-cp input.c response.h ../blood/package.lock https*.blood ../authenticated/*.blood "$stage/"
+cp input.c response.h ../../dav-blood/package.lock https*.blood ../authenticated/*.blood "$stage/"
 # Share the pure UTC recurrence parser and interval arithmetic with DAV.
 sed "1s/namespace davpilot/namespace proton/" ../../dav-blood/calendar.blood > "$stage/calendar.blood"
 sed "1s/namespace davpilot/namespace proton/" ../../dav-blood/timezone.blood > "$stage/timezone.blood"
@@ -57,15 +59,15 @@ if "$mock"; then
     cp mock.c "$stage/https.c"
     (cd ../crypto && GOFLAGS= GOWORK=off go build -mod=readonly -tags vmfixture -buildmode=c-archive -o "$outdir/libvmcryptomock.a" .)
     cp ../build/libvmcryptomock.{a,h} "$stage/"
-    libs='"vmcryptomock", "sqlite3"'
+    libs='"vmcryptomock", "vmdb"'
 else
     cp https.c "$stage/"
     (cd ../crypto && GOFLAGS= GOWORK=off go build -mod=readonly -buildmode=c-archive -o "$outdir/libvmcrypto.a" .)
     cp ../build/libvmcrypto.{a,h} "$stage/"
-    libs='"vmcrypto", "curl", "sqlite3"'
+    libs='"vmcrypto", "curl", "vmdb"'
     if [[ -n ${VM_STATIC_LIBS:-} ]]; then
         cp -R "$VM_STATIC_LIBS"/{curl,libvm_*.a} "$stage/"
-        libs='"vmcrypto", "vm_sqlite3", "vm_curl", "vm_ssl", "vm_crypto", "vm_z", "m"'
+        libs='"vmcrypto", "vmdb", "vm_curl", "vm_ssl", "vm_crypto", "vm_z", "m"'
     fi
 fi
 cat > "$stage/package.blood" <<EOF
@@ -80,6 +82,7 @@ Package {
         linux: Link { libs: ["pthread","dl"] }
     } }
     test_deps: [Dep { name: "verify", source: .Blood }]
+    deps: [Dep { name: "time", source: .Blood, caps: [.Fs] }]
 }
 EOF
 cd "$stage"

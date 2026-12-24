@@ -8,7 +8,7 @@ See [private enrollment and migration](ENROLLMENT.md).
 
 ## Offline validation
 
-With Blood 0.0.22, Go 1.25 or newer, cgo, a C compiler and both SQLite and libcurl development
+With Blood 0.0.22, Go 1.25 or newer, cgo, a C compiler and libcurl development
 headers installed, run these commands from the repository root.
 
 ```sh

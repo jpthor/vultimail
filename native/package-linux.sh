@@ -57,7 +57,7 @@ install -m644 native/system/* "$root/systemd/system/"
 install -m755 native/stage.sh "$root/"
 native/package-guides.sh "$root"
 install -m644 "$VM_STATIC_LIBS"/licenses/* "$root/licenses/"
-install -m644 proton/LICENSE proton/crypto/GO-SRP-LICENSE.txt deploy/PROTONLITE-NOTICES.md "$root/licenses/"
+install -m644 proton/vmdb/Blood-LICENSE proton/LICENSE proton/crypto/GO-SRP-LICENSE.txt deploy/PROTONLITE-NOTICES.md "$root/licenses/"
 (cd proton/crypto && GOWORK=off go list -mod=readonly -deps -f '{{with .Module}}{{if not .Main}}{{.Path}} {{.Version}} {{.Dir}}{{end}}{{end}}' . | sort -u) > "$stage/modules"
 while read -r module version directory; do
     [[ -n $module ]] || continue

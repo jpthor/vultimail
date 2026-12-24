@@ -1,0 +1,69 @@
+// Native subset of Blood v0.0.22 pkg/bsqlite/cabi (see Blood-LICENSE).
+namespace vmdb
+@export("bsqlite_open")
+pub fn c_bs_open(path: [u8], flags: u32, mut db: u64) -> i32 {
+    provide { std.sys.SystemFs } { bsqlite.c_bs_open(path, flags, mut db) }
+}
+
+@export("bsqlite_close")
+pub fn c_bs_close(db: u64) -> i32 {
+    provide { std.sys.SystemFs } { bsqlite.c_bs_close(db) }
+}
+
+@export("bsqlite_prepare")
+pub fn c_bs_prepare(db: u64, sql: [u8], mut stmt: u64) -> i32 {
+    provide { std.sys.SystemFs } { bsqlite.c_bs_prepare(db, sql, mut stmt) }
+}
+
+@export("bsqlite_exec")
+pub fn c_bs_exec(db: u64, sql: [u8]) -> i32 {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } { bsqlite.c_bs_exec(db, sql) }
+}
+
+@export("bsqlite_step")
+pub fn c_bs_step(stmt: u64) -> i32 {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } { bsqlite.c_bs_step(stmt) }
+}
+
+@export("bsqlite_finalize")
+pub fn c_bs_finalize(stmt: u64) -> i32 {
+    provide { std.sys.SystemFs } { bsqlite.c_bs_finalize(stmt) }
+}
+
+@export("bsqlite_bind_parameter_count")
+pub fn c_bs_bind_parameter_count(stmt: u64, mut count: u32) -> i32 { bsqlite.c_bs_bind_parameter_count(stmt, mut count) }
+
+@export("bsqlite_bind_text")
+pub fn c_bs_bind_text(stmt: u64, index: u32, value: [u8]) -> i32 { bsqlite.c_bs_bind_text(stmt, index, value) }
+
+@export("bsqlite_column_count")
+pub fn c_bs_column_count(stmt: u64, mut count: u32) -> i32 { bsqlite.c_bs_column_count(stmt, mut count) }
+
+@export("bsqlite_column_type")
+pub fn c_bs_column_type(stmt: u64, column: u32, mut kind: u32) -> i32 { bsqlite.c_bs_column_type(stmt, column, mut kind) }
+
+@export("bsqlite_column_int64")
+pub fn c_bs_column_int64(stmt: u64, column: u32, mut value: i64) -> i32 { bsqlite.c_bs_column_int64(stmt, column, mut value) }
+
+@export("bsqlite_column_text")
+pub fn c_bs_column_text(stmt: u64, column: u32, mut out: [u8], mut needed: u64) -> i32 { bsqlite.c_bs_column_text(stmt, column, mut out, mut needed) }
+
+@export("bsqlite_column_blob")
+pub fn c_bs_column_blob(stmt: u64, column: u32, mut out: [u8], mut needed: u64) -> i32 { bsqlite.c_bs_column_blob(stmt, column, mut out, mut needed) }
+
+@export("BSQLITE_OPEN_WRITER")
+pub const ABI_WRITER: u32 = 6
+@export("BSQLITE_INTEGER")
+pub const ABI_INTEGER: u32 = 1
+@export("BSQLITE_TEXT")
+pub const ABI_TEXT: u32 = 3
+@export("BSQLITE_BLOB")
+pub const ABI_BLOB: u32 = 4
+@export("BSQLITE_NULL")
+pub const ABI_NULL: u32 = 5
+@export("BSQLITE_OK")
+pub const ABI_OK: i32 = 1
+@export("BSQLITE_ROW")
+pub const ABI_ROW: i32 = 100
+@export("BSQLITE_DONE")
+pub const ABI_DONE: i32 = 101

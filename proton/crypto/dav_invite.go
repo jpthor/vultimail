@@ -1,16 +1,10 @@
 package main
 
 /*
-#cgo LDFLAGS: -lsqlite3
-#include <stdlib.h>
-#include <sqlite3.h>
-static int bindInvite(sqlite3_stmt *s, int i, const char *text) {
-    return sqlite3_bind_text(s,i,text,-1,SQLITE_TRANSIENT);
-}
-static char *inviteText(sqlite3_stmt *s,int i) {return (char *)sqlite3_column_text(s,i);}
+#cgo LDFLAGS: -L${SRCDIR}/../build -lvmdb -lm
+#include "../build/vmdb.h"
 */
 import "C"
-
 import (
 	"crypto/ed25519"
 	"crypto/rand"
@@ -21,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -43,52 +38,83 @@ func validInviteOrigin(origin string) bool {
 	return err == nil && n > 0 && n <= 65535
 }
 
-type inviteStore struct{ db *C.sqlite3 }
+type inviteStore struct{ db C.uint64_t }
 
-// SQL is fixed. Bind each scope component independently even for an existing
-// Python-era issuer. Only single-row lookups are used.
-func (d inviteStore) run(query string, args ...string) ([]string, bool) {
-	var stmt *C.sqlite3_stmt
-	sql := C.CString(query)
-	defer C.free(unsafe.Pointer(sql))
-	if C.sqlite3_prepare_v2(d.db, sql, -1, &stmt, nil) != C.SQLITE_OK {
+// Only fixed single-row statements. The generated Blood header defines both
+// status codes and value types. Never convert the binary signing seed to text.
+func (d inviteStore) run(query string, args ...string) (row []string, ok bool) {
+	var stmt C.uint64_t
+	sql := []byte(query)
+	if len(sql) == 0 || C.bsqlite_prepare(d.db, (*C.uint8_t)(unsafe.Pointer(&sql[0])), C.size_t(len(sql)), &stmt) != C.BSQLITE_OK {
 		return nil, false
 	}
-	defer C.sqlite3_finalize(stmt)
-	if int(C.sqlite3_bind_parameter_count(stmt)) != len(args) {
+	defer func() {
+		if C.bsqlite_finalize(stmt) != C.BSQLITE_OK {
+			row, ok = nil, false
+		}
+	}()
+	var count C.uint32_t
+	if C.bsqlite_bind_parameter_count(stmt, &count) != C.BSQLITE_OK || int(count) != len(args) {
 		return nil, false
 	}
 	for i, v := range args {
 		if strings.ContainsRune(v, 0) {
 			return nil, false
 		}
-		value := C.CString(v)
-		rc := C.bindInvite(stmt, C.int(i+1), value)
-		C.free(unsafe.Pointer(value))
-		if rc != C.SQLITE_OK {
+		value := []byte(v)
+		var p *C.uint8_t
+		if len(value) > 0 {
+			p = (*C.uint8_t)(unsafe.Pointer(&value[0]))
+		}
+		if C.bsqlite_bind_text(stmt, C.uint32_t(i+1), p, C.size_t(len(value))) != C.BSQLITE_OK {
 			return nil, false
 		}
 	}
-	switch C.sqlite3_step(stmt) {
-	case C.SQLITE_DONE:
+	switch C.bsqlite_step(stmt) {
+	case C.BSQLITE_DONE:
 		return nil, true
-	case C.SQLITE_ROW:
-		values := make([]string, int(C.sqlite3_column_count(stmt)))
+	case C.BSQLITE_ROW:
+		if C.bsqlite_column_count(stmt, &count) != C.BSQLITE_OK || count == 0 || count > 4 {
+			return nil, false
+		}
+		values := make([]string, count)
 		for i := range values {
-			p := C.inviteText(stmt, C.int(i))
-			n := C.sqlite3_column_bytes(stmt, C.int(i))
-			if n > 8192 {
+			col := C.uint32_t(i)
+			var kind C.uint32_t
+			if C.bsqlite_column_type(stmt, col, &kind) != C.BSQLITE_OK {
 				return nil, false
 			}
-			if p != nil {
-				values[i] = C.GoStringN(p, n)
+			switch kind {
+			case C.BSQLITE_NULL:
+				continue
+			case C.BSQLITE_INTEGER:
+				var n C.int64_t
+				if C.bsqlite_column_int64(stmt, col, &n) != C.BSQLITE_OK {
+					return nil, false
+				}
+				values[i] = strconv.FormatInt(int64(n), 10)
+			case C.BSQLITE_BLOB, C.BSQLITE_TEXT:
+				var buf [8192]byte
+				var size C.uint64_t
+				var rc C.int32_t
+				if kind == C.BSQLITE_BLOB {
+					rc = C.bsqlite_column_blob(stmt, col, (*C.uint8_t)(unsafe.Pointer(&buf[0])), C.size_t(len(buf)), &size)
+				} else {
+					rc = C.bsqlite_column_text(stmt, col, (*C.uint8_t)(unsafe.Pointer(&buf[0])), C.size_t(len(buf)), &size)
+				}
+				if rc != C.BSQLITE_OK || size > 8192 {
+					return nil, false
+				}
+				values[i] = string(buf[:size])
+				clear(buf[:])
+			default:
+				return nil, false
 			}
 		}
-		return values, C.sqlite3_step(stmt) == C.SQLITE_DONE
+		return values, C.bsqlite_step(stmt) == C.BSQLITE_DONE
 	}
 	return nil, false
 }
-
 func (d inviteStore) exec(sql string, args ...string) bool { _, ok := d.run(sql, args...); return ok }
 func (d inviteStore) key() ed25519.PrivateKey {
 	if !d.exec("CREATE TABLE IF NOT EXISTS issuer (id INTEGER PRIMARY KEY, secret BLOB NOT NULL)") ||
@@ -131,20 +157,26 @@ func openInviteStore(path string) *inviteStore {
 	if int(st.Uid) != os.Geteuid() || st.Nlink != 1 {
 		return nil
 	}
-	file := C.CString(path)
-	defer C.free(unsafe.Pointer(file))
-	d := inviteStore{}
-	rc := C.sqlite3_open_v2(file, &d.db, C.SQLITE_OPEN_READWRITE, nil)
-	if rc != C.SQLITE_OK {
+	// Blood's embedding API requires entry and exit on the same OS thread.
+	runtime.LockOSThread()
+	if C.vmdb_thread_enter() != 0 {
+		runtime.UnlockOSThread()
+		return nil
+	}
+	d := new(inviteStore)
+	name := []byte(path)
+	if C.bsqlite_open((*C.uint8_t)(unsafe.Pointer(&name[0])), C.size_t(len(name)), C.BSQLITE_OPEN_WRITER, &d.db) != C.BSQLITE_OK {
 		d.close()
 		return nil
 	}
-	return &d
+	return d
 }
 func (d inviteStore) close() {
-	if d.db != nil {
-		C.sqlite3_close(d.db)
+	if d.db != 0 {
+		C.bsqlite_close(d.db)
 	}
+	C.vmdb_thread_leave()
+	runtime.UnlockOSThread()
 }
 func davInvite(r *Request) []byte {
 	if r.Data == "family" && root == "" && lock == nil {
@@ -170,7 +202,7 @@ func davInvite(r *Request) []byte {
 	if d == nil {
 		return nil
 	}
-	defer C.sqlite3_close(d.db)
+	defer d.close()
 	if !d.exec("BEGIN IMMEDIATE") {
 		return nil
 	}

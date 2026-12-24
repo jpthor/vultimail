@@ -5,12 +5,12 @@ set -euo pipefail
 [[ $# == 1 && $1 == /* && -d $1 ]]
 out=$1
 mkdir "$out/licenses"
-for name in ssl crypto sqlite3 z; do
+for name in ssl crypto z; do
     archive=$(cc -print-file-name="lib$name.a")
     [[ $archive == /* && -f $archive ]] || { echo "Missing lib$name.a" >&2; exit 1; }
     cp "$archive" "$out/libvm_$name.a"
 done
-for pkg in libssl-dev libsqlite3-dev zlib1g-dev; do
+for pkg in libssl-dev zlib1g-dev; do
     cp "/usr/share/doc/$pkg/copyright" "$out/licenses/$pkg-copyright"
 done
 cp /usr/share/common-licenses/Apache-2.0 "$out/licenses/"
