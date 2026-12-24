@@ -126,6 +126,25 @@ including the extension. A leading dot is forbidden. A 64-digit lowercase
 hexadecimal stem is reserved for the matching SHA-256 of the unfolded UID.
 Mappings survive deletion to prevent filename reuse by a different UID.
 
+### One-time DAVx⁵ setup
+
+An owner-only launcher can run `VULTIDAV_ISSUE_TICKET=1 davpilot` separately
+from the server and capture its private JSON output. The result contains
+`ticket`, `ticket_sha256` and `expires` (Unix seconds). Never log this
+output or pairing URLs. Add the hash and expiry to a device entry in
+place of `authorization_sha256`, together with a `username` (1–48 ASCII
+letters, digits, hyphens or underscores), an HTTPS `origin` without a
+trailing slash, the approved `scope` and any applicable calendar pins.
+
+Within five minutes, the device may redeem `/pair/<ticket>.json` once
+with GET. Its DAVx⁵ profile contains a fresh password. First authenticated
+use must follow within five minutes of redemption. Keep the device entry
+including the original expiry for continued use. Delete it to revoke access
+and generate a new ticket to re-pair. Preserve the private `device-*.json`
+files alongside the configuration to prevent replay across restarts.
+An interruption after redemption may require revoking the grant and
+repeating pairing. Only exercise this flow on a trusted test setup.
+
 The native owner fetches the contact list and each source record on every
 snapshot. To avoid repeat decryption, it keeps the previous complete set
 of rendered vCards in memory, keyed by ID and the hash of the full wire
@@ -308,7 +327,7 @@ range, and up to 64 direct-child multiget hrefs. Unsupported predicates
 and cross-collection hrefs fail. OPTIONS omits full calendar-access
 and addressbook capability claims.
 
-Production work remains for device provisioning, TLS, concurrency,
+Production work remains for automated device provisioning, TLS, concurrency,
 full DAV semantics,
 time zones, complex recurrence, broader filtering and phone interoperability. Live
 account validation is outstanding. Keep the server on loopback and out of

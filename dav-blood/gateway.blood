@@ -166,7 +166,7 @@ priv fn challenge() -> str {
     response("401 Unauthorized", "WWW-Authenticate: Basic realm=\"VultiMail\"\r\n", "", false)
 }
 
-fn gateway(mut index: Store, request: Request, body: str) -> str needs { std.os.Libc } {
+fn gateway(mut index: Store, request: Request, body: str) -> str needs {std.sys.Random, std.sys.Clock, std.os.Libc } {
     let unavailable = error_reply("503 Service Unavailable")
     let raw = private_config(index.config_dir) ?? return unavailable
     let .Some(cfg) = parse_config(raw) else { return unavailable }
@@ -175,7 +175,15 @@ fn gateway(mut index: Store, request: Request, body: str) -> str needs { std.os.
     if !allow_auth(mut index,now) {
         return response("429 Too Many Requests","Retry-After: 60\r\n","",false)
     }
-    let .Some(device) = authorize_device(cfg.devices,req.authorization) else {
+    if req.path.starts_with("/pair/") {
+        if req.method=="GET" && binding(cfg)==index.binding_id && body=="" {
+            let result=redeem(index.config_dir,cfg,req.path) ?? ""
+            if result!="" {return response("200 OK","Content-Type: application/json\r\n",result,false)}
+        }
+        index.failure_count+=1
+        return error_reply("404 Not Found")
+    }
+    let .Some(device) = paired_device(index.config_dir,cfg,req.authorization) else {
         if !req.authorization.is_empty() { index.failure_count+=1 }
         return challenge()
     }

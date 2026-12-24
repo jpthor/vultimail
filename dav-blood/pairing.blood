@@ -1,0 +1,93 @@
+namespace davpilot
+
+@derive(std.Json)
+struct Pairing { ticket_sha256:str, username:str, origin:str, expires:i64 }
+
+@derive(std.Json)
+struct Paired { binding:str, authorization_sha256:str, pending_until:i64 }
+
+priv fn secret() -> str needs { std.sys.Random } fails {std.os.Errno} {
+    let bytes=std.sys.Random.bytes(32)?
+    std.enc.base64_str(bytes.view_of(),.Standard).replace("+","-").replace("/","_").replace("=","")
+}
+
+fn issue_ticket() -> str needs { std.sys.Random, std.sys.Clock } {
+    let ticket=secret() ?? return ""
+    let expires=std.time.wall_ns()/1000000000+300
+    "{\"ticket\":\"$ticket\",\"ticket_sha256\":\"${digest(ticket)}\",\"expires\":$expires}\n"
+}
+
+priv fn word(value:str) -> bool {
+    if value.is_empty() {return false}
+    for b in std.bytes.of_str(value) {
+        if !std.text.is_ascii_alnum(b) && b!='-' && b!='_' {return false}
+    }
+    true
+}
+
+fn valid_pairing(p:Pairing) -> bool {
+    if !word(p.username) || p.username.len()>48 || !pin(p.ticket_sha256) || p.expires<=0 ||
+        !p.origin.starts_with("https://") || p.origin.len()>267 {return false}
+    let parts=p.origin[8..p.origin.len()].clone().split(":")
+    if parts.len()>2 || (parts.len()==2 && configured_port(parts[1]).is_none()) {return false}
+    if parts[0].is_empty() || parts[0].len()>253 {return false}
+    for label in parts[0].split(".") {
+        if !word(label) || label.len()>63 || label.starts_with("-") || label.ends_with("-") || label.contains("_") {return false}
+    }
+    true
+}
+
+priv fn pair_binding(cfg:Config,p:Pairing) -> str {
+    digest("${cfg.account_identity}${std.json.encode(p)}")
+}
+
+fn redeem(dir:str,cfg:Config,path:str) -> str needs {std.sys.Clock,std.sys.Random,std.os.Libc} fails {std.os.Errno} {
+    if path.len()!=54 || !path.starts_with("/pair/") || !path.ends_with(".json") {return ""}
+    let ticket=path[6..49]
+    if !word(ticket) {return ""}
+    let hash=digest(ticket)
+    let now=std.time.wall_ns()/1000000000
+    for d in cfg.devices {
+        let .Some(p)=d.pairing else {continue}
+        if !std.crypto.ct_eq(p.ticket_sha256,hash) {continue}
+        let name="device-$hash"
+        if now<=0 || p.expires<=now || p.expires>now+300 || std.os.exists("$dir/$name.json")? {return ""}
+        let password=secret()?
+        let plain=std.bytes.of_str("${p.username}:$password")
+        let header="Basic ${std.enc.base64_str(plain.view_of(),.Standard)}"
+        let paired=Paired {binding:pair_binding(cfg,p),authorization_sha256:digest(header),pending_until:now+300}
+        if !replace_record(dir,name,std.json.encode(paired))? {return ""}
+        return "{\"baseRoot\":\"${p.origin}\",\"basicAuth\":{\"username\":\"${p.username}\",\"password\":\"$password\"}}"
+    }
+    ""
+}
+
+fn paired_device(dir:str,cfg:Config,header:str) -> Option<Device> needs {std.sys.Clock,std.os.Libc} {
+    if authorize_device(cfg.devices,header) is .Some(d) {return .Some(d.clone())}
+    if !header.starts_with("Basic ") || header.len()<62 || header.len()>512 {return .None}
+    let hash=digest(header)
+    for device in cfg.devices {
+        let .Some(p)=device.pairing else {continue}
+        let name="device-${p.ticket_sha256}"
+        let raw=private_file(dir,"$name.json",1024) ?? continue
+        let paired=std.json.decode<Paired>(raw) ?? continue
+        if !std.crypto.ct_eq(paired.authorization_sha256,hash) || paired.binding!=pair_binding(cfg,p) {continue}
+        if paired.pending_until!=0 {
+            let now=std.time.wall_ns()/1000000000
+            if now<=0 || paired.pending_until<=now || paired.pending_until>now+300 {return .None}
+            paired.pending_until=0
+            if !(replace_record(dir,name,std.json.encode(paired)) ?? false) {return .None}
+        }
+        return .Some(device.clone())
+    }
+    .None
+}
+
+test "pairing profiles use a strict HTTPS origin" {
+    let p=Pairing {username:"phone",origin:"https://dav.example.invalid:443",ticket_sha256:digest("ticket"),expires:1}
+    assert valid_pairing(p)
+    for bad in ["https://","http://localhost","https://a:b@c","https://a/a","https://a:0","https://a?x","https://a.bad_"] {
+        p.origin=bad.clone()
+        assert !valid_pairing(p)
+    }
+}

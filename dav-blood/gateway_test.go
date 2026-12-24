@@ -212,4 +212,48 @@ func TestPinnedGateway(t *testing.T) {
 	if calls.Load() != before {
 		t.Fatal("revoked grant reached owner")
 	}
+	issue := exec.Command(bin)
+	issue.Env = []string{"VULTIDAV_ISSUE_TICKET=1"}
+	out, e := issue.Output()
+	must(e)
+	var invite row
+	must(json.Unmarshal(out, &invite))
+	ticket := invite["ticket"].(string)
+	if len(ticket) != 43 || digest(ticket) != invite["ticket_sha256"] {
+		t.Fatal("bad ticket")
+	}
+	delete(invite, "ticket")
+	invite["username"] = "phone"
+	invite["origin"] = "https://dav.example.invalid"
+	invite["scope"] = "contacts"
+	config["devices"] = []row{invite}
+	save()
+	auth = ""
+	url := "/pair/" + ticket + ".json"
+	call("HEAD", url, "", 404)
+	credentials := call("GET", url, "", 200)
+	call("GET", url, "", 404)
+	var profile struct {
+		BaseRoot  string
+		BasicAuth struct{ Username, Password string }
+	}
+	must(json.Unmarshal([]byte(credentials), &profile))
+	if profile.BaseRoot != invite["origin"] || profile.BasicAuth.Username != "phone" || len(profile.BasicAuth.Password) != 43 {
+		t.Fatal("bad profile")
+	}
+	auth = "Basic " + base64.StdEncoding.EncodeToString([]byte("phone:"+profile.BasicAuth.Password))
+	call("PROPFIND", "/vulti/", "", 207)
+	call("GET", "/vulti/default/", "", 403)
+	stop()
+	data, e := os.ReadFile(filepath.Join(dir, "device-"+digest(ticket)+".json"))
+	must(e)
+	if strings.Contains(string(data), profile.BasicAuth.Password) || strings.Contains(string(data), auth) || !strings.Contains(string(data), `"pending_until":0`) {
+		t.Fatal("invalid pairing state")
+	}
+	launch()
+	call("GET", url, "", 404)
+	call("PROPFIND", "/vulti/", "", 207)
+	config["devices"] = []row{}
+	save()
+	call("PROPFIND", "/vulti/", "", 401)
 }

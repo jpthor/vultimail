@@ -28,7 +28,10 @@ fn private_file(dir:str, name:str, limit:u64) -> str needs { std.os.Libc } fails
     buf.to_str() ?? ""
 }
 
-struct Device { authorization_sha256: str, scope: str, calendar_identities:Vec<str> = [] }
+struct Device {
+    authorization_sha256: str, scope: str, calendar_identities:Vec<str> = [],
+    pairing:Option<Pairing> = .None,
+}
 
 @derive(std.Json)
 struct CalendarMount { alias:str, identity:str, title:str, color:str }
@@ -93,8 +96,18 @@ fn parse_config(raw: str) -> Option<Config> {
     let it=devices.elems()
     while it.next(devices) is .Some(entry) {
         let d=Device {authorization_sha256:field(entry,"authorization_sha256"),scope:field(entry,"scope")}
+        let required=2u64
+        if entry.get("ticket_sha256").is_some() {
+            if entry.get("authorization_sha256").is_some() {return .None}
+            let .Some(expires)=entry.get("expires") else {return .None}
+            let p=Pairing { ticket_sha256:field(entry,"ticket_sha256"),username:field(entry,"username"),
+                origin:field(entry,"origin"),expires:std.json.decode<i64>(expires.encode()) ?? return .None }
+            if !valid_pairing(p) {return .None}
+            d.pairing=.Some(move p)
+            required=5
+        }
         if entry.get("calendar_identities") is .Some(list) {
-            if !unique_keys(entry,3) || !list.is_array() || list.len()==0 || list.len()>33 || d.scope.starts_with("contacts") {return .None}
+            if !unique_keys(entry,required+1) || !list.is_array() || list.len()==0 || list.len()>33 || d.scope.starts_with("contacts") {return .None}
             let ids=list.elems()
             while ids.next(list) is .Some(value) {
                 let id=value.as_str() ?? return .None
@@ -102,7 +115,7 @@ fn parse_config(raw: str) -> Option<Config> {
                 d.calendar_identities.push(id.clone())
             }
         } else {
-            if !unique_keys(entry,2) {return .None}
+            if !unique_keys(entry,required) {return .None}
             // A pre-existing device never acquires access to a newly mounted calendar.
             if !d.scope.starts_with("contacts") {d.calendar_identities.push(cfg.calendar_identity.clone())}
         }
@@ -117,7 +130,9 @@ fn parse_config(raw: str) -> Option<Config> {
     if end <= start || end - start > 2678400 { return .None }
     let names = Set.new<str>()
     for d in cfg.devices {
-        if !pin(d.authorization_sha256) || !names.insert(d.authorization_sha256.clone()) ||
+        let hash=d.authorization_sha256.clone()
+        if d.pairing is .Some(p) {hash=p.ticket_sha256.clone()}
+        if !pin(hash) || !names.insert(hash.clone()) ||
             (d.scope != "contacts" && d.scope != "calendar" && d.scope != "all" &&
              d.scope != "contacts-write" && d.scope != "contacts-delete" &&
              d.scope != "calendar-write" && d.scope != "calendar-delete") { return .None }

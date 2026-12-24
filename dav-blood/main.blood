@@ -2,8 +2,16 @@ namespace davpilot
 
 // Two disjoint launch modes. Public fixture credentials must never access
 // the configured owner. Both modes listen on IPv4 loopback only.
-pub fn main() -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Stdio } {
+pub fn main() -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Clock } {
     let setting = std.sys.Env.var("VULTIDAV_PORT")
+    if std.sys.Env.var("VULTIDAV_ISSUE_TICKET") is .Some(mode) {
+        if mode!="1" || setting.is_some() || std.sys.Env.var("VULTIDAV_CONFIG_DIR").is_some() ||
+            std.sys.Env.var("VULTIDAV_SYNTHETIC").is_some() || std.sys.Env.var("VULTIDAV_OWNER_FIXTURE_DIR").is_some() {return 2}
+        let raw=issue_ticket()
+        if raw=="" {return 1}
+        std.sys.Stdio.write_out(raw) ?? return 1
+        return 0
+    }
     if std.sys.Env.var("VULTIDAV_CONFIG_DIR") is .Some(dir) {
         if std.sys.Env.var("VULTIDAV_SYNTHETIC").is_some() || std.sys.Env.var("VULTIDAV_OWNER_FIXTURE_DIR").is_some() { return 2 }
         let port = 0u16
@@ -27,7 +35,7 @@ pub fn main() -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Stdio } {
     run(mut store, 0) ?? 1
 }
 
-priv fn serve_configured(mut index: Store, port:u16) -> u8 needs {std.os.Libc, std.sys.Stdio} fails {std.os.Errno, std.sys.IoError} {
+priv fn serve_configured(mut index: Store, port:u16) -> u8 needs {std.sys.Random, std.sys.Clock,std.os.Libc, std.sys.Stdio} fails {std.os.Errno, std.sys.IoError} {
     let lock=std.os.open("${index.config_dir}/sync.lock",std.os.O_CREAT | std.os.O_CLOEXEC | std.os.O_WRONLY | std.os.O_NONBLOCK | std.os.o_nofollow(),0o600)?
     defer std.os.close(move lock)?
     let st=lock.fstat()?
@@ -37,7 +45,7 @@ priv fn serve_configured(mut index: Store, port:u16) -> u8 needs {std.os.Libc, s
     run(mut index,port)?
 }
 
-priv fn configured_port(text: str) -> Option<u16> {
+fn configured_port(text: str) -> Option<u16> {
     if text.is_empty() || text.len() > 5 || text.starts_with("0") { return .None }
     for c in std.bytes.of_str(text) {
         if !std.text.is_ascii_digit(c) { return .None }
@@ -55,7 +63,7 @@ test "configured port must be canonical nonzero decimal in the TCP range" {
     assert configured_port("65535") == .Some(65535)
 }
 
-priv fn run(mut store: Store, selected: u16) -> u8 needs { std.os.Libc, std.sys.Stdio } fails { std.os.Errno, std.sys.IoError } {
+priv fn run(mut store: Store, selected: u16) -> u8 needs {std.sys.Random, std.sys.Clock, std.os.Libc, std.sys.Stdio } fails { std.os.Errno, std.sys.IoError } {
     let server = std.os.tcp_listen(0x7f000001, selected, 16)?
     defer std.os.close(move server)?
     let port = std.os.port_of(server)?
@@ -76,7 +84,7 @@ fn ready(client: std.os.Fd, events: i16, deadline: u64) -> bool needs { std.os.L
     std.os.term_poll(client.borrow().raw_fd(), events, ms.to_i32()) > 0
 }
 
-priv fn serve(move client: std.os.Fd, mut store: Store) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+priv fn serve(move client: std.os.Fd, mut store: Store) -> bool needs {std.sys.Random, std.sys.Clock, std.os.Libc } fails { std.os.Errno } {
     defer std.os.close(move client)?
     std.os.set_nonblocking(client)?
     let deadline = std.perf.now_ns() + 5000000000
@@ -93,7 +101,7 @@ priv fn serve(move client: std.os.Fd, mut store: Store) -> bool needs { std.os.L
     true
 }
 
-priv fn read_request(client: std.os.Fd, deadline: u64, mut store: Store) -> str needs { std.os.Libc } fails { std.os.Errno } {
+priv fn read_request(client: std.os.Fd, deadline: u64, mut store: Store) -> str needs {std.sys.Random, std.sys.Clock, std.os.Libc } fails { std.os.Errno } {
     let data = std.bytes.Bytes.new()
     let sep = std.bytes.of_str("\r\n\r\n")
     let start = 0u64

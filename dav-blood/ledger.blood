@@ -91,7 +91,11 @@ fn restore(mut store:Store,dir:str,parent:str,key:str) -> bool needs {std.os.Lib
 fn save_checkpoint(store:Store,dir:str,parent:str,key:str) -> bool needs {std.os.Libc} fails {std.os.Errno} {
     let raw=checkpoint(store,parent,key)
     if raw=="" || raw.len()>4194304 {return false}
-    let temp="$dir/sync-$key.tmp"
+    replace_record(dir,"sync-$key",raw)?
+}
+
+fn replace_record(dir:str,name:str,raw:str) -> bool needs {std.os.Libc} fails {std.os.Errno} {
+    let temp="$dir/$name.tmp"
     // The gateway holds an exclusive lock on this directory for its lifetime.
     std.os.unlink_quiet(temp)
     let fd=std.os.open(temp,std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC,0o600)?
@@ -100,7 +104,7 @@ fn save_checkpoint(store:Store,dir:str,parent:str,key:str) -> bool needs {std.os
     let bytes=std.bytes.of_str(raw)
     std.os.write_all(fd,bytes)?
     std.os.sync(fd)?
-    std.os.rename(temp,"$dir/sync-$key.json")?
+    std.os.rename(temp,"$dir/$name.json")?
     std.os.sync_dir(dir)?
     true
 }
