@@ -22,29 +22,38 @@ fn drive_download(mut a: Account, parent: DriveNode, row: DriveRow) -> str needs
     let .Some(props)=source.root().get("FileProperties") else {return ""}
     let packet=provider_string(props,"ContentKeyPacket")
     if packet=="" {return ""}
-    let path="/drive/shares/${parent.share}/files/${row.id}/revisions/${row.revision}?FromBlockIndex=1&PageSize=50"
-    let page=obj(drive_api(mut a,path,"GET",""))
-    if page.is_empty() {return ""}
-    let rev=if page.root().get("Revision") is .Some(value) {value} else {page.root()}
-    if rev.get("ID").is_some() && provider_string(rev,"ID")!=row.revision {return ""}
-    let .Some(blocks)=rev.get("Blocks") else {return ""}
-    if !blocks.is_array() || blocks.len()==0 || blocks.len()>=50 {return ""}
-    let ids: Vec<u64> = []
-    let it=blocks.elems()
-    while it.next(blocks) is .Some(block) { ids.push(unsigned_arg(block,"Index",0)) }
-    let order=std.json.decode<Vec<u64>>(block_order(1,ids)) ?? {return ""}
     let chunks: Vec<str> = []
     let size=0u64
-    for index in order {
-        let .Some(block)=blocks.at(index) else {return ""}
-        let encrypted=drive_block(block,"")
-        if encrypted=="" {return ""}
-        let hash=provider_string(block,"Hash")
-        let raw=drive_rpc("download","\"Node\":$node,\"Packet\":${quoted(packet)},\"Hash\":${quoted(hash)},\"Block\":${quoted(encrypted)}")
-        if !raw.starts_with("\"") {return ""}
-        size+=raw.len()
-        if size>7000000 {return ""}
-        chunks.push(move raw)
+    loop {
+        let first=chunks.len()+1
+        let path="/drive/shares/${parent.share}/files/${row.id}/revisions/${row.revision}?FromBlockIndex=$first&PageSize=50"
+        let page=obj(drive_api(mut a,path,"GET",""))
+        if page.is_empty() {return ""}
+        let rev=if page.root().get("Revision") is .Some(value) {value} else {page.root()}
+        if rev.get("ID").is_some() && provider_string(rev,"ID")!=row.revision {return ""}
+        let .Some(blocks)=rev.get("Blocks") else {return ""}
+        if !blocks.is_array() || blocks.len()>50 || chunks.len()+blocks.len()>999 {return ""}
+        if blocks.len()==0 {break}
+        let ids: Vec<u64> = []
+        let it=blocks.elems()
+        while it.next(blocks) is .Some(block) { ids.push(unsigned_arg(block,"Index",0)) }
+        let order=std.json.decode<Vec<u64>>(block_order(first,ids)) ?? {return ""}
+        for index in order {
+            let .Some(block)=blocks.at(index) else {return ""}
+            let encrypted=drive_block(block,"")
+            if encrypted=="" {return ""}
+            let hash=provider_string(block,"Hash")
+            let raw=drive_rpc("download","\"Node\":$node,\"Packet\":${quoted(packet)},\"Hash\":${quoted(hash)},\"Block\":${quoted(encrypted)}")
+            if !raw.starts_with("\"") {return ""}
+            size+=raw.len()
+            if size>7000000 {return ""}
+            chunks.push(move raw)
+        }
+        if blocks.len()<50 {break}
+    }
+    if chunks.is_empty() {
+        if unsigned_arg(source.root(),"Size",1)!=0 {return ""}
+        chunks.push(quoted(""))
     }
     let data=drive_rpc("join","\"Chunks\":[${std.text.join(chunks,",")}]")
     if !data.starts_with("{") {return ""}

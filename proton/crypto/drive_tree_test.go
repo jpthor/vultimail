@@ -56,6 +56,29 @@ func TestDriveTree(t *testing.T) {
 		}
 	}
 	ack := func(route string) { write(key(route), record{"Code": 1000}) }
+	// A 50-block page is not evidence of EOF. Refuse a missing page or
+	// discontinuity before returning any data.
+	const revision = "GET " + base + "/files/D/revisions/V?FromBlockIndex="
+	first := key(revision + "1&PageSize=50")
+	next := key(revision + "51&PageSize=50")
+	original := read(first)
+	example := original["Revision"].(record)["Blocks"].([]any)[1].(record)
+	blocks := []record{}
+	for i := 1; i <= 50; i++ {
+		blocks = append(blocks, record{"Index": i, "BareURL": example["BareURL"], "Token": example["Token"], "Hash": example["Hash"]})
+	}
+	write(first, record{"Code": 1000, "Blocks": blocks})
+	reject("download_file", record{"path": "sample.txt"})
+	write(next, record{"Code": 1000, "Blocks": []record{example}})
+	reject("download_file", record{"path": "sample.txt"})
+	originalID := example["Index"]
+	example["Index"] = 51
+	write(next, record{"Code": 1000, "Blocks": []record{example}})
+	if call("download_file", record{"path": "sample.txt"})["sha256"] != fmt.Sprintf("%x", sha256.Sum256([]byte(strings.Repeat("first ", 51)))) {
+		t.Fatal("missing blocks after page boundary")
+	}
+	example["Index"] = originalID
+	write(first, original)
 	listing := func(filename string, rows ...record) {
 		if rows == nil {
 			rows = []record{}
@@ -83,6 +106,18 @@ func TestDriveTree(t *testing.T) {
 	}
 	list := read(key(root))["Links"].([]any)
 	file, folder := list[0].(record), list[1].(record)
+	write(first, record{"Code": 1000, "Blocks": []record{}})
+	reject("download_file", record{"path": "sample.txt"})
+	reject("search_files", record{"query": "bad\nquery"})
+	priorSize := file["Size"]
+	file["Size"] = 0
+	listing(key(root), file, folder)
+	empty := call("download_file", record{"path": "sample.txt"})
+	if empty["base64"] != "" || empty["sha256"] != fmt.Sprintf("%x", sha256.Sum256(nil)) {
+		t.Fatal("empty file did not round-trip")
+	}
+	file["Size"] = priorSize
+	write(first, original)
 	folder["Hash"] = "folder-hash"
 	listing(key(root), file, folder)
 	listing(key(child))

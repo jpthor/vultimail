@@ -162,8 +162,10 @@ priv fn recovery_page(mut a:Account,args:std.json.DocNode) -> str needs { Vault,
     let .Some(folder)=drive_folder(mut a,name) else {return "null"}
     let .Some(rows)=drive_children(mut a,folder) else {return "null"}
     let items:Vec<str>=[]
+    let order=drive_sorted(rows)
     for index in std.num.min(offset,rows.len())..std.num.min(rows.len(),offset+limit) {
-        let row=rows[index]
+        if order[index]>=rows.len() {return "null"}
+        let row=rows[order[index]]
         let etag=drive_handle(a,folder,row)
         if etag=="" {return "null"}
         items.push("{\"path\":${quoted(drive_join(name,row.name))},\"collection\":${row.directory},\"etag\":\"$etag\"}")

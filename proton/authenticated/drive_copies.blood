@@ -75,14 +75,16 @@ priv fn copy_page(a:Account,parent:DriveNode,rows:Vec<DriveRow>,args:std.json.Do
     let items:Vec<str> = []
     let count=0u64
     let more=false
-    for row in rows {
-        if row.directory || !row.name.starts_with(prefix) {continue}
+    for index in drive_sorted(rows) {
+        if index>=rows.len() {return "null"}
+        let row=rows[index]
+        if (alias!="" && row.directory) || !row.name.starts_with(prefix) {continue}
         count+=1
         if count<=offset {continue}
         if items.len()>=limit {more=true;break}
         let id=copy_token(a,parent,row,alias)
         if id=="" {return "null"}
-        let key=if alias=="" {"\"path\":${quoted(drive_join("VultiMail Versions",row.name))},\"collection\":false"} else {"\"name\":${quoted(row.name)}"}
+        let key=if alias=="" {"\"path\":${quoted(drive_join("VultiMail Versions",row.name))},\"collection\":${row.directory}"} else {"\"name\":${quoted(row.name)}"}
         items.push("{$key,\"etag\":\"$id\"}")
     }
     "{\"items\":[${std.text.join(items,",")}],\"more\":$more}"
@@ -177,7 +179,7 @@ fn drive_versions(mut a:Account,op:str,args:std.json.DocNode) -> str needs { Vau
         let dest=provider_string(args,"destination")
         let .Some((src_folder,_file))=drive_split(source) else {return "null"}
         let .Some((folder,name))=drive_split(dest) else {return "null"}
-        if src_folder!=versions || filter_fold(dest.split("/")[0])==filter_fold(versions) {return "null"}
+        if (src_folder!=versions && !src_folder.starts_with("$versions/")) || filter_fold(dest.split("/")[0])==filter_fold(versions) {return "null"}
         let data=obj(reviewed_copy(mut a,source,tag))
         if data.is_empty() {return "null"}
         let .Some(node)=drive_folder(mut a,folder) else {return "null"}

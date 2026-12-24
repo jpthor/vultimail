@@ -47,7 +47,7 @@ fn drive_handle(a: Account, folder: DriveNode, row: DriveRow) -> str {
     fixture_digest(std.json.encode(fields))
 }
 
-priv fn drive_sorted(rows: Vec<DriveRow>) -> Vec<u64> {
+fn drive_sorted(rows: Vec<DriveRow>) -> Vec<u64> {
     let keys: Vec<str> = []
     let positions=Map.new<str,u64>()
     for i in 0..rows.len() {
@@ -75,8 +75,10 @@ priv fn drive_listing(mut a: Account, op: str, args: std.json.DocNode) -> str ne
     for key in ["limit","offset","max_folders"] {
         if args.get(key) is .Some(v) && v.as_u64().is_none() {return "null"}
     }
-    let query=filter_fold(provider_string(args,"query"))
-    if std.text.char_count(query)>160 || (search && query=="") {return "null"}
+    let original=provider_string(args,"query")
+    if search && clean_text(original,160)!=original {return "null"}
+    let query=filter_fold(original)
+    if std.text.char_count(original)>160 || (search && query=="") {return "null"}
     let max=if search {unsigned_arg(args,"max_folders",10)} else {1u64}
     let limit=if search {100u64} else {unsigned_arg(args,"limit",50)}
     let offset=unsigned_arg(args,"offset",0)

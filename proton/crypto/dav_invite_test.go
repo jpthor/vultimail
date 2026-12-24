@@ -16,7 +16,7 @@ func TestDAVInvite(t *testing.T) {
 	const sender = "fixture@example.invalid"
 	const origin = "https://family.example.invalid"
 	const address = "Recipient@example.invalid"
-	dir, write, call := startDriveFixture(t, record{"grants": []string{"send", "content"}, "senders": []string{sender}})
+	dir, write, call := startDriveFixture(t, record{"grants": []string{"send"}, "senders": []string{sender}})
 	preview := func() record { return call("dav_invitation_info", record{"sender": sender}) }
 	if preview()["enabled"] != false {
 		t.Fatal("unexpected enabled")

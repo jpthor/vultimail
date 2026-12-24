@@ -115,8 +115,8 @@ guard against concurrent changes to its descendants.
 
 ## Limits and validation
 
-Files must be nonempty and at most 5 MiB. The owner processes at most 49
-encrypted blocks per download. Each listing page returns up to 50 items.
+Uploads must be nonempty and at most 5 MiB. The owner processes at most 999
+encrypted blocks per download with a 5 MiB total limit. Each listing page returns up to 50 items.
 ETags expire on owner restart. Provider changes can race the final check
 and write. A failed upload can leave a partial draft. Inspect the result
 before any retry.

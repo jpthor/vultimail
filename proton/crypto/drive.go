@@ -231,7 +231,7 @@ func driveCrypto(r *Request) []byte {
 		}
 		return []byte("ok")
 	case "join":
-		if len(q.Chunks) == 0 || len(q.Chunks) > 50 {
+		if len(q.Chunks) == 0 || len(q.Chunks) > 999 {
 			return nil
 		}
 		var data []byte
