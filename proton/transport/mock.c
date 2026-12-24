@@ -108,7 +108,19 @@ uint64_t vm_proton_https(const uint8_t *uid, size_t uid_len,
             file=index_name;
         }
         else if (EQ(route,len,"/core/v4/labels?Type=1")) file = "labels";
-        else if (EQ(route,len,"/core/v4/labels?Type=3")) file = "folders";
+        else if (EQ(route,len,"/core/v4/labels?Type=3")) {
+            file="folders";
+            if (getenv("VM_LABEL_CAPTURE") && getenv("VM_MAIL_PAGES")) {
+                char path[4096];
+                struct stat st;
+                const char *operations[]={"label_create","label_update"};
+                for (int i=0;i<2;i++) {
+                    int n=snprintf(path,sizeof path,"%s/%s.request",dir,operations[i]);
+                    if(n>0 && (size_t)n<sizeof path && !stat(path,&st))
+                        file=i?"renamed_folders":"created_folders";
+                }
+            }
+        }
         else if (EQ(route,len,"/mail/v4/messages/count")) file = "counts";
         else if (change) {
             if (!contains(body,body_len,"\"IDs\":[\"m1\"]")) return 0;

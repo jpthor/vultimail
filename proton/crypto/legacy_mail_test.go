@@ -128,3 +128,34 @@ func TestDraftAndScheduleReview(t *testing.T) {
 		}
 	}
 }
+
+func TestFolderReadback(t *testing.T) {
+	dir, write, call := startDriveFixture(t, record{"grants": []string{"folders"}})
+	empty := record{"Code": 1000, "Labels": []any{}}
+	write("folders.json", empty)
+	write("labels.json", empty)
+	for _, step := range []struct{ operation, table, name, previous string }{
+		{"label_create", "created_folders", "Team", ""},
+		{"label_update", "renamed_folders", "Team Archive", "Folders/Team"},
+	} {
+		write(step.operation+".json", record{"Code": 1000})
+		write(step.table+".json", record{"Code": 1000, "Labels": []record{{"ID": "project-id", "Name": step.name, "Type": 3}}})
+		args := record{"name": "Folders/" + step.name}
+		if step.previous != "" {
+			args["previous_name"] = step.previous
+			if call("save_folder", record{"name": "Folders/team", "previous_name": step.previous}) != nil {
+				t.Fatal("allowed case collision")
+			}
+		}
+		if got := call("save_folder", args); got["folder"] != args["name"] {
+			t.Fatal(step.operation, got)
+		}
+		var payload record
+		if json.Unmarshal(fixture[[]byte](t)(os.ReadFile(dir+"/"+step.operation+".request")), &payload) != nil || payload["Name"] != step.name {
+			t.Fatal(payload)
+		}
+		if step.previous == "" && payload["Type"] != float64(3) || step.previous != "" && len(payload) != 1 {
+			t.Fatal(payload)
+		}
+	}
+}
