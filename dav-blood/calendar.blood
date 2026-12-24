@@ -36,6 +36,11 @@ struct Window {
     replacements: Vec<Detached> = [],
 }
 
+fn compatible_day(previous:Window,current:Window) -> bool {
+    previous.all_day==current.all_day &&
+        (!previous.all_day || (previous.start==current.start && previous.end==current.end))
+}
+
 fn overlaps(range: Window, event: Window) -> bool {
     for child in event.replacements {
         if (range.end=="" || child.start<range.end) && (range.start=="" || child.end>range.start) {return true}

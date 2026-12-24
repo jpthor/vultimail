@@ -41,6 +41,9 @@ fn cal_component(text:str,uid:str,address:str,previous:bool,sequence:u64,at:str)
     let flat = text.replace("\r\n","\n").replace("\n ","").replace("\n\t","")
     if flat.contains("\r") || flat.contains("\x00") { return .None }
     let exceptions: Vec<str> = []
+    let day_start=false
+    let day_end=false
+    let day_exceptions=false
     let fields = Map.new<str,str>()
     let seen = Set.new<str>()
     let lines = flat.split("\n")
@@ -56,10 +59,22 @@ fn cal_component(text:str,uid:str,address:str,previous:bool,sequence:u64,at:str)
         if phase!=3 { return .None }
         let pair = std.text.splitn(line,":",2)
         if pair.len()!=2 || clean_text(pair[1],16384)!=pair[1] { return .None }
-        if pair[0]=="EXDATE" || pair[0]=="EXDATE;VALUE=DATE-TIME" {
+        if pair[0]=="DTSTART;VALUE=DATE" || pair[0]=="DTEND;VALUE=DATE" {
+            let name=pair[0].split(";")[0]
+            let date=event_stamp(pair[1],true)
+            if date=="" || !seen.insert(name.clone()) {return .None}
+            if name=="DTSTART" {day_start=true} else {day_end=true}
+            fields.insert(name.clone(),move date)
+            continue
+        }
+        if pair[0]=="EXDATE" || pair[0]=="EXDATE;VALUE=DATE-TIME" || pair[0]=="EXDATE;VALUE=DATE" {
+            let date=pair[0]=="EXDATE;VALUE=DATE"
+            if !exceptions.is_empty() && day_exceptions!=date {return .None}
+            day_exceptions=date
             for stamp in pair[1].split(",") {
-                if exceptions.len()>=128 || stamp.len()!=16 { return .None }
-                exceptions.push(stamp.clone())
+                let value=event_stamp(stamp,date)
+                if exceptions.len()>=128 || value=="" { return .None }
+                exceptions.push(move value)
             }
             continue
         }
@@ -80,14 +95,15 @@ fn cal_component(text:str,uid:str,address:str,previous:bool,sequence:u64,at:str)
         owner_epoch(end).is_none() || start>=end || (organizer!="" && filter_fold(organizer)!=filter_fold("mailto:$address")) ||
         (previous && organizer=="") { return .None }
     let rule = fields.get("RRULE") ?? ""
-    let series = Window { start:start.clone(), end:end.clone() }
+    if day_start!=day_end || (day_start && at!="") || (!exceptions.is_empty() && day_start!=day_exceptions) {return .None}
+    let series = Window { start:start.clone(), end:end.clone(),all_day:day_start }
     let recurrence_lines = ""
     if seen.contains("RECURRENCE-ID") {
         if !utc_stamp(at) || (fields.get("RECURRENCE-ID") ?? "")!=at || seen.contains("RRULE") {return .None}
         recurrence_lines.push("RECURRENCE-ID:$at\r\n")
     } else if at!="" {return .None}
     if seen.contains("RRULE") {
-        if !recurrence(mut series,rule,false) { return .None }
+        if !recurrence(mut series,rule,day_start) { return .None }
         recurrence_lines.push(sdk_fold("RRULE:$rule"))
         recurrence_lines.push("\r\n")
         let first = seconds(start) ?? return .None
@@ -95,7 +111,8 @@ fn cal_component(text:str,uid:str,address:str,previous:bool,sequence:u64,at:str)
             let at = seconds(stamp) ?? return .None
             if !series_between(series,first,first+1,at,at+1) { return .None }
             series.except.push(at)
-            recurrence_lines.push("EXDATE:$stamp\r\n")
+            if day_start {recurrence_lines.push("EXDATE;VALUE=DATE:${stamp[0..8]}\r\n")}
+            else {recurrence_lines.push("EXDATE:$stamp\r\n")}
         }
     } else if !exceptions.is_empty() { return .None }
     let prior = fields.get("SEQUENCE") ?? "0"
@@ -110,7 +127,8 @@ fn cal_component(text:str,uid:str,address:str,previous:bool,sequence:u64,at:str)
     let begin = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\n${sdk_fold("UID:$uid")}\r\n"
     let finish = "END:VEVENT\r\nEND:VCALENDAR\r\n"
     let org = sdk_fold("ORGANIZER:mailto:$address")
-    let timing = "${begin}DTSTAMP:$stamp\r\nDTSTART:$start\r\nDTEND:$end\r\n${recurrence_lines}SEQUENCE:$next\r\n$org\r\n$finish"
+    let interval=if day_start {"DTSTART;VALUE=DATE:${start[0..8]}\r\nDTEND;VALUE=DATE:${end[0..8]}"} else {"DTSTART:$start\r\nDTEND:$end"}
+    let timing = "${begin}DTSTAMP:$stamp\r\n$interval\r\n${recurrence_lines}SEQUENCE:$next\r\n$org\r\n$finish"
     let details = begin.clone()
     for key in ["SUMMARY","LOCATION","DESCRIPTION"] {
         if seen.contains(key) { let v = fields.get(key) ?? ""; details.push(sdk_fold("$key:$v")); details.push("\r\n") }
@@ -269,6 +287,7 @@ fn calendar_commit(mut a: Account, args: std.json.DocNode, worker: bool, invitat
         organizer=plan.sender.clone()
     }
     let master=Window {}
+    let prior_window=Window {}
     let entries:Vec<str> = []
     if !create {
         let parts = (a.handles.get(path) ?? "").split(":")
@@ -293,6 +312,8 @@ fn calendar_commit(mut a: Account, args: std.json.DocNode, worker: bool, invitat
             body=without_guests(body,plan,true) ?? return CAL_INVALID
         }
         let .Some(old) = master_parts(body,uid,organizer,true,0) else { return CAL_INVALID }
+        prior_window=old.window.clone()
+        if prior_window.all_day && (invitation.is_some() || !snapshot.children.is_empty()) {return CAL_INVALID}
         if old.timezone!="UTC" && !snapshot.children.is_empty() {return CAL_INVALID}
         if !series_matches(event,old) { return CAL_INVALID }
         recurring = old.rule!=""
@@ -319,6 +340,8 @@ fn calendar_commit(mut a: Account, args: std.json.DocNode, worker: bool, invitat
         let .Some(parts) = master_parts(entries[0],uid,organizer,false,sequence) else { return CAL_INVALID }
         if parts.timezone!="UTC" && (entries.len()>1 || !snapshot.children.is_empty()) {return CAL_INVALID}
         master=parts.window.clone()
+        if !create && !compatible_day(prior_window,master) {return CAL_INVALID}
+        if master.all_day && (invitation.is_some() || entries.len()>1) {return CAL_INVALID}
         if recurring && parts.rule=="" { return CAL_INVALID }
         fields = ",\"Clear\":${quoted(parts.timing)},\"Private\":${quoted(parts.details)}"
     }
@@ -516,4 +539,18 @@ test "MCP event mutations reject unscheduled and ambiguous operations" {
     }
     assert submitted_uid("UID:first\r\nUID:second")==""
     assert submitted_uid("UID:fi\r\n rst\r\n")=="first"
+}
+
+test "all-day writes preserve exclusive bounds and exact date exclusions" {
+    let body="BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:day\r\nDTSTAMP:20241224T100000Z\r\nDTSTART;VALUE=DATE:20241224\r\nDTEND;VALUE=DATE:20241225\r\nRRULE:FREQ=DAILY;COUNT=3\r\nEXDATE;VALUE=DATE:20241225\r\nSUMMARY:Day\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+    let .Some(parts)=cal_parts(body,"day","a@example.invalid",false,0) else {assert false;return}
+    assert parts.window.all_day && parts.window.end=="20241225T000000Z"
+    assert parts.timing.contains("EXDATE;VALUE=DATE:20241225") && !parts.timing.contains("SUMMARY")
+    assert compatible_day(parts.window,parts.window)
+    assert !compatible_day(parts.window,Window {start:parts.window.start.clone(),end:parts.window.end.clone()})
+    for bad in [body.replace("DTEND;VALUE=DATE:20241225","DTEND:20241225T000000Z"),
+        body.replace("EXDATE;VALUE=DATE:20241225","EXDATE:20241225T000000Z"),
+        body.replace("EXDATE;VALUE=DATE:20241225","EXDATE;VALUE=DATE:20241230")] {
+        assert cal_parts(bad,"day","a@example.invalid",false,0).is_none()
+    }
 }

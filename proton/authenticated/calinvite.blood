@@ -230,6 +230,7 @@ priv fn prepare_invitation(mut a:Account,mut p:InvitePlan,fields:std.json.DocNod
         p.content=p.content.replace("\r\nDTSTAMP:$prior\r\n","\r\nDTSTAMP:${invite_stamp()}\r\n")
     }
     let parts=master_parts(p.content,p.uid,p.sender,false,seq) ?? return false
+    if parts.window.all_day {return false}
     let first=seconds(parts.window.start) ?? return false
     let last=seconds(parts.window.end) ?? return false
     if last<=first || last-first>2678400 {return false}

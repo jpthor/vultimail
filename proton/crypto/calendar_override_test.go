@@ -119,6 +119,7 @@ func TestCalendarOverride(t *testing.T) {
 		return string(data), resp.Header.Get("ETag")
 	}
 	file := filepath.Join(dir, "event_sync.request")
+	expectedChanges := 2
 	captured := func() []record {
 		t.Helper()
 		data := fixture[[]byte](t)(os.ReadFile(file))
@@ -126,8 +127,8 @@ func TestCalendarOverride(t *testing.T) {
 			MemberID string
 			Events   []record
 		}
-		if json.Unmarshal(data, &batch) != nil || batch.MemberID != "fixture-member" || len(batch.Events) != 2 {
-			t.Fatal("expected two changes for the pinned member")
+		if json.Unmarshal(data, &batch) != nil || batch.MemberID != "fixture-member" || len(batch.Events) != expectedChanges {
+			t.Fatal("unexpected changes for the pinned member")
 		}
 		if strings.Contains(string(data), "New time") || strings.Contains(string(data), "New title") || strings.Contains(string(data), "Private meeting") {
 			t.Fatal("event details leaked outside encrypted payload")
@@ -202,5 +203,26 @@ func TestCalendarOverride(t *testing.T) {
 	restored := captured()
 	if restored[1]["ID"] != "detached-one" || restored[1]["DeletionReason"] != float64(0) || len(restored[1]) != 2 {
 		t.Fatal("expected deletion of detached child only")
+	}
+	// A separate all-day series preserves DATE values, exclusive DTEND and
+	// exclusions across a title edit. Moving it or converting it is refused.
+	expectedChanges = 1
+	save("events", record{"Code": 1000, "Events": []record{}, "More": 0})
+	save("event_sync", record{"Code": 1001, "Responses": []record{{"Response": record{"Code": 1000, "Event": record{"ID": "e1"}}}}})
+	const day = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:e1\r\nDTSTAMP:20261224T090000Z\r\nDTSTART;VALUE=DATE:20261224\r\nDTEND;VALUE=DATE:20261225\r\nRRULE:FREQ=DAILY;COUNT=2\r\nEXDATE;VALUE=DATE:20261225\r\nSUMMARY:Private meeting\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+	request(day, "*", 201)
+	dayEvent := publish(captured()[0], "e1")
+	save("event", record{"Code": 1000, "Event": dayEvent})
+	save("events", record{"Code": 1000, "More": 0, "Events": []record{{"ID": "e1", "StartTime": 1798070400, "EndTime": 1798156800, "FullDay": 1}}})
+	dayBody, dayTag := request("", "", 200)
+	if !strings.Contains(dayBody, "DTEND;VALUE=DATE:20261225") || !strings.Contains(dayBody, "EXDATE;VALUE=DATE:20261225") {
+		t.Fatal("lost DATE values")
+	}
+	request(master, dayTag, 409)
+	request(strings.Replace(dayBody, "DTEND;VALUE=DATE:20261225", "DTEND;VALUE=DATE:20261226", 1), dayTag, 409)
+	noWrite()
+	request(strings.Replace(dayBody, "Private meeting", "New title", 1), dayTag, 204)
+	if captured()[0]["ID"] != "e1" {
+		t.Fatal("updated wrong all-day record")
 	}
 }

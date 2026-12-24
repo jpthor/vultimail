@@ -97,7 +97,7 @@ fn submit_event(conn: Connection, cfg: Config, snapshot: Store, req: Request,
     let handle = ""
     if !creating {
         let old = snapshot.items[index]
-        if old.kind != "event" || old.owner_handle == "" || old.window.all_day {
+        if old.kind != "event" || old.owner_handle == "" {
             return error_reply("409 Conflict")
         }
         uid = old.uid.clone()
@@ -112,7 +112,7 @@ fn submit_event(conn: Connection, cfg: Config, snapshot: Store, req: Request,
         }
         let .Some(event) = configured_event(body,false) else { return error_reply("400 Bad Request") }
         if (!creating && uid != event.uid) || !valid_reservation("/vulti/${cfg.selected}/",digest(event.uid),req.path) ||
-           event.window.all_day || event.window.end == "" ||
+           (!creating && !compatible_day(snapshot.items[index].window,event.window)) || event.window.end == "" ||
            !event_visible(event.window,cfg.start,cfg.end) { return error_reply("409 Conflict") }
         if !creating && !req.deletable {
             for old in snapshot.items[index].window.replacements {

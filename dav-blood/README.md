@@ -323,8 +323,14 @@ A provider-side change between the final comparison and submission is
 still possible. The gateway never retries a failed write. Read the current
 record after a successful or ambiguous submission.
 
-Use a timed master VEVENT inside VCALENDAR with VERSION 2.0, UID, DTSTAMP,
-DTSTART, DTEND and SUMMARY. Use UTC values. A single event must fit
+Use a master VEVENT inside VCALENDAR with VERSION 2.0, UID, DTSTAMP,
+DTSTART, DTEND and SUMMARY. Use UTC values for timed events or matching
+TZID parameters and local times from the [host zone database](../proton/transport/CALENDAR.md).
+For an all-day event use `DTSTART;VALUE=DATE:20261224` and an exclusive
+end such as `DTEND;VALUE=DATE:20261225`. All-day series use DATE-valued
+exclusions. The owner accepts title or description changes while keeping
+the original dates. Moving all-day events or converting them to timed
+events is refused. A single event must fit
 inside the configured window. A series must have an occurrence overlapping
 the window. Read the whole series before editing or deleting its master.
 LOCATION and DESCRIPTION are optional. The owner adds the organizer from
@@ -333,8 +339,7 @@ signed clear section carries the timing and organizer. The signed encrypted
 section carries the title, location and description. Edits retain the
 original shared key packet. Only events matching this canonical signed
 layout are editable. Unsupported inputs include attendees, invitations,
-alarms, all-day writes, alternate time
-zones and additional VEVENT properties.
+alarms, local exceptions and additional VEVENT properties.
 
 Use RRULE for a series master, for example `FREQ=WEEKLY;BYDAY=MO,TH;COUNT=8`
 starting on Monday or Thursday. Signed EXDATE values must denote distinct
@@ -440,7 +445,7 @@ The server handles requests serially with five-second HTTP read and write deadli
 parser accepts a subset of HTTP, XML, vCard and iCalendar. It rejects
 chunked requests, DTDs, XML entities, scheduling and nested calendar
 components. Calendar resources support a UTC master with detached UTC
-overrides or a single all-day event.
+overrides, local-zone masters and all-day events.
 Daily, weekly, monthly and yearly rules support INTERVAL, COUNT or
 inclusive UNTIL, and up to 128 matching-type EXDATE values. Weekly BYDAY
 uses a Monday week start and must include DTSTART. Monthly and yearly
