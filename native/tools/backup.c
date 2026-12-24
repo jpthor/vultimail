@@ -23,6 +23,10 @@ static int filename(char *dst,const uint8_t *path,size_t n) {
     if(!n || n>=PATH_MAX-18 || memchr(path,0,n)) return 0;
     memcpy(dst,path,n);dst[n]=0;return 1;
 }
+int vm_backup_vacant(const uint8_t *path,size_t n) {
+    char file[PATH_MAX];struct stat st;
+    return filename(file,path,n) && lstat(file,&st)<0 && errno==ENOENT;
+}
 static int source(const uint8_t *path,size_t n,off_t *size) {
     char file[PATH_MAX];struct stat st;
     if(!filename(file,path,n)) return -1;

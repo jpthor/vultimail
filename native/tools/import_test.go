@@ -250,13 +250,17 @@ func TestImport(t *testing.T) {
 			for i := 0; i < count; i++ {
 				f.WriteString("BEGIN:VCARD\r\nVERSION:2.1\r\n")
 				if mode == "android" {
-					f.WriteString("FN;CHARSET=UTF-8;ENCODING=QUOTED-PRINTABLE:Jo=C3=AB=\r\n\r\nTEL;CELL:+01 (20) 05\r\nPHOTO;ENCODING=BASE64;JPEG:YWJj\r\n ZGVm\r\nEMAIL;HOME;INTERNET:x@example.org\r\nEMAIL;PREF:y@example.org\r\n")
+					f.WriteString("FN;CHARSET=UTF-8;ENCODING=QUOTED-PRINTABLE:Jo=C3=AB=\r\n\r\nTEL;CELL:+01 (20) 05\r\nPHOTO;ENCODING=BASE64;JPEG:YWJj\r\n ZGVm\r\n\r\nEMAIL;HOME;INTERNET:x@example.org\r\nEMAIL;PREF:y@example.org\r\n")
 				} else {
 					f.WriteString(importName(i) + "\r\n")
 				}
 				f.WriteString("END:VCARD\r\n")
 			}
-			write("input", f.String(), 0600)
+			input := f.String()
+			if mode == "android" {
+				input = "\r" + strings.ReplaceAll(input, "\r\n", "\r") + "\r"
+			}
+			write("input", input, 0600)
 			if mode == "locked" {
 				lock, err := os.Open(d + "/input")
 				if err != nil {
@@ -267,7 +271,7 @@ func TestImport(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			hash := fmt.Sprintf("%x", sha256.Sum256([]byte(f.String())))
+			hash := fmt.Sprintf("%x", sha256.Sum256([]byte(input)))
 			if mode == "digest" {
 				hash = strings.Repeat("0", 64)
 			}

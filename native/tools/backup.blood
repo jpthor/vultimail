@@ -1,6 +1,7 @@
 namespace vmtools
 
 extern service BackupIO {
+    fn vacant(path:[u8]) -> i32 = "vm_backup_vacant";
     fn key(path:[u8],generate:i32) -> i32 = "vm_backup_key";
     fn finish() -> i32 = "vm_backup_finish";
     fn publish(path:[u8],data:[u8]) -> i32 = "vm_backup_publish";
@@ -107,38 +108,17 @@ fn encode_snapshot(s:Snapshot) -> str {
     if !s.dates.is_empty() {bindings.push("\"owner\":\"${s.owner}\"")}
     "{\"started\":${std.json.encode(s.started)},\"finished\":${std.json.encode(s.finished)},\"dates\":${std.json.encode(s.dates)},\"binding\":{${std.text.join(bindings,",")}},\"records\":{${std.text.join(groups,",")}}}"
 }
-fn decode_snapshot(raw:str) -> Option<Snapshot> {
-    let doc=std.json.Doc.parse(raw) ?? return .None
-    let root=doc.root()
-    let binding=root.get("binding") ?? return .None
-    let groups=root.get("records") ?? return .None
-    if !groups.is_object() || !binding.is_object() || groups.len()==0 || groups.len()>33 {return .None}
-    let s=Snapshot {started:text_value(root,"started"),finished:text_value(root,"finished"),owner:text_value(binding,"owner")}
-    let _=std.time.parse_rfc3339(s.started) ?? return .None
-    let _=std.time.parse_rfc3339(s.finished) ?? return .None
-    let dates=root.get("dates") ?? return .None
-    s.dates=std.json.decode<Vec<str>>(dates.encode()) ?? return .None
+// Early v1 snapshots can be extracted offline without an account binding.
+// Never use an unbound snapshot to select a destination for a restore.
+fn decode_records(groups:std.json.DocNode) -> Option<Snapshot> {
+    if !groups.is_object() || groups.len()==0 || groups.len()>33 {return .None}
+    let s=Snapshot {}
     let it=groups.fields()
-    let seen=Set.new<str>()
-    let calendars=false
     while it.next(groups) is .Some(pair) {
         let name=pair.key_str()
-        let pin=text_value(binding,name)
-        if !is_digest(pin) || s.names.contains(name) {return .None}
-        if name!="contacts" {
-            if !backup_alias(name) || !seen.insert(pin.clone()) {return .None}
-            calendars=true
-        }
+        if (name!="contacts" && !backup_alias(name)) || s.names.contains(name) {return .None}
         s.names.push(name.clone())
-        s.pins.insert(name.clone(),pin.clone())
     }
-    if calendars {
-        if !date_pair(s.dates) || !is_digest(s.owner) || binding.len()!=groups.len()+1 {return .None}
-    } else {
-        if !s.dates.is_empty() || binding.len()!=groups.len() {return .None}
-        s.owner=text_value(binding,"contacts")
-    }
-    if text_value(binding,"contacts")!="" && text_value(binding,"contacts")!=s.owner {return .None}
     s.names.sort()
     for name in s.names {
         let records=groups.get(name) ?? return .None
@@ -149,10 +129,55 @@ fn decode_snapshot(raw:str) -> Option<Snapshot> {
     .Some(move s)
 }
 
+fn decode_snapshot(raw:str,extract:bool) -> Option<Snapshot> {
+    let doc=std.json.Doc.parse(raw) ?? return .None
+    let root=doc.root()
+    let groups=root.get("records") ?? return .None
+    let s=decode_records(groups) ?? return .None
+    if extract {return .Some(move s)}
+    let binding=root.get("binding") ?? return .None
+    if !binding.is_object() {return .None}
+    s.started=text_value(root,"started")
+    s.finished=text_value(root,"finished")
+    s.owner=text_value(binding,"owner")
+    let _=std.time.parse_rfc3339(s.started) ?? return .None
+    let _=std.time.parse_rfc3339(s.finished) ?? return .None
+    let dates=root.get("dates") ?? return .None
+    s.dates=std.json.decode<Vec<str>>(dates.encode()) ?? return .None
+    let seen=Set.new<str>()
+    let calendars=false
+    for name in s.names {
+        let pin=text_value(binding,name)
+        if !is_digest(pin) {return .None}
+        if name!="contacts" {
+            if !backup_alias(name) || !seen.insert(pin.clone()) {return .None}
+            calendars=true
+        }
+        s.pins.insert(name.clone(),pin.clone())
+    }
+    if calendars {
+        if !date_pair(s.dates) || !is_digest(s.owner) || binding.len()!=groups.len()+1 {return .None}
+    } else {
+        if !s.dates.is_empty() || binding.len()!=groups.len() {return .None}
+        s.owner=text_value(binding,"contacts")
+    }
+    if text_value(binding,"contacts")!="" && text_value(binding,"contacts")!=s.owner {return .None}
+    .Some(move s)
+}
+
+test "v1 offline extraction keeps accountless records out of restore" {
+    let raw="{\"records\":{\"default\":[\"event\"],\"contacts\":[\"card\"]}}"
+    let s=decode_snapshot(raw,true) ?? Snapshot {}
+    assert(s.parts[0][0]=="card" && s.parts[1][0]=="event")
+    assert(decode_snapshot(raw,false) is .None)
+    assert(decode_snapshot("{\"records\":{\"../escape\":[]}}",true) is .None)
+}
+
 fn backup_run(args:Vec<str>) -> bool needs {BackupIO,ToolIPC,std.os.Libc,std.sys.Stdio,std.sys.Clock} {
     defer {let _=BackupIO.finish()}
     if args.len()==2 && args[0]=="keygen" {return BackupIO.key(std.bytes.of_str(args[1]),1)==1}
     let b=parse_backup(args,std.time.wall_ns()) ?? return false
+    if b.mode=="create" && BackupIO.vacant(std.bytes.of_str(b.path))!=1 {return false}
     if BackupIO.key(std.bytes.of_str(b.key),0)!=1 {return false}
     let s=Snapshot {}
     let digest=""
@@ -162,7 +187,7 @@ fn backup_run(args:Vec<str>) -> bool needs {BackupIO,ToolIPC,std.os.Libc,std.sys
         let bytes=std.bytes.Bytes.zeroed(n)
         if BackupIO.load(mut bytes.slice_mut(0,n))!=1 {return false}
         digest=bytes.to_str_range(0,64) ?? return false
-        s=decode_snapshot(bytes.to_str_range(64,n) ?? return false) ?? return false
+        s=decode_snapshot(bytes.to_str_range(64,n) ?? return false,b.mode=="extract") ?? return false
     }
     if b.mode=="extract" {
         if BackupIO.directory(std.bytes.of_str(b.folder))!=1 {return false}

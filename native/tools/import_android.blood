@@ -136,17 +136,21 @@ fn android_body(fields:Vec<str>,uid:str) -> Option<str> {
 }
 
 fn android_cards(raw:str) -> Option<Vec<Card>> needs {ToolIPC} {
-    let rows=raw.replace("\r\n","\n").split("\n")
+    let rows=raw.replace("\r\n","\n").replace("\r","\n").split("\n")
     let result:Vec<Card>=[]
     let repeats=Map.new<str,u64>()
     let n=0u64
     while n<rows.len() {
-        if n+1==rows.len() && rows[n]=="" {break}
-        if result.len()>=100000 || n+2>=rows.len() || rows[n]!="BEGIN:VCARD" || rows[n+1]!="VERSION:2.1" {return .None}
-        n+=2
+        if rows[n]=="" {n+=1; continue}
+        if result.len()>=100000 || rows[n]!="BEGIN:VCARD" {return .None}
+        n+=1
+        while n<rows.len() && rows[n]=="" {n+=1}
+        if n>=rows.len() || rows[n]!="VERSION:2.1" {return .None}
+        n+=1
         let fields:Vec<str>=[]
         let bytes=0u64
         while n<rows.len() && rows[n]!="END:VCARD" {
+            if rows[n]=="" {n+=1; continue}
             let line=rows[n].clone()
             n+=1
             let qp=std.text.upper(std.text.splitn(line,":",2)[0]).contains("ENCODING=QUOTED-PRINTABLE")

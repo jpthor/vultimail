@@ -51,6 +51,9 @@ func TestMain(m *testing.M) {
 		result := object{}
 		switch req.Method {
 		case "initialize":
+			if err := os.WriteFile(base+"opened", nil, 0600); err != nil {
+				panic(err)
+			}
 			result["protocolVersion"] = "2025-06-18"
 		case "notifications/initialized":
 			continue
@@ -167,7 +170,13 @@ func TestBackupWorkflow(t *testing.T) {
 	write("event", nil)
 	opts := " --key key --contacts --account fixture@example.invalid --calendar default"
 	run(true, "create snap"+opts+" --start 2025-10-01 --end 2025-12-01")
+	check(os.Remove(file("opened")))
+	check(os.Symlink("missing", file("occupied")))
 	run(false, "create snap"+opts)
+	run(false, "create occupied"+opts)
+	if _, err := os.Lstat(file("opened")); !os.IsNotExist(err) {
+		t.Fatal("occupied destination contacted relay")
+	}
 	run(true, "inspect snap --key key")
 	check(os.Chmod(file("key"), 0644))
 	run(false, "inspect snap --key key")
@@ -199,6 +208,16 @@ func TestBackupWorkflow(t *testing.T) {
 	check(e)
 	write("legacy", append(append(magic, iv...), aead.Seal(nil, iv, encoded, magic)...))
 	run(true, "inspect legacy --key key")
+	recordsOnly, e := json.Marshal(object{"records": legacy["records"]})
+	check(e)
+	_, e = rand.Read(iv)
+	check(e)
+	write("early", append(append(magic, iv...), aead.Seal(nil, iv, recordsOnly, magic)...))
+	run(true, "extract early --key key --directory offline")
+	if string(read("offline/1-contacts.vcf")) != card || string(read("offline/2-default.ics")) != meeting {
+		t.Fatal("legacy extraction changed bytes")
+	}
+	run(false, "restore early"+opts)
 	v[len(v)-1] ^= 1
 	write("bad", v)
 	run(false, "inspect bad --key key")
