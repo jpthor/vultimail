@@ -225,3 +225,101 @@ func TestMailMutationRechecksSource(t *testing.T) {
 		}
 	}
 }
+
+func TestScopedEncryptedSearch(t *testing.T) {
+	_, write, call := startDriveFixture(t, record{"calendar_id": "fixture-calendar", "grants": []string{"content"}, "folders": []string{"INBOX", "Archive"}}, func(dir string) {
+		t.Setenv("VM_RECORD_FIXTURE", dir)
+		TestRecordFixture(t)
+	})
+	write("messages.json", record{"Code": 1000, "Messages": []record{syntheticMessage(1)}})
+	query := func(q string) record {
+		return call("mail", record{"folder": "INBOX", "unread": false, "limit": 10, "query": q, "full_text": true})
+	}
+	hits := query("private")["messages"].([]any)
+	if len(hits) != 1 {
+		t.Fatal("missing decrypted hit")
+	}
+	id := hits[0].(record)["message_id"]
+	args := record{"folder": "INBOX", "message_id": id}
+	result := call("read_email", args)
+	if result["body"] != "Private & synthetic\nZoë" || result["truncated"] != false || !reflect.DeepEqual(result["attachments"], []any{record{"name": "one.txt", "number": float64(1)}}) {
+		t.Fatal("incorrect HTML projection or attachment index")
+	}
+	if len(query("hidden")["messages"].([]any)) != 0 {
+		t.Fatal("matched hidden styles or script")
+	}
+	if call("read_email", record{"folder": "Archive", "message_id": id}) != nil || call("read_email", record{"folder": "INBOX", "message_id": "m1"}) != nil {
+		t.Fatal("unbound read")
+	}
+	row := syntheticMessage(1)
+	row["AddressID"] = "fixture-address"
+	row["Body"] = "unencrypted"
+	write("message.json", record{"Code": 1000, "Message": row})
+	if call("read_email", args) != nil {
+		t.Fatal("unvalidated plaintext returned")
+	}
+}
+
+func TestFolderCountsAndBindings(t *testing.T) {
+	_, write, call := startDriveFixture(t, record{"grants": []string{"content", "folders", "organize"}, "folders": []string{"INBOX", "Trash", "Archive", "Spam", "Sent"}})
+	tag := record{"ID": "tag-id", "Name": "To review", "Type": 1}
+	folder := record{"ID": "folder-id", "Name": "Filed", "Type": 3}
+	write("labels.json", record{"Code": 1000, "Labels": []record{tag}})
+	write("folders.json", record{"Code": 1000, "Labels": []record{folder}})
+	write("counts.json", record{"Code": 1000, "Counts": []record{{"LabelID": "0", "Total": 1, "Unread": 2}}})
+	if call("list_folders", record{}) != nil {
+		t.Fatal("invalid count accepted")
+	}
+	write("counts.json", record{"Code": 1000, "Counts": []record{{"LabelID": "0", "Total": 10, "Unread": 3}, {"LabelID": "8", "Total": 77, "Unread": 7}}})
+	names := call("list_folders", record{})["folders"].([]any)
+	if len(names) != 7 || names[5].(record)["folder"] != "Labels/To review" || names[6].(record)["folder"] != "Folders/Filed" || strings.Contains(string(driveJSON(names)), "77") || !reflect.DeepEqual(names[0].(record)["counts"], record{"UNSEEN": "3", "MESSAGES": "10"}) {
+		t.Fatal("folder inventory or counts")
+	}
+	row := syntheticMessage(1)
+	write("messages.json", record{"Code": 1000, "Messages": []record{row}})
+	write("message.json", record{"Code": 1000, "Message": row})
+	handle := func(folder string) any {
+		return call("mail", record{"folder": folder, "limit": 1, "unread": false})["messages"].([]any)[0].(record)["message_id"]
+	}
+	for _, item := range []struct{ op, reply string }{{"archive_email", "archive"}, {"move_to_spam", "spam"}, {"delete_email", "trash"}} {
+		write(item.reply+".json", record{"Code": 1000})
+		args := record{"folder": "INBOX", "message_id": handle("INBOX")}
+		if call(item.op, args)["accepted"] != true || call(item.op, args) != nil {
+			t.Fatal("move or duplicate detection failed", item.op)
+		}
+	}
+	write("tag.json", record{"Code": 1000})
+	write("filed.json", record{"Code": 1000})
+	args := record{"folder": "INBOX", "message_id": handle("INBOX")}
+	for _, item := range []struct{ dest, wrong, right string }{{"Labels/To review", "move", "copy"}, {"Folders/Filed", "copy", "move"}} {
+		args["destination"] = item.dest
+		args["action"] = item.wrong
+		if call("organize_email", args) != nil {
+			t.Fatal("label and folder confused")
+		}
+		args["action"] = item.right
+		if call("organize_email", args)["accepted"] != true {
+			t.Fatal("filing failed")
+		}
+	}
+	row["LabelIDs"] = []string{"folder-id"}
+	row["Body"] = ""
+	write("messages.json", record{"Code": 1000, "Messages": []record{row}})
+	write("message.json", record{"Code": 1000, "Message": row})
+	read := record{"folder": "Folders/Filed", "message_id": handle("Folders/Filed")}
+	if call("read_email", read)["body"] != "" {
+		t.Fatal("empty body lost")
+	}
+	replaced := maps.Clone(folder)
+	replaced["ID"] = "changed"
+	write("folders.json", record{"Code": 1000, "Labels": []record{replaced}})
+	row["LabelIDs"] = []string{"changed"}
+	write("message.json", record{"Code": 1000, "Message": row})
+	if call("read_email", read) != nil {
+		t.Fatal("reused handle after folder replacement")
+	}
+	write("folders.json", record{"Code": 1000, "Labels": []record{folder, replaced}})
+	if call("list_folders", record{}) != nil {
+		t.Fatal("ambiguous folder mapping")
+	}
+}

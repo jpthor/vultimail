@@ -344,3 +344,57 @@ func TestWorkerPollAndForward(t *testing.T) {
 		t.Fatal("source body missing")
 	}
 }
+
+func TestScheduleRejectsUntrustedInput(t *testing.T) {
+	args := record{"sender": testMailSender, "recipients": []string{"reader@example.invalid"}, "subject": "Schedule", "body": "Reviewed body", "send_at": "2039-07-02T09:00:00+04:00", "timezone": "Asia/Dubai"}
+	f := startDeliveryFixture(t, "send", "content")
+	for _, op := range []string{"schedule_email", "send_email"} {
+		if f.call(op, args) != nil {
+			t.Fatal("schedule grant bypass")
+		}
+	}
+	noMailMutation(t, f.dir, "draft", "send")
+	f = startDeliveryFixture(t, "send", "schedule")
+	for i, change := range []record{
+		{"timezone": "Local"}, {"timezone": "../Asia/Dubai"}, {"timezone": "UTC"},
+		{"send_at": "2039-07-02T09:00:00"}, {"send_at": "2039-07-02T09:00:00.5+04:00"},
+		{"send_at": "2020-07-02T09:00:00+04:00"}, {"send_at": "2039-02-29T09:00:00+04:00"},
+		{"send_at": "2039-03-13T02:30:00-05:00", "timezone": "America/New_York"},
+		{"send_at": "", "timezone": ""}, {"zone_offset_seconds": 14400}, {"now_ms": 1}, {"recipients": []string{}}, {"body": ""}, {"confirmation": false},
+	} {
+		bad := maps.Clone(args)
+		maps.Copy(bad, change)
+		if f.call("schedule_email", bad) != nil {
+			t.Fatalf("untrusted schedule input %d accepted", i)
+		}
+	}
+	noMailMutation(t, f.dir, "draft", "send")
+}
+
+func TestInternalSignedInvitation(t *testing.T) {
+	f := startDeliveryFixture(t, "send")
+	const to = "reader@example.invalid"
+	args := record{"sender": testMailSender, "recipients": []string{to}, "subject": "Calendar reply", "body": "Reply", "invitation": "METHOD:REQUEST"}
+	if f.call("send_email", args) != nil {
+		t.Fatal("malformed invitation accepted")
+	}
+	noMailMutation(t, f.dir, "send", "draft", "upload")
+	args["invitation"] = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nMETHOD:REPLY\r\nEND:VCALENDAR\r\n"
+	if f.call("send_email", args)["sent"] != true {
+		t.Fatal("signed calendar reply rejected")
+	}
+	raw := fixture[[]byte](t)(os.ReadFile(f.dir + "/upload.request"))
+	for _, part := range []string{"KeyPackets", "DataPacket", "Signature", "reply.ics", "draft-1"} {
+		if !bytes.Contains(raw, []byte(part)) {
+			t.Fatal("missing upload field", part)
+		}
+	}
+	if bytes.Contains(raw, []byte("BEGIN:VCALENDAR")) {
+		t.Fatal("plaintext calendar")
+	}
+	pkg := mailRecord(t, f.dir, "send.request")["Packages"].([]any)[0].(record)
+	target := pkg["Addresses"].(record)[to].(record)
+	if pkg["Type"] != float64(1) || pkg["BodyKey"] != nil || target["BodyKeyPacket"] == nil || target["AttachmentKeyPackets"].(record)["file-1"] == nil {
+		t.Fatal("unwrapped internal invitation")
+	}
+}
