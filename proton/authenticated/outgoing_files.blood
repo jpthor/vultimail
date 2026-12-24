@@ -122,7 +122,14 @@ fn receive_attachment(mut a: Account, op: str, args: std.json.DocNode) -> str ne
     if save && (a.drive_root=="" || !safe_path(path) || !a.drive_grants.contains("upload")) { return "null" }
     let number = unsigned_arg(args,"number",0)
     if number==0 || number>512 { return "null" }
-    let source = obj(outgoing_source(mut a,provider_string(args,"folder"),provider_string(args,"message_id")))
+    // Attachment-only access resolves a folder-scoped message and rechecks
+    // the sender. Neither the body nor other files are opened here.
+    if !outgoing_allowed(a.grants,a.drive_grants,op) { return "null" }
+    let folder=provider_string(args,"folder")
+    if !a.folders.contains(folder) && !refresh_labels(mut a) {return "null"}
+    let message=mail_id(a,folder,provider_string(args,"message_id"),false)
+    if message=="" {return "null"}
+    let source = obj(mail_fetch(mut a,folder,message))
     if source.is_empty() { return "null" }
     let .Some(files) = source.root().get("Attachments") else { return "null" }
     if !files.is_array() || files.len()>512 { return "null" }

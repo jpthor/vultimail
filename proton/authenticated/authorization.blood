@@ -85,8 +85,8 @@ fn outgoing_allowed(grants: Vec<str>, drive: Vec<str>, op: str) -> bool {
         "schedule_email" => grants.contains("send") && grants.contains("schedule"),
         "reply_all" => grants.contains("send") && grants.contains("content"),
         "send_email" => grants.contains("send"),
-        "read_attachment" | "download_attachment" => grants.contains("attachments") && grants.contains("content"),
-        "save_attachment" => grants.contains("attachments") && grants.contains("content") && drive.contains("upload"),
+        "read_attachment" | "download_attachment" => grants.contains("attachments"),
+        "save_attachment" => grants.contains("attachments") && drive.contains("upload"),
         _ => false,
     }
 }
@@ -95,6 +95,11 @@ test "draft permission never authorizes sending or attachment transfer" {
     assert outgoing_allowed(["draft"],[],"save_draft")
     assert !outgoing_allowed(["draft"],[],"send_email")
     assert !outgoing_allowed(["content","attachments"],[],"save_attachment")
-    assert !outgoing_allowed(["attachments"],["upload"],"save_attachment")
+    assert !outgoing_allowed(["content"],["upload"],"save_attachment")
+    assert outgoing_allowed(["attachments"],[],"read_attachment")
+    assert outgoing_allowed(["attachments"],[],"download_attachment")
+    assert outgoing_allowed(["attachments"],["upload"],"save_attachment")
+    assert !outgoing_allowed(["attachments"],[],"read_email")
+    assert !outgoing_allowed(["attachments"],[],"reply_all")
     assert outgoing_allowed(["content","attachments"],["upload"],"save_attachment")
 }
