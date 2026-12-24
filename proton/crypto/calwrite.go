@@ -14,13 +14,23 @@ type calWriteInput struct {
 	AddressKey, AddressPass, AddressPass64 string
 	Clear, Private                         string
 	Previous                               []sealedCard
+	PreviousAttendees                      []sealedCard
+	AttendeeCard                           string
+	InvitedKeys                            []struct{ Email, Public string }
 	Packet                                 string
 	Delete                                 bool
 }
 
 type calWriteResult struct {
-	SharedEventContent []sealedCard
-	SharedKeyPacket    []byte `json:",omitempty"`
+	SharedEventContent    []sealedCard
+	SharedKeyPacket       []byte                `json:",omitempty"`
+	AttendeesEventContent []sealedCard          `json:",omitempty"`
+	AddedProtonAttendees  []calendarGuestPacket `json:",omitempty"`
+}
+
+type calendarGuestPacket struct {
+	Email            string
+	AddressKeyPacket []byte
 }
 
 func calendarRing(armor string, pass []byte) *pgp.KeyRing {
@@ -76,7 +86,7 @@ func calwrite(data string) []byte {
 	var key *pgp.SessionKey
 	var result calWriteResult
 	if input.Packet == "" {
-		if len(input.Previous) != 0 || input.Delete {
+		if len(input.Previous) != 0 || len(input.PreviousAttendees) != 0 || input.Delete {
 			return nil
 		}
 		key, err = pgp.GenerateSessionKeyAlgo("aes256")
@@ -90,7 +100,7 @@ func calwrite(data string) []byte {
 		}
 	} else {
 		packet, err := base64.StdEncoding.DecodeString(input.Packet)
-		if err != nil || len(input.Previous) != 2 {
+		if err != nil || len(input.Previous) != 2 || len(input.PreviousAttendees) > 1 {
 			return nil
 		}
 		key, err = cal.DecryptSessionKey(packet)
@@ -98,8 +108,8 @@ func calwrite(data string) []byte {
 			return nil
 		}
 		defer key.Clear()
-		for i, part := range input.Previous {
-			if part.Type != i+2 || part.Data == "" || part.Signature == "" {
+		for i, part := range append(input.Previous, input.PreviousAttendees...) {
+			if part.Type != min(3, i+2) || part.Data == "" || part.Signature == "" {
 				return nil
 			}
 			sig, err := pgp.NewPGPSignatureFromArmored(part.Signature)
@@ -128,7 +138,29 @@ func calwrite(data string) []byte {
 			return []byte("verified")
 		}
 	}
-	for i, text := range []string{input.Clear, input.Private} {
+	if len(input.InvitedKeys) > 25 || (len(input.InvitedKeys) > 0 && input.AttendeeCard == "") {
+		return nil
+	}
+	for _, guest := range input.InvitedKeys {
+		k, err := pgp.NewKeyFromArmored(guest.Public)
+		if err != nil || k.IsPrivate() || guest.Email == "" {
+			return nil
+		}
+		ring, err := pgp.NewKeyRing(k)
+		if err != nil {
+			return nil
+		}
+		packet, err := ring.EncryptSessionKey(key)
+		if err != nil {
+			return nil
+		}
+		result.AddedProtonAttendees = append(result.AddedProtonAttendees, calendarGuestPacket{guest.Email, packet})
+	}
+	parts := []string{input.Clear, input.Private}
+	if input.AttendeeCard != "" {
+		parts = append(parts, input.AttendeeCard)
+	}
+	for i, text := range parts {
 		if len(text) == 0 || len(text) > 131072 {
 			return nil
 		}
@@ -142,14 +174,18 @@ func calwrite(data string) []byte {
 		if err != nil {
 			return nil
 		}
-		if i == 1 {
+		if i > 0 {
 			body, err := key.Encrypt(plain)
 			if err != nil {
 				return nil
 			}
 			text = base64.StdEncoding.EncodeToString(body)
 		}
-		result.SharedEventContent = append(result.SharedEventContent, sealedCard{Type: i + 2, Data: text, Signature: signature})
+		if i == 2 {
+			result.AttendeesEventContent = []sealedCard{{Type: 3, Data: text, Signature: signature}}
+		} else {
+			result.SharedEventContent = append(result.SharedEventContent, sealedCard{Type: i + 2, Data: text, Signature: signature})
+		}
 	}
 	out, err := json.Marshal(result)
 	if err != nil {

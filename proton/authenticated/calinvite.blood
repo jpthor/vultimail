@@ -1,0 +1,351 @@
+namespace proton
+
+struct InviteApproval { token:str,bound:str,expires:u64,uid:str }
+
+fn invite_token(uid:str,address:str) -> str {
+    std.enc.hex_str(std.crypto.sha1("$uid$address"))
+}
+
+struct InvitePlan {
+    action:str,
+    sender:str,
+    attending:Vec<str>,
+    removed:Vec<str>,
+    previous:Vec<str> = [],
+    path:str = "",
+    snapshot:str = "",
+    content:str = "",
+    uid:str = "",
+    title:str = "",
+    preview:str = "",
+    cancel:str = "",
+    request:str = "",
+    sealed:str = "",
+    tokens:Vec<str> = [],
+    prior_tokens:Vec<str> = [],
+}
+
+priv fn invitation_fields(action:str, fields:std.json.DocNode) -> Option<InvitePlan> {
+    let sender=provider_string(fields,"sender")
+    if !address_allowed(sender) {return .None}
+    let list=fields.get("attendees") ?? return .None
+    let guests=std.json.decode<Vec<str>>(list.encode()) ?? return .None
+    let removed:Vec<str> = []
+    if fields.get("remove_attendees") is .Some(rows) && !rows.is_null() {
+        removed=std.json.decode<Vec<str>>(rows.encode()) ?? return .None
+    }
+    if guests.len()+removed.len()==0 || guests.len()+removed.len()>25 {return .None}
+    let seen=Set.new<str>()
+    let _=seen.insert(filter_fold(sender))
+    for group in [guests.clone(),removed.clone()] {
+        for email in group {
+            if !address_allowed(email) || !seen.insert(filter_fold(email)) {return .None}
+        }
+    }
+    if action=="delete_event" {
+        if !removed.is_empty() {return .None}
+        removed=guests.clone()
+        guests=[]
+    }
+    .Some(InvitePlan {action:action.clone(),sender:move sender,attending:move guests,removed:move removed})
+}
+
+priv fn checked_uid(uid:str) -> bool {
+    if uid.is_empty() || uid.len()>255 {return false}
+    for c in std.bytes.of_str(uid) {
+        if !std.text.is_ascii_alnum(c) && c!='@' && c!='.' && c!='_' && c!='+' && c!='-' {return false}
+    }
+    true
+}
+
+fn without_guests(raw:str,plan:InvitePlan,existing:bool) -> Option<str> {
+    if raw.len()>65536 || raw.contains("\x00") {return .None}
+    let flat=raw.replace("\r\n","\n").replace("\n ","").replace("\n\t","")
+    if flat.contains("\r") {return .None}
+    let card=""
+    let guests=Set.new<str>()
+    let wanted=Set.new<str>()
+    for email in plan.attending {let _=wanted.insert(filter_fold(email))}
+    if existing {for email in plan.removed {let _=wanted.insert(filter_fold(email))}}
+    let inside=false
+    for line in flat.split("\n") {
+        if line=="" {continue}
+        if line=="BEGIN:VEVENT" {inside=true}
+        if line=="END:VEVENT" {inside=false}
+        let name=std.text.splitn(line,":",2)
+        if name.len()!=2 || name[0].starts_with("EXDATE") || name[0]=="RECURRENCE-ID" {return .None}
+        if name[0].split(";")[0]=="ATTENDEE" {
+            if !inside || !filter_fold(name[1]).starts_with("mailto:") {return .None}
+            let guest=filter_fold(name[1][7..name[1].len()])
+            if !wanted.contains(guest) || !guests.insert(move guest) {return .None}
+            continue
+        }
+        if name[0].starts_with("ORGANIZER;") {
+            if !inside || filter_fold(name[1])!=filter_fold("mailto:${plan.sender}") {return .None}
+            card.push(sdk_fold("ORGANIZER:mailto:${plan.sender}"))
+        } else {card.push(sdk_fold(line))}
+        card.push("\r\n")
+    }
+    if existing {
+        for email in plan.removed {if !guests.contains(filter_fold(email)) {return .None}}
+    }
+    .Some(move card)
+}
+
+priv fn split_invite_fields(fields:std.json.DocNode) -> Option<str> {
+    let props:Vec<str> = []
+    let seen=Set.new<str>()
+    let it=fields.fields()
+    while it.next(fields) is .Some(pair) {
+        let key=pair.key_str()
+        if !seen.insert(key.clone()) {return .None}
+        if key=="attendees" || key=="remove_attendees" || key=="sender" || key=="confirmation" {continue}
+        props.push("${quoted(key)}:${pair.value.encode()}")
+    }
+    .Some("{${std.text.join(props,",")}}")
+}
+
+priv fn invite_value(card:str,key:str) -> str {
+    for line in card.replace("\r\n ","").split("\r\n") {
+        if line.starts_with("$key:") {return sdk_unescape(line[key.len()+1..line.len()])}
+    }
+    ""
+}
+
+priv fn prior_guests(raw:str) -> Vec<str> {
+    let guests:Vec<str> = []
+    for line in raw.replace("\r\n ","").replace("\r\n\t","").split("\r\n") {
+        if line.starts_with("ATTENDEE;") || line.starts_with("ATTENDEE:") {
+            let p=std.text.splitn(line,":",2)
+            if p.len()==2 && p[1].len()>7 {guests.push(filter_fold(p[1][7..p[1].len()]))}
+        }
+    }
+    guests
+}
+
+priv fn cancel_ics(p:InvitePlan,old:CalParts,seq:u64,stamp:str) -> str {
+    let s="BEGIN:VCALENDAR\r\nVERSION:2.0\r\nMETHOD:CANCEL\r\nBEGIN:VEVENT\r\n${sdk_fold("UID:${p.uid}")}\r\nDTSTAMP:$stamp\r\nDTSTART:${old.window.start}\r\nDTEND:${old.window.end}\r\nSEQUENCE:$seq\r\n${sdk_fold("ORGANIZER:mailto:${p.sender}")}\r\n"
+    for guest in p.removed {s.push("${sdk_fold("ATTENDEE:mailto:$guest")}\r\n")}
+    if p.action=="delete_event" {s.push("STATUS:CANCELLED\r\n")}
+    s.push("END:VEVENT\r\nEND:VCALENDAR\r\n")
+    s
+}
+
+priv fn prepare_invitation(mut a:Account,mut p:InvitePlan,fields:std.json.DocNode)
+        -> bool needs {std.sys.Clock,Vault,ProtonCurl,std.sys.Random} {
+    if p.sender!=a.address || !a.senders.contains(p.sender) || !a.worker_calendar || !a.mail ||
+        !a.grants.contains("send") || a.calendar=="" || a.failed {return false}
+    let op=p.action
+    let raw=split_invite_fields(fields) ?? return false
+    let input=obj(raw)
+    if input.is_empty() {return false}
+    let args=input.root()
+    let deleting=op=="delete_event"
+    if op=="create_event" || op=="save_event" {
+        if provider_string(args,"calendar")!=a.calendar_alias {return false}
+        if op=="save_event" {
+            if !owner_fields(args,["calendar","path","etag","icalendar"]) || !a.worker_event_edit {return false}
+            let it=args.fields()
+            while it.next(args) is .Some(pair) {if !pair.value.is_str() {return false}}
+            p.path=provider_string(args,"path")
+            p.snapshot=provider_string(args,"etag")
+            p.content=without_guests(provider_string(args,"icalendar"),p,false) ?? return false
+            p.uid=submitted_uid(p.content)
+        }
+    } else if op=="update_event" || deleting {
+        if deleting && (!a.worker_event_delete || !owner_fields(args,["event_id","snapshot"])) {return false}
+        p.path=provider_string(args,"event_id")
+        p.snapshot=provider_string(args,"snapshot")
+        if p.path=="" {return false}
+    } else {return false}
+    let seq=0u64
+    let cancellation=""
+    let oldrule=""
+    let lo=""
+    let hi=""
+    if p.path=="" {
+        if !p.removed.is_empty() || !a.worker_event_create || p.snapshot!="" {return false}
+        if op=="create_event" {p.content=typed_create(args,p.uid) ?? return false}
+    } else {
+        if !a.worker_event_edit || p.snapshot.len()!=64 {return false}
+        let query=obj("{\"path\":${quoted(p.path)}}")
+        let result=obj(read_resource(mut a,query.root(),true))
+        if result.is_empty() || provider_string(result.root(),"etag")!=p.snapshot {return false}
+        let full=provider_string(result.root(),"content")
+        let existing=without_guests(full,p,true) ?? return false
+        p.previous=prior_guests(full)
+        let uid=submitted_uid(existing)
+        if op=="save_event" && uid!=p.uid {return false}
+        p.uid=uid.clone()
+        let old=cal_component(existing,uid,p.sender,true,0,"") ?? return false
+        seq=old.sequence+1
+        oldrule=old.rule.clone()
+        lo=old.window.start.clone()
+        hi=old.window.end.clone()
+        if !p.removed.is_empty() {
+            p.cancel=cancel_ics(p,old,seq,invite_stamp())
+            cancellation=",\"cancellation\":{\"recipients\":${std.json.encode(p.removed)},\"delete_event\":$deleting,\"sequence\":$seq,\"start\":\"$lo\",\"end\":\"$hi\"}"
+        }
+        if deleting {p.content=existing.clone()}
+        if op=="update_event" {
+            if !owner_fields(args,["event_id","snapshot","title","description","location","start","end"]) {return false}
+            let changed=false
+            for key in ["title","description","location","start","end"] {
+                if args.get(key) is .Some(v) && !v.is_null() {changed=true}
+            }
+            p.content=if changed {typed_edit(args,existing) ?? return false} else {existing.clone()}
+        }
+    }
+    if !checked_uid(p.uid) {return false}
+    let parts=cal_component(p.content,p.uid,p.sender,false,seq,"") ?? return false
+    if p.path!="" && (parts.rule!=oldrule || (oldrule!="" && (parts.window.start!=lo || parts.window.end!=hi))) {return false}
+    let loc=invite_value(parts.details,"LOCATION")
+    let description=invite_value(parts.details,"DESCRIPTION")
+    p.title=invite_value(parts.details,"SUMMARY")
+    if p.title=="" || p.title.len()>388 || p.title!=clean_text(p.title,388) || loc.len()>400 || description.len()>4000 {return false}
+    let scope=if parts.rule=="" {"\"scope\":\"single_event\""} else {
+        "\"scope\":\"entire_series\",\"rrule\":${quoted(parts.rule)},\"timezone\":\"UTC\""
+    }
+    let recipients=if deleting {p.removed.clone()} else {p.attending.clone()}
+    p.preview="{\"action\":${quoted(op)},\"calendar\":${quoted(a.calendar_alias)},\"sender\":${quoted(p.sender)},\"attendees\":${std.json.encode(recipients)},\"uid\":${quoted(p.uid)},\"title\":${quoted(p.title)},\"location\":${quoted(loc)},\"description\":${quoted(description)},\"start\":\"${parts.window.start}\",\"end\":\"${parts.window.end}\",$scope$cancellation}"
+    if deleting {p.content=""}
+    else {
+        let details=parts.details.split("\r\n")
+        let text=""
+        let started=false
+        for line in details {
+            if line.starts_with("SUMMARY:") || line.starts_with("DESCRIPTION:") || line.starts_with("LOCATION:") {started=true}
+            if line=="END:VEVENT" {break}
+            if started {text.push("$line\r\n")}
+        }
+        p.request=parts.timing.replace("BEGIN:VEVENT\r\n","METHOD:REQUEST\r\nBEGIN:VEVENT\r\n").replace("END:VEVENT\r\nEND:VCALENDAR\r\n",text)
+    }
+    true
+}
+
+priv fn invite_stamp() -> str needs {std.sys.Clock} {
+    let now=std.time.wall_ns()
+    std.time.format_rfc3339(std.time.Timestamp {ns:now-now%1000000000}).replace("-","").replace(":","")
+}
+
+priv fn invitation_hash(account:str,calendar:str,fields:std.json.DocNode,preview:str) -> str {
+    let pairs:Vec<str> = []
+    let it=fields.fields()
+    while it.next(fields) is .Some(pair) {
+        if !pair.key_eq("confirmation") {pairs.push("${quoted(pair.key_str())}:${pair.value.encode()}")}
+    }
+    pairs.sort()
+    fixture_digest("[${quoted(account)},${quoted(calendar)},$preview,{${std.text.join(pairs,",")}}]")
+}
+
+priv fn take_invite(mut pending:Vec<InviteApproval>,token:str,now:u64) -> Option<InviteApproval> {
+    let keep:Vec<InviteApproval> = []
+    let result:Option<InviteApproval> = .None
+    for i in 0..pending.len() {
+        let item=pending[i]
+        if now>=item.expires {continue}
+        if std.crypto.ct_eq(item.token,token) {result=.Some(item.clone()); continue}
+        if token=="" && pending.len()-i>31 {continue}
+        keep.push(item.clone())
+    }
+    pending=move keep
+    result
+}
+
+priv fn invitation_message(mut a:Account,p:InvitePlan,cancel:bool) -> bool needs {Vault,ProtonCurl,std.sys.Random} {
+    let audience=if cancel {p.removed.clone()} else {p.attending.clone()}
+    let method=if cancel {"CANCEL"} else {"REQUEST"}
+    let subject=if cancel {"Calendar cancellation"} else {"Invitation: ${p.title}"}
+    let what=if cancel {"cancellation"} else {"invitation"}
+    let card=if cancel {p.cancel.clone()} else {p.request.clone()}
+    let mail=obj("{\"sender\":${quoted(p.sender)},\"recipients\":${std.json.encode(audience)},\"subject\":${quoted(subject)},\"body\":\"Please see the attached calendar $what.\",\"calendar_method\":\"$method\",\"invitation\":${quoted(card)}}")
+    if mail.is_empty() {return false}
+    let reply=obj(deliver_mail(mut a,mail.root(),true,Delivery {}))
+    !reply.is_empty() && provider_bool(reply.root(),"sent")
+}
+
+fn calendar_invitation(mut a:Account,args:std.json.DocNode) -> str needs {std.sys.Clock,Vault,ProtonCurl,std.sys.Random} {
+    if !owner_fields(args,["action","fields"]) {return "null"}
+    let fields=args.get("fields") ?? return "null"
+    if !fields.is_object() {return "null"}
+    let token=provider_string(fields,"confirmation")
+    if fields.get("confirmation") is .Some(v) && !v.is_str() {return "null"}
+    let now=std.perf.now_ns()
+    let auth=take_invite(mut a.invitations,token,now)
+    let p=invitation_fields(provider_string(args,"action"),fields) ?? return "null"
+    if auth is .Some(approved) {p.uid=approved.uid.clone()}
+    else if token!="" {return "null"}
+    else if p.action=="create_event" {p.uid=owner_nonce() ?? return "null"}
+    if !prepare_invitation(mut a,mut p,fields) {return "null"}
+    let account=binding(a,false)
+    let pin=binding(a,true)
+    let bound=invitation_hash(account,pin,fields,p.preview)
+    if token=="" {
+        let confirmation=owner_nonce() ?? return "null"
+        a.invitations.push(InviteApproval {token:confirmation.clone(),uid:p.uid.clone(),bound:move bound,expires:std.perf.now_ns()+300000000000})
+        return "{\"requires_confirmation\":true,\"confirmation\":${quoted(confirmation)},\"expires_in\":300,\"preview\":${p.preview}}"
+    }
+    let .Some(approved)=auth else {return "null"}
+    if !std.crypto.ct_eq(bound,approved.bound) || !resolve_guests(mut a,mut p) ||
+        std.perf.now_ns()>=approved.expires {return "null"}
+    let change=obj("{\"account_identity\":\"$account\",\"calendar_identity\":\"$pin\",\"uid\":${quoted(p.uid)},\"path\":${quoted(p.path)},\"expected\":${quoted(p.snapshot)},\"content\":${quoted(p.content)}}")
+    if change.is_empty() {return "null"}
+    let saved=obj(calendar_commit(mut a,change.root(),true,.Some(p.clone())))
+    if saved.is_empty() {return "null"}
+    let result="\"deleted\":true"
+    if p.action=="delete_event" {
+        if !provider_bool(saved.root(),"deleted") {return "null"}
+    } else {
+        let path=provider_string(saved.root(),"path")
+        if path=="" {return "null"}
+        let kind=if p.path=="" {"created"} else {"updated"}
+        result="\"path\":${quoted(path)},\"event_saved\":true,\"$kind\":true"
+    }
+    let notices:Vec<str> = []
+    let success=true
+    for cancel in [true,false] {
+        if (cancel && p.removed.is_empty()) || (!cancel && p.attending.is_empty()) {continue}
+        let key=if cancel {"cancel"} else {"request"}
+        let status="pending"
+        if success {
+            success=invitation_message(mut a,p,cancel)
+            status=if success {"submitted"} else {"unconfirmed"}
+        }
+        notices.push("\"$key\":\"$status\"")
+    }
+    let delivery=if success {"\"delivery\":\"submitted\""} else {
+        "\"delivery\":\"unconfirmed\",\"warning\":\"Check Sent and the calendar. Do not retry automatically.\""
+    }
+    "{$result,$delivery,\"notifications\":{${std.text.join(notices,",")}}}"
+}
+
+test "invitation approvals expire, bind exact fields, and cannot be replayed" {
+    let a=obj(r#"{"calendar":"default","attendees":["guest@example.invalid"]}"#)
+    let b=obj(r#"{"confirmation":"reviewed","attendees":["guest@example.invalid"],"calendar":"default"}"#)
+    let changed=obj(r#"{"calendar":"default","attendees":["other@example.invalid"]}"#)
+    let bound=invitation_hash("account","cal",a.root(),"{}")
+    assert bound==invitation_hash("account","cal",b.root(),"{}")
+    assert bound!=invitation_hash("account","cal",changed.root(),"{}")
+    assert bound!=invitation_hash("account","other",a.root(),"{}")
+    let pending:Vec<InviteApproval> = [InviteApproval {token:"one",bound:bound.clone(),expires:10,uid:"one"},
+        InviteApproval {token:"two",bound:bound.clone(),expires:11,uid:"two"}]
+    assert take_invite(mut pending,"one",10).is_none()
+    assert take_invite(mut pending,"two",10).is_some()
+    assert take_invite(mut pending,"two",10).is_none()
+}
+
+test "cancellations omit other recipients and changed details" {
+    let owner="fixture@example.invalid"
+    let plan=InvitePlan {sender:owner.clone(),attending:["new@example.invalid"],removed:["prior@example.invalid"],
+        action:"update_event",uid:"a",title:"confidential"}
+    let body="BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:a\r\nDTSTAMP:20261224T090000Z\r\nDTSTART:20261224T100000Z\r\nDTEND:20261224T110000Z\r\nORGANIZER:mailto:$owner\r\nATTENDEE:mailto:prior@example.invalid\r\nSUMMARY:private\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+    let .Some(card)=without_guests(body,plan,true) else {assert false;return}
+    let .Some(old)=cal_component(card,"a",owner,true,0,"") else {assert false;return}
+    let cancel=cancel_ics(plan,old,1,"20261224T093000Z")
+    assert !cancel.contains("private") && !cancel.contains("confidential") && !cancel.contains("new@")
+    assert cancel.contains("prior@") && !cancel.contains("STATUS:CANCELLED")
+    assert without_guests(body,plan,false).is_none()
+    assert without_guests(body.replace("prior@","unknown@"),plan,true).is_none()
+    assert without_guests(body.replace("prior@","new@"),plan,true).is_none()
+    assert invite_token("uid","guest@example.invalid")=="906747f01296d2f88a0c227232905b60c0ca2215"
+}

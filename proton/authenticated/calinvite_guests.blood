@@ -1,0 +1,124 @@
+namespace proton
+
+priv fn canonical_guest(mut a:Account,email:str) -> str needs {Vault,ProtonCurl,std.sys.Random} {
+    let doc=obj(fetch(mut a,"/core/v4/addresses/canonical?Emails%5B%5D=${query_piece(email)}"))
+    if doc.is_empty() {return ""}
+    let rows=doc.root().get("Responses") ?? return ""
+    if !rows.is_array() || rows.len()!=1 {return ""}
+    let row=rows.at(0) ?? return ""
+    if provider_string(row,"Email")!=email {return ""}
+    let result=row.get("Response") ?? return ""
+    let value=provider_string(result,"CanonicalEmail")
+    if !address_allowed(value) {return ""}
+    value
+}
+
+fn resolve_guests(mut a:Account,mut p:InvitePlan) -> bool needs {Vault,ProtonCurl,std.sys.Random} {
+    let seen=Set.new<str>()
+    let keys:Vec<str> = []
+    let lines=""
+    for group in [p.attending.clone(),p.removed.clone()] {
+        for email in group {
+            let canonical=canonical_guest(mut a,email)
+            if canonical=="" || filter_fold(canonical)==filter_fold(p.sender) {return false}
+            let token=invite_token(p.uid,canonical)
+            if !seen.insert(token.clone()) {return false}
+            let previous=p.previous.contains(filter_fold(email))
+            if previous {p.prior_tokens.push(token.clone())}
+            if p.removed.contains(email) {if !previous {return false}; continue}
+            p.tokens.push(token.clone())
+            let att="ATTENDEE;CUTYPE=INDIVIDUAL;ROLE=REQ-PARTICIPANT;RSVP=TRUE;PARTSTAT=NEEDS-ACTION;X-PM-TOKEN=$token;CN=$email:mailto:$email"
+            lines.push("${sdk_fold(att)}\r\n")
+            if previous {continue}
+            let info=obj(fetch(mut a,"/core/v4/keys?Email=${query_piece(email)}"))
+            if info.is_empty() {return false}
+            let kind=unsigned_arg(info.root(),"RecipientType",0)
+            let rows=info.root().get("Keys") ?? return false
+            if !rows.is_array() {return false}
+            if kind==2 && rows.len()==0 {continue}
+            if kind!=1 {return false}
+            let first=rows.at(0) ?? return false
+            let public=provider_string(first,"PublicKey")
+            if !public.starts_with("-----BEGIN PGP PUBLIC KEY BLOCK-----") {return false}
+            keys.push("{\"Email\":${quoted(email)},\"Public\":${quoted(public)}}")
+        }
+    }
+    if p.prior_tokens.len()!=p.previous.len() {return false}
+    if !lines.is_empty() {
+        let end="END:VEVENT\r\nEND:VCALENDAR\r\n"
+        let guests="BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\n${sdk_fold("UID:${p.uid}")}\r\n$lines$end"
+        p.sealed=",\"AttendeeCard\":${quoted(guests)},\"InvitedKeys\":[${std.text.join(keys,",")}]"
+        p.request.push("$lines$end")
+    }
+    true
+}
+
+fn valid_invitation_target(event:std.json.DocNode,cal:str,id:str) -> bool {
+    if provider_string(event,"ID")!=id || provider_string(event,"CalendarID")!=cal ||
+        unsigned_arg(event,"IsOrganizer",0)!=1 || provider_string(event,"SharedKeyPacket")=="" {return false}
+    for key in ["RecurrenceID","ParentID","Notifications","MoreAttendees"] {
+        if event.get(key) is .Some(v) && !v.is_null() && v.encode()!="[]" && v.encode()!="0" && v.encode()!="false" {return false}
+    }
+    true
+}
+
+fn previous_guests(event:std.json.DocNode,p:InvitePlan) -> Option<str> {
+    let value=""
+    let list="[]"
+    if event.get("Attendees") is .Some(rows) && !rows.is_null() {list=rows.encode()}
+    if event.get("AttendeesInfo") is .Some(info) && !info.is_null() {
+        if !info.is_object() {return .None}
+        if info.get("MoreAttendees") is .Some(more) && more.encode()!="0" && more.encode()!="false" {return .None}
+        if info.get("Attendees") is .Some(rows) {
+            if list!="[]" && list!=rows.encode() {return .None}
+            list=rows.encode()
+        }
+    }
+    let rows=obj(list)
+    if rows.is_empty() || !rows.root().is_array() || rows.root().len()!=p.prior_tokens.len() {return .None}
+    if !p.prior_tokens.is_empty() {
+        let cards=event.get("AttendeesEvents") ?? return .None
+        if !cards.is_array() || cards.len()!=1 {return .None}
+        value=",\"PreviousAttendees\":${cards.encode()}"
+    } else if event.get("AttendeesEvents") is .Some(cards) && !cards.is_null() && cards.encode()!="[]" {return .None}
+    let seen=Set.new<str>()
+    let it=rows.root().elems()
+    while it.next(rows.root()) is .Some(row) {
+        let key=provider_string(row,"Token")
+        if !p.prior_tokens.contains(key) || !seen.insert(key.clone()) || unsigned_arg(row,"Status",99)>10 {return .None}
+    }
+    .Some(move value)
+}
+
+fn attendee_fields(p:InvitePlan,existing:str) -> Option<str> {
+    let old=Map.new<str,str>()
+    if existing!="" {
+        let record=obj(existing)
+        if record.is_empty() {return .None}
+        let event=record.root().get("Event") ?? return .None
+        let info=event.get("AttendeesInfo") ?? event
+        let rows=info.get("Attendees") ?? event.get("Attendees") ?? event
+        if rows.is_array() {
+            let it=rows.elems()
+            while it.next(rows) is .Some(row) {
+                let token=provider_string(row,"Token")
+                let status=unsigned_arg(row,"Status",99)
+                let comment="null"
+                if row.get("Comment") is .Some(v) && !v.is_null() {
+                    if !v.is_str() || v.encode().len()>4096 {return .None}
+                    comment=v.encode()
+                }
+                old.insert(token.clone(),"\"Status\":$status,\"Comment\":$comment")
+            }
+        }
+    }
+    let guests:Vec<str> = []
+    for token in p.tokens {
+        let attrs=old.get(token) ?? "\"Status\":0,\"Comment\":null"
+        guests.push("{\"Token\":${quoted(token)},$attrs}")
+    }
+    let extra=",\"Attendees\":[${std.text.join(guests,",")}]"
+    if p.tokens.is_empty() {extra.push(",\"AttendeesEventContent\":[]")}
+    if !p.removed.is_empty() {extra.push(",\"RemovedAttendeeAddresses\":${std.json.encode(p.removed)}")}
+    .Some(move extra)
+}

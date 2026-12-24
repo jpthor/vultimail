@@ -1,0 +1,107 @@
+//go:build vmfixture
+
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	pgp "github.com/ProtonMail/gopenpgp/v2/crypto"
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func TestCalendarInvitations(t *testing.T) {
+	const sender = "fixture@example.invalid"
+	const guest = "guest@example.invalid"
+	policy := record{"calendar_id": "fixture-calendar", "worker_calendar": true, "worker_event_create": true, "worker_event_edit": true, "worker_event_delete": true, "grants": []string{"send"}, "senders": []string{sender}}
+	dir, save, call := startContactFixture(t, policy, func(write func(string, record), ring *pgp.KeyRing) {
+		pass := []byte("synthetic-pass")
+		k := fixture[*pgp.Key](t)(pgp.GenerateKey("calendar", sender, "x25519", 0))
+		defer k.ClearPrivateParams()
+		locked := fixture[*pgp.Key](t)(k.Lock(pass))
+		write("bootstrap.json", record{"Code": 1000, "CalendarID": "fixture-calendar", "Members": []record{{"AddressID": "addr", "ID": "member"}}, "Keys": []record{{"ID": "k", "PrivateKey": fixture[string](t)(locked.Armor()), "Primary": 1, "Active": 1}}, "Passphrase": record{"MemberPassphrases": []record{{"MemberID": "member", "Passphrase": driveWrap(ring, pass, nil), "Signature": driveSign(ring, pass)}}}})
+		write("calendars.json", record{"Code": 1000, "Calendars": []record{{"ID": "fixture-calendar"}}})
+	})
+	save("canonical.json", record{"Code": 1001, "Responses": []record{{"Email": guest, "Response": record{"Code": 1000, "CanonicalEmail": guest}}}})
+	save("keys.json", record{"Code": 1000, "RecipientType": 2, "Keys": []record{}})
+	save("event_sync.json", record{"Code": 1001, "Responses": []record{{"Response": record{"Code": 1000, "Event": record{"ID": "e1"}}}}})
+	save("draft.json", record{"Code": 1000, "Message": record{"ID": "d1"}})
+	save("upload.json", record{"Code": 1000, "Attachment": record{"ID": "a1"}})
+	save("send.json", record{"Code": 1000, "Sent": record{"ID": "s1"}})
+	submit := func(op string, fields record) record {
+		return call("calendar_invitation", record{"action": op, "fields": fields})
+	}
+	capture := filepath.Join(dir, "event_sync.request")
+	clean := func() {
+		t.Helper()
+		if _, e := os.Stat(capture); !os.IsNotExist(e) {
+			t.Fatal("unapproved event write")
+		}
+	}
+	args := record{"sender": sender, "attendees": []string{guest}, "calendar": "default", "title": "Internal notes", "start": "20261224T100000Z", "end": "20261224T110000Z"}
+	preview := submit("create_event", args)
+	if preview["requires_confirmation"] != true || preview["confirmation"] == nil {
+		t.Fatal("missing invitation preview")
+	}
+	clean()
+	args["confirmation"] = preview["confirmation"]
+	args["title"] = "changed"
+	if submit("create_event", args) != nil {
+		t.Fatal("changed request accepted")
+	}
+	args["title"] = "Internal notes"
+	if submit("create_event", args) != nil {
+		t.Fatal("spent confirmation accepted")
+	}
+	clean()
+	delete(args, "confirmation")
+	args["confirmation"] = submit("create_event", args)["confirmation"]
+	created := submit("create_event", args)
+	if created["created"] != true || created["delivery"] != "submitted" || created["path"] == nil {
+		t.Fatalf("creation or delivery failed %+v", created)
+	}
+	read := func() record {
+		t.Helper()
+		b := fixture[[]byte](t)(os.ReadFile(capture))
+		if bytes.Contains(b, []byte(guest)) || bytes.Contains(b, []byte("Internal notes")) {
+			t.Fatal("unencrypted attendee or event title")
+		}
+		var batch struct{ Events []record }
+		if json.Unmarshal(b, &batch) != nil || len(batch.Events) != 1 {
+			t.Fatal("bad event batch")
+		}
+		if err := os.Remove(capture); err != nil {
+			t.Fatal(err)
+		}
+		return batch.Events[0]
+	}
+	event := read()["Event"].(record)
+	if len(event["Attendees"].([]any)) != 1 || len(event["AttendeesEventContent"].([]any)) != 1 {
+		t.Fatal("missing attendee wire data")
+	}
+	event["ID"] = "e1"
+	event["CalendarID"] = "fixture-calendar"
+	event["SharedEvents"] = event["SharedEventContent"]
+	event["AttendeesEvents"] = event["AttendeesEventContent"]
+	save("event.json", record{"Code": 1000, "Event": event})
+	if submit("create_event", args) != nil {
+		t.Fatal("confirmation replay accepted")
+	}
+	clean()
+	fetched := call("read_event", record{"path": created["path"]})
+	if fetched["etag"] == nil {
+		t.Fatalf("cannot read created event %+v", fetched)
+	}
+	remove := record{"sender": sender, "attendees": []string{guest}, "event_id": created["path"], "snapshot": fetched["etag"]}
+	approval := submit("delete_event", remove)
+	if approval["requires_confirmation"] != true {
+		t.Fatal("missing cancellation preview")
+	}
+	clean()
+	remove["confirmation"] = approval["confirmation"]
+	deleted := submit("delete_event", remove)
+	if deleted["deleted"] != true || deleted["delivery"] != "submitted" || read()["ID"] != "e1" {
+		t.Fatalf("delete or cancellation failed %+v", deleted)
+	}
+}

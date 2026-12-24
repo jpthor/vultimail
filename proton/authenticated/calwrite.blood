@@ -207,10 +207,10 @@ priv fn accepted_id(row:std.json.DocNode,id:str) -> Option<str> {
 }
 
 fn calwrite(mut a: Account, args: std.json.DocNode) -> str needs { Vault, ProtonCurl, std.sys.Random } {
-    calendar_commit(mut a,args,false)
+    calendar_commit(mut a,args,false,.None)
 }
 
-priv fn calendar_commit(mut a: Account, args: std.json.DocNode, worker: bool) -> str needs { Vault, ProtonCurl, std.sys.Random } {
+fn calendar_commit(mut a: Account, args: std.json.DocNode, worker: bool, invitation:Option<InvitePlan>) -> str needs { Vault, ProtonCurl, std.sys.Random } {
     if args.len()!=6 || !owner_fields(args,["account_identity","calendar_identity","uid","path","expected","content"]) ||
        !std.crypto.ct_eq(binding(a,false),provider_string(args,"account_identity")) ||
        !std.crypto.ct_eq(binding(a,true),provider_string(args,"calendar_identity")) { return CAL_INVALID }
@@ -241,6 +241,8 @@ priv fn calendar_commit(mut a: Account, args: std.json.DocNode, worker: bool) ->
     let recurring = false
     let snapshot=SeriesSnapshot {content:""}
     let original=""
+    let guest_record=""
+    let guest_fields=""
     let master=Window {}
     let entries:Vec<str> = []
     if !create {
@@ -251,12 +253,20 @@ priv fn calendar_commit(mut a: Account, args: std.json.DocNode, worker: bool) ->
         let record = obj(raw)
         if record.is_empty() { return CAL_LOST }
         let .Some(event) = record.root().get("Event") else { return CAL_LOST }
-        if !solo_event(event,cal,id,false) { return CAL_INVALID }
+        if invitation is .Some(plan) {
+            if !worker || !valid_invitation_target(event,cal,id) {return CAL_INVALID}
+            guest_fields=previous_guests(event,plan) ?? return CAL_INVALID
+            guest_record=raw.clone()
+        } else if !solo_event(event,cal,id,false) { return CAL_INVALID }
         let body = opened_resource(mut a,raw,id,true)
         if body=="" {return CAL_STALE}
         original=body.clone()
         snapshot=read_series(mut a,path,body) ?? return CAL_STALE
         if fixture_digest(snapshot.content)!=expected {return CAL_STALE}
+        if invitation is .Some(plan) {
+            if !snapshot.children.is_empty() {return CAL_INVALID}
+            body=without_guests(body,plan,true) ?? return CAL_INVALID
+        }
         let .Some(old) = cal_parts(body,uid,a.address,true,0) else { return CAL_INVALID }
         if !series_matches(event,old) { return CAL_INVALID }
         recurring = old.rule!=""
@@ -282,7 +292,15 @@ priv fn calendar_commit(mut a: Account, args: std.json.DocNode, worker: bool) ->
         if recurring && parts.rule=="" { return CAL_INVALID }
         fields = ",\"Clear\":${quoted(parts.timing)},\"Private\":${quoted(parts.details)}"
     }
-    let data = "{$auth,\"Delete\":$deleting$previous$fields}"
+    let metadata=""
+    if invitation is .Some(plan) {
+        if !worker || !a.grants.contains("send") || plan.sender!=a.address || plan.uid!=uid || plan.path!=path || plan.snapshot!=expected || plan.content!=content {return CAL_INVALID}
+        if !deleting {
+            metadata=attendee_fields(plan,guest_record) ?? return CAL_INVALID
+            guest_fields.push(plan.sealed)
+        }
+    }
+    let data = "{$auth,\"Delete\":$deleting$previous$fields$guest_fields}"
     let sealed = vault_call("{\"op\":\"calwrite\",\"Data\":${quoted(data)}}",1048576)
     let change = ""
     if deleting {
@@ -292,9 +310,9 @@ priv fn calendar_commit(mut a: Account, args: std.json.DocNode, worker: bool) ->
         if !sealed.starts_with("{") || !sealed.ends_with("}") { return CAL_INVALID }
         let props = sealed[1..sealed.len()-1]
         change = if create {
-            "{\"Overwrite\":0,\"Event\":{$props,\"Permissions\":3,\"IsOrganizer\":1,\"Color\":null,\"Notifications\":null}}"
+            "{\"Overwrite\":0,\"Event\":{$props$metadata,\"Permissions\":3,\"IsOrganizer\":1,\"Color\":null,\"Notifications\":null}}"
         } else {
-            "{\"ID\":${quoted(id)},\"Event\":{$props,\"Permissions\":1,\"Color\":$color}}"
+            "{\"ID\":${quoted(id)},\"Event\":{$props$metadata,\"Permissions\":1,\"Color\":$color}}"
         }
     }
     let batch=CalendarBatch {}
@@ -448,7 +466,7 @@ fn calendar_mcp(mut a: Account, args: std.json.DocNode) -> str needs { std.sys.C
     let pin = binding(a,true)
     let change = obj("{\"account_identity\":\"$account\",\"calendar_identity\":\"$pin\",\"uid\":${quoted(uid)},\"path\":${quoted(path)},\"expected\":${quoted(expected)},\"content\":${quoted(content)}}")
     if change.is_empty() { return "null" }
-    let result = calendar_commit(mut a,change.root(),true)
+    let result = calendar_commit(mut a,change.root(),true,.None)
     if result==CAL_INVALID || result==CAL_LOST || result==CAL_STALE { return "null" }
     if op=="create_event" || op=="update_event" {
         let saved = obj(result)

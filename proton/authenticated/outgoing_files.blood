@@ -37,10 +37,15 @@ fn prepare_uploads(mut a: Account, args: std.json.DocNode, bytes: u64, auth: str
         let text = event.replace("\r\n","\n").trim()
         if event.len()>100000 || event.contains("\x00") || !text.starts_with("BEGIN:VCALENDAR\n") ||
             !text.ends_with("\nEND:VCALENDAR") { return .None }
+        // Internal delivery only. The public outgoing field allowlist excludes calendar_method.
+        let kind=provider_string(args,"calendar_method")
+        let filename=match kind {
+            "REQUEST"=>"invite.ics", "CANCEL"=>"cancel.ics", ""=>{kind="REPLY"; "reply.ics"}, _=>{return .None},
+        }
         let method = false
         for line in text.split("\n") {
             if std.text.upper(line).starts_with("METHOD:") {
-                if method || line!="METHOD:REPLY" { return .None }
+                if method || line!="METHOD:$kind" { return .None }
                 method = true
             }
         }
@@ -48,7 +53,7 @@ fn prepare_uploads(mut a: Account, args: std.json.DocNode, bytes: u64, auth: str
         let encoded = mail_bridge("","{\"Action\":\"encode\",\"Text\":${quoted(event)}}",150000)
         total += encoded.len()
         if total>5242880 { return .None }
-        let .Some(file) = protect_file(auth,"reply.ics","text/calendar; method=REPLY",encoded) else { return .None }
+        let .Some(file) = protect_file(auth,filename,"text/calendar; method=$kind",encoded) else { return .None }
         out.push(move file)
     }
     if args.get("files") is .Some(files) && !files.is_null() {
