@@ -249,3 +249,60 @@ class AuthenticatedDAV(unittest.TestCase):
         self.assertEqual(self.request(CONTACT)[0], 404)
         _, deleted = self.sync(updated)
         self.assertIn("404", deleted)
+
+    def test_encrypted_contact_cache_requires_fresh_validated_source(self):
+        self.encrypted_records()
+        self.start_owner()
+        self.start_dav()
+        # Exercise both an initial decrypt and the repeated request path.
+        for _ in range(2):
+            status, _, data = self.request(CONTACT)
+            self.assertEqual(status, 200)
+            self.assertIn(b"EMAIL:demo@example.invalid", data)
+        card = self.root / "contact.json"
+        original = card.read_bytes()
+        record = json.loads(original)
+        record["Contact"]["Cards"][0]["Data"] = "invalid"
+        card.write_text(json.dumps(record))
+        self.assertEqual(self.request(CONTACT)[::2], (503, b""))
+        card.write_bytes(original)
+        self.assertEqual(self.request(CONTACT)[0], 200)
+        index = self.root / "contacts.json"
+        listing = json.loads(index.read_bytes())
+        listing["Contacts"] *= 2
+        listing["Total"] = 2
+        index.write_text(json.dumps(listing))
+        self.assertEqual(self.request(CONTACT)[::2], (503, b""))
+        config = self.root / "config.json"
+        policy = json.loads(config.read_bytes())
+        policy["devices"] = []
+        config.write_text(json.dumps(policy))
+        self.assertEqual(self.request(CONTACT)[::2], (401, b""))
+
+    def test_prior_week_series_and_excluded_occurrence(self):
+        self.start_owner()
+        self.start_dav()
+        index = self.root / "events.json"
+        listing = json.loads(index.read_bytes())
+        first = listing["Events"][0]
+        first["StartTime"] -= 7 * 86400
+        first["EndTime"] -= 7 * 86400
+        first["RRule"] = "FREQ=WEEKLY;COUNT=2"
+        index.write_text(json.dumps(listing))
+        path = self.root / "event.json"
+        record = json.loads(path.read_bytes())
+        part = record["Event"]["SharedEvents"][0]
+        part["Data"] = (
+            part["Data"]
+            .replace("20261224", "20261217")
+            .replace("END:VEVENT", "RRULE:FREQ=WEEKLY;COUNT=2\r\nEND:VEVENT")
+        )
+        path.write_text(json.dumps(record))
+        status, _, body = self.request(EVENT)
+        self.assertEqual(status, 200)
+        self.assertIn(b"RRULE:FREQ=WEEKLY;COUNT=2", body)
+        part["Data"] = part["Data"].replace(
+            "END:VEVENT", "EXDATE:20261224T100000Z\r\nEND:VEVENT"
+        )
+        path.write_text(json.dumps(record))
+        self.assertEqual(self.request(EVENT)[0], 404)

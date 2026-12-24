@@ -24,7 +24,10 @@ priv fn read_record(conn: Connection, cfg: Config, card: bool, handle: str) -> O
     if doc.is_empty() || field(doc.root(), "path") != handle || !pin(field(doc.root(), "etag")) {
         return .None
     }
-    let body = field(doc.root(), "content")
+    record_item(field(doc.root(), "content"), card)
+}
+
+priv fn record_item(body: str, card: bool) -> Option<Item> {
     let .Some(meta) = resource(body, card) else { return .None }
     let parent = if card { "/vulti/contacts/" } else { "/vulti/default/" }
     let suffix = if card { "vcf" } else { "ics" }
@@ -33,11 +36,37 @@ priv fn read_record(conn: Connection, cfg: Config, card: bool, handle: str) -> O
         href: move href, parent: move parent, kind: if card { "card" } else { "event" },
         mime: if card { "text/vcard; charset=utf-8" } else { "text/calendar; charset=utf-8" },
         uid: meta.uid.clone(), window: meta.window.clone(), title: meta.title.clone(),
-        etag: "\"${digest(body)}\"", body: move body,
+        etag: "\"${digest(body)}\"", body: body.clone(),
     })
 }
 
+fn snapshot_cards(raw: str, identity: str, mut snapshot: Store) -> bool {
+    let doc = std.json.Doc.parse(raw) ?? return false
+    if doc.is_empty() || field(doc.root(),"account_identity") != identity { return false }
+    let .Some(rows) = doc.root().get("cards") else { return false }
+    if !rows.is_array() || rows.len() > 128 { return false }
+    let size = 0u64
+    let names = Set.new<str>()
+    let it = rows.elems()
+    while it.next(rows) is .Some(row) {
+        let body = row.as_str() ?? return false
+        size += body.len()
+        if size > 1048576 { return false }
+        let .Some(item) = record_item(body,true) else { return false }
+        if !names.insert(item.href.clone()) { return false }
+        snapshot.items.push(move item)
+    }
+    true
+}
+
 priv fn inventory(conn: Connection, cfg: Config, card: bool, mut snapshot: Store) -> bool needs { std.os.Libc } {
+    if card {
+        let args = "{\"address\":${std.json.encode(cfg.address)},\"account_identity\":\"${cfg.account_identity}\"}"
+        let raw = call(conn,"contact_snapshot",args)
+        // Legacy fixture owners return null for an unknown operation.
+        // Transport errors and failed snapshots must never trigger a retry.
+        if raw != "null" { return snapshot_cards(raw,cfg.account_identity,mut snapshot) }
+    }
     if !pinned(conn, cfg, card) { return false }
     let handles: Vec<str> = []
     let key = if card { "contact_id" } else { "event_id" }
@@ -70,6 +99,7 @@ priv fn inventory(conn: Connection, cfg: Config, card: bool, mut snapshot: Store
     let names = Set.new<str>()
     for handle in handles {
         let .Some(item) = read_record(conn, cfg, card, handle) else { return false }
+        if !card && !overlaps(Window { start: cfg.start.clone(), end: cfg.end.clone() },item.window) { continue }
         size += item.body.len()
         if size > 1048576 || !names.insert(item.href.clone()) { return false }
         snapshot.items.push(move item)

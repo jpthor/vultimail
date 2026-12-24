@@ -31,6 +31,10 @@ fn resource(body: str, card: bool) -> Option<Metadata> {
     let closed = false
     let event = false
     let ended = false
+    let rule = ""
+    let end_date = false
+    let exclusions: Vec<str> = []
+    let exclusion_dates = false
     for line in lines {
         if closed && line == "" { continue }
         if closed || line == "" { return .None }
@@ -59,13 +63,34 @@ fn resource(body: str, card: bool) -> Option<Metadata> {
             result.uid = value.clone()
         } else if (card && key == "FN") || (event && key == "SUMMARY") {
             if result.title.is_empty() { result.title = value.clone() }
-        } else if event && key == "DTSTART" {
-            if result.window.start != "" || !utc_stamp(value) || fields[0].contains(";") { return .None }
-            result.window.start = value.clone()
-        } else if event && key == "DTEND" {
-            if result.window.end != "" || !utc_stamp(value) || fields[0].contains(";") { return .None }
-            result.window.end = value.clone()
-        } else if event && (key == "RRULE" || key == "RDATE" || key == "DURATION" || key == "RECURRENCE-ID") {
+        } else if event && (key == "DTSTART" || key == "DTEND" || key == "EXDATE") {
+            let field_name = std.text.upper(fields[0])
+            let date = field_name == "$key;VALUE=DATE"
+            if !date && field_name != key && field_name != "$key;VALUE=DATE-TIME" { return .None }
+            if key == "EXDATE" {
+                if !exclusions.is_empty() && date != exclusion_dates { return .None }
+                exclusion_dates = date
+                for ex in value.split(",") {
+                    if exclusions.len() >= 128 { return .None }
+                    exclusions.push(ex.clone())
+                }
+                continue
+            }
+            let stamp = event_stamp(value,date)
+            if stamp.is_empty() { return .None }
+            if key == "DTSTART" {
+                if result.window.start != "" { return .None }
+                result.window.start = move stamp
+                result.window.all_day = date
+            } else {
+                if result.window.end != "" { return .None }
+                result.window.end = move stamp
+                end_date = date
+            }
+        } else if event && key == "RRULE" {
+            if !rule.is_empty() || value.is_empty() || fields[0].contains(";") { return .None }
+            rule = std.text.upper(value)
+        } else if event && (key == "RDATE" || key == "DURATION" || key == "RECURRENCE-ID" || key == "EXRULE") {
             return .None
         } else if !card && (key == "METHOD" || key == "ATTENDEE" || key == "ORGANIZER") {
             // Scheduling is not implemented by this isolated store.
@@ -75,5 +100,13 @@ fn resource(body: str, card: bool) -> Option<Metadata> {
     if !closed || !version || result.uid.is_empty() || (card && result.title.trim().is_empty()) ||
         (!card && (!ended || result.window.start == "" ||
             (result.window.end != "" && result.window.end <= result.window.start))) { return .None }
+    let date = result.window.all_day
+    if result.window.end != "" && end_date != date { return .None }
+    if !rule.is_empty() && !recurrence(mut result.window,rule,date) { return .None }
+    for ex in exclusions {
+        if rule.is_empty() || exclusion_dates != date { return .None }
+        let at = seconds(event_stamp(ex,date)) ?? return .None
+        result.window.except.push(at)
+    }
     .Some(move result)
 }

@@ -11,7 +11,7 @@ fn fixture_dir(dir: str) -> bool {
     true
 }
 
-priv fn frame(path: str, uid: u32, request: str, deadline: u64) -> str needs { std.os.Libc } fails { std.os.Errno } {
+priv fn frame(path: str, uid: u32, request: str, deadline: u64, cap: u64) -> str needs { std.os.Libc } fails { std.os.Errno } {
     if std.perf.now_ns() >= deadline { return "" }
     let fd = std.os.unix_connect_nonblocking(path)?
     defer std.os.close(move fd)?
@@ -25,10 +25,10 @@ priv fn frame(path: str, uid: u32, request: str, deadline: u64) -> str needs { s
         pos += sent
     }
     let rx = std.bytes.Bytes.new()
-    while rx.len() < 524288 {
+    while rx.len() < cap {
         if !ready(fd, 1, deadline) { return "" }
         let start = rx.len()
-        if rx.read_from_fd_upto(fd, std.num.min(65536, 524288 - start))? == 0 { return "" }
+        if rx.read_from_fd_upto(fd, std.num.min(65536, cap - start))? == 0 { return "" }
         let end = std.bytes.find_byte(rx, start, rx.len(), '\n')
         if end == rx.len() { continue }
         if end + 1 != rx.len() { return "" }
@@ -42,7 +42,9 @@ struct Connection { path: str, uid: u32, key: str, deadline: u64 }
 fn call(conn: Connection, op: str, args: str) -> str needs { std.os.Libc } {
     let key = std.json.encode(conn.key)
     let line = "[$key,\"$op\",$args]\n"
-    frame(conn.path, conn.uid, line, conn.deadline) ?? ""
+    // A snapshot can contain 1 MiB of vCards plus JSON escaping.
+    let cap = if op == "contact_snapshot" { 8388608u64 } else { 524288u64 }
+    frame(conn.path, conn.uid, line, conn.deadline, cap) ?? ""
 }
 
 fn field(obj: std.json.DocNode, key: str) -> str {

@@ -75,14 +75,26 @@ settings requires a restart. See the synthetic configuration in
 [the HTTP tests](../tests/test_dav_blood.py) for a complete example.
 
 Each authorized collection request refreshes only its own collection.
-The gateway checks the peer UID before sending a token, validates owner
-pins before and after reading and checks the device configuration again
-before returning records. It bounds the complete scan to 30 seconds, 128
+The gateway checks the peer UID before sending a token and checks the
+device configuration again before returning records. The authenticated
+owner accepts an expected account pin and address and returns the contact
+snapshot with its pin in one socket round trip. Calendar scans and older
+fixture owners use separate pin checks before and after the scan.
+The gateway bounds a complete scan to 30 seconds, 128
 records and 1 MiB of bodies per collection. Unsupported or incomplete scans
 fail with 503. Failed scans never serve old data. Device-visible names
 derive from UID hashes. Sync keeps hashed names and representation tags in
-memory with 32 recent changes per collection. Bodies are request-local.
+memory with 32 recent changes per collection. Gateway bodies are request-local.
 Restarting requires a fresh sync. Configured mode denies all writes.
+
+The native owner fetches the contact list and each source record on every
+snapshot. To avoid repeat decryption, it keeps the previous complete set
+of rendered vCards in memory, keyed by ID and the hash of the full wire
+response. Reuse ends after five seconds even under continuous requests.
+The next successful snapshot replaces the set. Rebinding the account
+clears it. Data can remain allocated during idle periods. Missing,
+invalid or changed source records cannot fall back to an old vCard.
+This saves decryption and IPC work while preserving remote HTTP reads.
 
 ## Optional Linux staging templates
 
@@ -160,7 +172,13 @@ The server handles requests serially with five-second HTTP read and write deadli
 128 resources across both collections and 1 MiB per collection. The
 parser accepts a subset of HTTP, XML, vCard and iCalendar. It rejects
 chunked requests, DTDs, XML entities, scheduling and nested calendar
-components. Calendar writes require one nonrecurring UTC event. REPORT
+components. Calendar resources support a single UTC or all-day event.
+Fixed daily and weekly recurrence supports INTERVAL, COUNT or inclusive
+UNTIL and up to 128 matching-type EXDATE values in the calendar body.
+Time-range queries test occurrences and return the original series.
+For series that begin before the configured window the remote listing
+must include RRule. Overrides, BYDAY, monthly and yearly rules, RDATE
+and local time zones remain unsupported. REPORT
 supports explicit property lists, unfiltered address book queries,
 calendar queries for the full calendar or VEVENT with an optional UTC
 range, and up to 64 direct-child multiget hrefs. Unsupported predicates
@@ -169,7 +187,7 @@ and addressbook capability claims.
 
 Production work remains for device provisioning, TLS, concurrency,
 throttling, durable sync indexes, remote write-through, full DAV semantics,
-time zones, recurrence, broader filtering and phone interoperability. Live
+time zones, complex recurrence, broader filtering and phone interoperability. Live
 account validation is outstanding. Keep the server on loopback and out of
 production packaging until these gaps are addressed.
 

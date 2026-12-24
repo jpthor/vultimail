@@ -155,3 +155,54 @@ test "configured refresh keeps only hashed href and tag with bounded deltas" {
     let .Some(since) = sync_since(empty, empty.items[2], token) else { assert false; return }
     assert removed(empty, parent, since).len() == 1
 }
+
+test "batch contact replies require a pinned complete set of unique vCards" {
+    let raw = "BEGIN:VCARD\r\nVERSION:4.0\r\nUID:c1\r\nFN:Name\r\nEND:VCARD\r\n"
+    let encoded = std.json.encode(raw)
+    let prefix = "{\"account_identity\":\"expected\",\"cards\":["
+    let store = empty_store(1)
+    assert snapshot_cards("$prefix$encoded]}","expected",mut store)
+    assert store.items.len() == 5 && store.items[4].body == raw
+    assert !snapshot_cards("$prefix$encoded]}","different",mut store)
+    assert !snapshot_cards("$prefix$encoded,$encoded]}","expected",mut store)
+    assert !snapshot_cards("$prefix$encoded,null]}","expected",mut store)
+    assert !snapshot_cards("{}","expected",mut store)
+}
+
+priv fn series(fields: str) -> Option<Metadata> {
+    let event = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:x\r\n$fields\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+    resource(event,false)
+}
+
+test "UTC all-day and weekly events preserve exclusive boundaries and cancellations" {
+    let .Some(day) = series("DTSTART;VALUE=DATE:20240229") else { assert false; return }
+    assert overlaps(Window { start: "20240229T235959Z" },day.window)
+    assert !overlaps(Window { start: "20240301T000000Z" },day.window)
+    let start = "DTSTART:20240222T100000Z\r\nDTEND:20240222T110000Z"
+    let .Some(meta) = series("$start\r\nRRULE:FREQ=WEEKLY;COUNT=3\r\nEXDATE:20240229T100000Z") else { assert false; return }
+    assert !overlaps(Window { start: "20240222T110000Z", end: "20240307T100000Z" },meta.window)
+    assert overlaps(Window { start: "20240229T100000Z", end: "20240307T100001Z" },meta.window)
+    assert !overlaps(Window { start: "20240307T110000Z" },meta.window)
+    let .Some(limit) = series("$start\r\nRRULE:FREQ=DAILY;INTERVAL=7;UNTIL=20240229T100000Z") else { assert false; return }
+    assert overlaps(Window { start: "20240229T105959Z" },limit.window)
+    assert !overlaps(Window { start: "20240229T110000Z" },limit.window)
+    for rule in ["FREQ=DAILY;COUNT=0","FREQ=WEEKLY;INTERVAL=0","FREQ=WEEKLY;BYDAY=MO","FREQ=DAILY;FREQ=DAILY",
+        "FREQ=DAILY;COUNT=1;UNTIL=20240229T100000Z", "FREQ=MONTHLY"] {
+        assert series("$start\r\nRRULE:$rule").is_none()
+    }
+    assert series("$start\r\nEXDATE:20240229T100000Z").is_none()
+    assert series("DTSTART;VALUE=DATE:20240229\r\nDTEND:20240301T000000Z").is_none()
+}
+
+test "direct recurrence lookup agrees with explicit instance membership" (seed: u64) {
+    let tape = std.tape.fresh(seed)
+    let interval = tape.pick(4) + 1
+    let count = tape.pick(10) + 1
+    let date = tape.pick(28) + 1
+    let day = if date < 10 { "0$date" } else { "$date" }
+    let .Some(meta) = series("DTSTART:20240201T100000Z\r\nRRULE:FREQ=DAILY;INTERVAL=$interval;COUNT=$count") else { assert false; return }
+    let range = Window { start: "202402${day}T100000Z", end: "202402${day}T100001Z" }
+    let found = false
+    for n in 0..count { if 1 + n * interval == date { found = true } }
+    assert overlaps(range,meta.window) == found
+}
