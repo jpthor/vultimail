@@ -1,0 +1,106 @@
+namespace vminstall
+
+// Publish only complete files. link(2) fails if the final name already exists.
+fn create_private(path:str, data:str) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+    let temp="$path.pending"
+    let fd=std.os.open(temp,std.os.O_CREAT | std.os.O_EXCL | std.os.O_WRONLY | std.os.O_CLOEXEC,0o600)?
+    defer std.os.unlink_quiet(temp)
+    defer std.os.close(move fd)?
+    let bytes=std.bytes.of_str(data)
+    std.os.write_all(fd,bytes)?
+    std.os.sync(fd)?
+    std.os.link(temp,path)?
+    true
+}
+
+fn root_file(path:str) -> str needs { std.os.Libc } fails { std.os.Errno } {
+    let fd=std.os.open(path,std.os.O_RDONLY | std.os.O_CLOEXEC | std.os.o_nofollow() | std.os.O_NONBLOCK,0)?
+    defer std.os.close(move fd)?
+    let st=fd.fstat()?
+    if std.sys.stat_uid(st)!=0 || std.sys.stat_mode(st)!=0o100600 || std.sys.stat_nlink(st)!=1 ||
+       std.sys.stat_size(st)<=0 || std.sys.stat_size(st)>65536 { return "" }
+    let buf=std.bytes.Bytes.new()
+    while buf.len()<=65536 {
+        if buf.read_from_fd_upto(fd,65537-buf.len())?==0 { break }
+    }
+    if buf.len()!=std.sys.stat_size(st).to_u64() { return "" }
+    buf.to_str() ?? ""
+}
+
+fn legacy_scope() -> Scope needs { std.os.Libc } fails { std.os.Errno } {
+    let st=std.os.lstat("/etc/vultimail")?
+    if std.sys.stat_uid(st)!=0 || std.sys.stat_mode(st)!=0o040700 { return Scope {} }
+    parse_scope(root_file("/etc/vultimail/config.json")?)
+}
+
+fn legacy_host(bot:str,uid:str) -> bool needs { std.os.Libc, std.sys.Process } fails { std.os.Errno } {
+    let old=legacy_scope()?
+    if !old.ok || std.json.encode(old.uid)!=uid { return false }
+    let groups=output(["/usr/bin/id","-Gn",bot.clone()]) ?? return false
+    if !groups.split(" ").contains("vultimail-clients") { return false }
+    let dir=std.os.lstat("/var/lib/vultimail-protonlite")?
+    if std.sys.stat_mode(dir)!=0o040711 || std.json.encode(std.sys.stat_uid(dir))!=uid { return false }
+    for unit in ["vultimail.socket","vultimail@.service"] {
+        if !std.os.exists("/etc/systemd/system/$unit")? { return false }
+    }
+    output(["/usr/bin/cmp","-s","vultimail-mcp","/usr/local/bin/vultimail-mcp"]).is_some()
+}
+
+fn narrower(old:Scope, next:Scope) -> bool {
+    if !old.ok || !next.ok || next.uid!=old.uid || next.token==old.token ||
+       next.sl_token!="" || next.grants.contains("acl") { return false }
+    for g in next.grants { if !old.grants.contains(g) {return false} }
+    for s in next.services { if !old.services.contains(s) {return false} }
+    for s in next.senders { if !old.senders.contains(s) {return false} }
+    for f in next.folders { if !old.folders.contains(f) {return false} }
+    true
+}
+
+// Never export old IPC tokens, SimpleLogin settings or private owner data.
+fn redacted(old:Scope) -> str {
+    if !old.ok {return ""}
+    let zero=std.text.repeat("0",64)
+    "{\"backend\":\"protonlite\",\"protonlite\":{\"uid\":${old.uid},\"token\":\"$zero\",\"grants\":${std.json.encode(old.grants)},\"services\":${std.json.encode(old.services)},\"folders\":${std.json.encode(old.folders)},\"senders\":${std.json.encode(old.senders)}}}"
+}
+
+fn admin(op:str) -> bool needs { std.sys.Stdio, std.os.Libc } fails { std.os.Errno, std.sys.IoError } {
+    let marker=root_file("/opt/vultimail-native/installation")?
+    let parts=marker.split(" ")
+    if parts.len()!=2 { return false }
+    let name=parts[1]
+    let migration=name=="vultimail-native"
+    if !migration && name!="vultimail" {return false}
+    let old=if migration {legacy_scope()?} else {Scope {}}
+    if migration && (!old.ok || std.json.encode(old.uid)!=parts[0]) {return false}
+    if op=="--export-policy" {
+        if !migration {return false}
+        std.sys.Stdio.write_out(redacted(old))?
+        return true
+    }
+    let dir=std.os.lstat("/etc/$name")?
+    if std.sys.stat_uid(dir)!=0 || std.sys.stat_mode(dir)!=0o040700 {return false}
+    let input=std.bytes.Bytes.new()
+    while input.len()<=65536 && std.sys.Stdio.read_in_max(mut input,65537-input.len())?>0 {}
+    if input.len()>65536 {return false}
+    let data=input.to_str() ?? return false
+    let next=parse_scope(data)
+    if !next.ok || std.json.encode(next.uid)!=parts[0] || next.token==std.text.repeat("0",64) ||
+       next.sl_token!="" || (migration && !narrower(old,next)) {return false}
+    create_private("/etc/$name/config.json",data)?
+}
+
+test "migration cannot disclose secrets, reuse tokens or broaden access" {
+    let old=Scope {ok:true,uid:15,token:std.text.repeat("a",64),folders:["INBOX"],grants:["content"],sl_token:"private"}
+    let raw=redacted(old)
+    assert !raw.contains(old.token) && !raw.contains("private")
+    let next=parse_scope(raw.replace(std.text.repeat("0",64),std.text.repeat("b",64)))
+    assert narrower(old,next)
+    next.grants.push("send")
+    assert !narrower(old,next)
+    next.grants=[]
+    next.uid=16
+    assert !narrower(old,next)
+    next.uid=15
+    next.token=old.token.clone()
+    assert !narrower(old,next)
+}
