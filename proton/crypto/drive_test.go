@@ -74,7 +74,7 @@ func TestDriveFixture(t *testing.T) {
 	root, node := key("root")
 	nested, sub := key("nested")
 	leaf, doc := key("file")
-	save("addresses.json", driveJSON(record{"Code": 1000, "Addresses": []record{{"ID": "addr", "Email": email, "Status": 1, "Keys": []record{{"Primary": 1, "Active": 1, "PrivateKey": addr}}}}}))
+	save("addresses.json", driveJSON(record{"Code": 1000, "Addresses": []record{{"ID": "addr", "Email": email, "Status": 1, "Send": 1, "Keys": []record{{"Primary": 1, "Active": 1, "PrivateKey": addr}}}}}))
 	save("protonlite-session."+strings.Repeat("A", 40)+".gpg", driveJSON(record{"version": 1, "uid": "fixture-uid", "username": email, "access_token": "fixture-access", "refresh_token": "fixture-refresh", "salted_key_pass": "pass-address"}))
 	write("/drive/shares", record{"Shares": []record{{"Type": 1, "ShareID": "S"}}})
 	write("/drive/shares/S", record{"ShareID": "S", "LinkID": "R", "AddressID": "addr", "Key": share, "Passphrase": driveWrap(address, []byte("pass-share"), nil)})

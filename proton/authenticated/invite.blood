@@ -1,0 +1,150 @@
+namespace proton
+
+priv fn invite_state(action:str,scope:str) -> str needs {Vault} {
+    vault_call("{\"Op\":\"dav_invite\",\"Session\":{\"Action\":\"$action\",$scope}}",8192)
+}
+
+// A single RFC-style reference is required. A References chain or matching
+// subject is never evidence that this is a direct reply to our invitation.
+priv fn invite_reference(raw:str) -> str {
+    let value=raw.clone()
+    if value.starts_with("<") && value.ends_with(">") {value=value[1..value.len()-1].clone()}
+    let fields=value.split("@")
+    if fields.len()!=2 || fields[0]=="" || fields[1]=="" || fields[0].len()>400 || fields[1].len()>255 {return ""}
+    for c in std.bytes.of_str(value) {
+        if c<=32 || c>=127 || c=='<' || c=='>' {return ""}
+    }
+    value.clone()
+}
+
+priv fn invite_header(headers:std.json.DocNode,name:str) -> Option<str> {
+    if !headers.is_object() {return .None}
+    let it=headers.fields()
+    let result=""
+    while it.next(headers) is .Some(entry) {
+        if std.text.ascii_lower_str(entry.key_str())!=name {continue}
+        if result!="" {return .None}
+        if entry.value.is_array() && entry.value.len()==1 {
+            let .Some(first)=entry.value.at(0) else {return .None}
+            result=(first.as_str() ?? "").trim().clone()
+        } else {result=(entry.value.as_str() ?? "").trim()}
+        if result=="" {return .None}
+    }
+    .Some(move result)
+}
+
+priv fn invite_direct(row:std.json.DocNode,reference:str,issued:u64,now:u64) -> bool {
+    let stamp=unsigned_arg(row,"Time",0)
+    if reference=="" || issued==0 || issued>now || now-issued>=86400 || stamp<issued || stamp>now+60 {return false}
+    let .Some(headers)=row.get("ParsedHeaders") else {return false}
+    if invite_reference(invite_header(headers,"in-reply-to") ?? "")!=reference {return false}
+    let auto=std.text.ascii_lower_str(invite_header(headers,"auto-submitted") ?? return false)
+    if auto!="" && auto!="no" {return false}
+    let precedence=std.text.ascii_lower_str(invite_header(headers,"precedence") ?? return false)
+    if precedence=="bulk" || precedence=="list" || precedence=="junk" || precedence=="auto_reply" {return false}
+    if (invite_header(headers,"return-path") ?? return false)=="<>" {return false}
+    for name in ["list-id","x-autoreply","x-autorespond","x-auto-response-suppress","resent-from","resent-sender","resent-to"] {
+        if invite_header(headers,name)!=.Some("") {return false}
+    }
+    true
+}
+
+priv fn invite_recipient(row:std.json.DocNode,address:str) -> bool {
+    let .Some(to)=row.get("ToList") else {return false}
+    if !to.is_array() || to.len()!=1 {return false}
+    let .Some(first)=to.at(0) else {return false}
+    if row.get("CCList") is .Some(cc) && !cc.is_null() && (!cc.is_array() || cc.len()!=0) {return false}
+    filter_fold(provider_string(first,"Address"))==filter_fold(address)
+}
+
+priv fn invite_verify(mut a:Account,token:str,sender:str,scope:str) -> str needs {Vault,ProtonCurl,std.sys.Random} {
+    let denied=r#"{"verified":false}"#
+    let folder="INBOX"
+    let id=mail_id(a,folder,token,false)
+    if id=="" {
+        if !a.custom_folders || !refresh_labels(mut a) {return "null"}
+        folder="Folders/bot"
+        id=mail_id(a,folder,token,false)
+    }
+    if id=="" {return "null"}
+    let reply=obj(mail_fetch(mut a,folder,id))
+    if reply.is_empty() {return "null"}
+    let address=mail_allowed_sender(a,reply.root(),selected_label(a,folder))
+    if address=="" || !invite_recipient(reply.root(),sender) {return denied}
+    let target="$scope,\"Address\":${quoted(address)}"
+    let data=obj(invite_state("lookup",target))
+    if data.is_empty() || !provider_bool(data.root(),"enabled") {return "null"}
+    let sent=provider_string(data.root(),"sent_id")
+    let issued=unsigned_arg(data.root(),"issued",0)
+    let now=unsigned_arg(data.root(),"now",0)
+    if !valid_message_id(sent) || issued==0 || issued>now || now-issued>=86400 {return denied}
+    let original=obj(fetch(mut a,"/mail/v4/messages/$sent"))
+    if original.is_empty() {return "null"}
+    let .Some(row)=original.root().get("Message") else {return denied}
+    let .Some(from)=row.get("Sender") else {return denied}
+    if provider_string(row,"ID")!=sent || filter_fold(provider_string(from,"Address"))!=filter_fold(sender) ||
+       !invite_recipient(row,address) {return denied}
+    let .Some(headers)=row.get("ParsedHeaders") else {return denied}
+    let reference=invite_reference(invite_header(headers,"message-id") ?? "")
+    if !invite_direct(reply.root(),reference,issued,now) {return denied}
+    let result=invite_state("deliver","$target,\"Sent\":${quoted(sent)},\"Issued\":$issued")
+    let posted=obj(result)
+    if posted.is_empty() || !provider_bool(posted.root(),"verified") {return "null"}
+    move result
+}
+
+fn dav_invite(mut a:Account,op:str,args:std.json.DocNode) -> str needs {Vault,ProtonCurl,std.sys.Random} {
+    let sender=provider_string(args,"sender")
+    if !a.mail || !a.grants.contains("send") || !a.folders.contains("INBOX") || !a.senders.contains(sender) || a.expected=="" {return "null"}
+    let base="\"Owner\":${quoted(a.expected)},\"Sender\":${quoted(sender)}"
+    let cfg=obj(invite_state("settings",base))
+    if cfg.is_empty() {return "null"}
+    if !provider_bool(cfg.root(),"enabled") {
+        if op=="dav_invitation_info" && owner_fields(args,["sender"]) {return r#"{"enabled":false}"#}
+        return "null"
+    }
+    let origin=provider_string(cfg.root(),"origin")
+    let scope="$base,\"Origin\":${quoted(origin)}"
+    let subject="Join family contacts and calendars"
+    let body="You're invited to sync your Proton contacts and calendars with your iPhone or Android phone. Changes you make on your phone appear in Proton and vice versa.\n\n1. Reply to this email to accept the invitation. Any reply within 24 hours counts. To decline, ignore this email.\n\n2. Connect your Proton account so the family sync server can read and update your contacts and the calendars you choose.\n$origin/\n\nYou'll need the family administrator's help to finish setup privately. The site never asks for your Proton password. Never email passwords or codes."
+    let draft="\"sender\":${quoted(sender)},\"subject\":${quoted(subject)},\"body\":${quoted(body)}"
+    if op=="dav_invitation_info" && owner_fields(args,["sender"]) {
+        let key=provider_string(cfg.root(),"public_key")
+        return "{$draft,\"enabled\":true,\"origin\":${quoted(origin)},\"public_key\":${quoted(key)}}"
+    }
+    if op=="verify_dav_reply" && owner_fields(args,["sender","message_id"]) {
+        return invite_verify(mut a,provider_string(args,"message_id"),sender,scope)
+    }
+    if op!="invite_dav_member" || !owner_fields(args,["sender","address"]) {return "null"}
+    let address=provider_string(args,"address")
+    if !address_allowed(address) || address.contains("%") || address.contains("'") || filter_fold(address)==filter_fold(sender) {return "null"}
+    let target="$scope,\"Address\":${quoted(address)}"
+    // Reserve durably first. An uncertain send must not be replayed.
+    let state=obj(invite_state("reserve",target))
+    if state.is_empty() || !provider_bool(state.root(),"enabled") {return "null"}
+    let issued=unsigned_arg(state.root(),"issued",0)
+    if issued==0 {return "null"}
+    let expires=issued+86400
+    if !provider_bool(state.root(),"reserved") {return "{\"sent\":false,\"status\":\"already_invited\",\"expires\":$expires}"}
+    let message=obj("{$draft,\"recipients\":[${quoted(address)}]}")
+    let sent=submit_mail(mut a,message.root(),true,Delivery {},true)
+    if sent=="null" || !valid_message_id(sent) {return "null"}
+    let saved=obj(invite_state("sent","$target,\"Sent\":${quoted(sent)},\"Issued\":$issued"))
+    if saved.is_empty() || !provider_bool(saved.root(),"saved") {return "null"}
+    "{\"sent\":true,\"expires\":$expires}"
+}
+
+@tag("generated")
+test "family receipts require a timely direct non-automated reply" (seed:u64,mut tape:std.Tape) {
+    let stamp=tape.pick(86500)+1000
+    let ref="message-$stamp@example.invalid"
+    let doc=obj("{\"Time\":$stamp,\"ParsedHeaders\":{\"In-Reply-To\":[\"<$ref>\"]}}")
+    assert invite_direct(doc.root(),ref,1000,stamp)==(stamp<87400)
+    assert !invite_direct(doc.root(),ref,stamp+1,stamp+1)
+    assert invite_reference("<$ref> <$ref>")==""
+    assert invite_reference("<$ref")==""
+    for header in ["List-Id","X-AutoReply","Auto-Submitted","Resent-From","in-reply-to","X-Auto-Response-Suppress"] {
+        let bad=obj("{\"Time\":$stamp,\"ParsedHeaders\":{\"In-Reply-To\":\"<$ref>\",\"$header\":\"yes\"}}")
+        assert !invite_direct(bad.root(),ref,stamp,stamp)
+    }
+}
