@@ -24,10 +24,14 @@ fn private_config(dir: str) -> str needs { std.os.Libc } fails { std.os.Errno } 
     buf.to_str() ?? ""
 }
 
+struct Device { authorization_sha256: str, scope: str, calendar_identities:Vec<str> = [] }
+
 @derive(std.Json)
-struct Device { authorization_sha256: str, scope: str }
-@derive(std.Json)
+struct CalendarMount { alias:str, identity:str, title:str, color:str }
+
 struct Config {
+    calendars:Vec<CalendarMount> = [],
+    selected:str = "default",
     socket: str,
     uid: u32,
     token: str,
@@ -53,12 +57,53 @@ priv fn unique_keys(node: std.json.DocNode, count: u64) -> bool {
 
 fn parse_config(raw: str) -> Option<Config> {
     let doc = std.json.Doc.parse(raw) ?? return .None
-    if doc.is_empty() || !unique_keys(doc.root(), 9) { return .None }
-    let .Some(devices) = doc.root().get("devices") else { return .None }
-    if !devices.is_array() || devices.len() > 128 { return .None }
-    let it = devices.elems()
-    while it.next(devices) is .Some(entry) { if !unique_keys(entry, 2) { return .None } }
-    let cfg = std.json.decode<Config>(raw) ?? return .None
+    if doc.is_empty() {return .None}
+    let root=doc.root()
+    let count=if root.get("calendars").is_some() {10u64} else {9u64}
+    if !unique_keys(root,count) {return .None}
+    let .Some(uid)=root.get("uid") else {return .None}
+    let cfg=Config {
+        socket:field(root,"socket"), uid:std.json.decode<u32>(uid.encode()) ?? return .None,
+        token:field(root,"token"), account_identity:field(root,"account_identity"),
+        calendar_identity:field(root,"calendar_identity"), address:field(root,"address"),
+        start:field(root,"start"), end:field(root,"end"), devices:[],
+    }
+    let aliases=Set.new<str>()
+    let pins=Set.new<str>()
+    let _=pins.insert(cfg.calendar_identity.clone())
+    if root.get("calendars") is .Some(mounts) {
+        if !mounts.is_array() || mounts.len()>32 {return .None}
+        let rows=mounts.elems()
+        while rows.next(mounts) is .Some(row) {
+            if !unique_keys(row,4) {return .None}
+            let m=std.json.decode<CalendarMount>(row.encode()) ?? return .None
+            if !valid_mount(m) || !aliases.insert(m.alias.clone()) || m.identity==cfg.account_identity {return .None}
+            if m.alias=="default" {
+                if m.identity!=cfg.calendar_identity {return .None}
+            } else if !pins.insert(m.identity.clone()) {return .None}
+            cfg.calendars.push(move m)
+        }
+    }
+    let .Some(devices)=root.get("devices") else {return .None}
+    if !devices.is_array() || devices.len()>128 {return .None}
+    let it=devices.elems()
+    while it.next(devices) is .Some(entry) {
+        let d=Device {authorization_sha256:field(entry,"authorization_sha256"),scope:field(entry,"scope")}
+        if entry.get("calendar_identities") is .Some(list) {
+            if !unique_keys(entry,3) || !list.is_array() || list.len()==0 || list.len()>33 || d.scope.starts_with("contacts") {return .None}
+            let ids=list.elems()
+            while ids.next(list) is .Some(value) {
+                let id=value.as_str() ?? return .None
+                if !pins.contains(id) || d.calendar_identities.contains(id) {return .None}
+                d.calendar_identities.push(id.clone())
+            }
+        } else {
+            if !unique_keys(entry,2) {return .None}
+            // A pre-existing device never acquires access to a newly mounted calendar.
+            if !d.scope.starts_with("contacts") {d.calendar_identities.push(cfg.calendar_identity.clone())}
+        }
+        cfg.devices.push(move d)
+    }
     if cfg.uid == 0 || cfg.uid == 4294967295 || cfg.token.len() != 64 || !cfg.socket.starts_with("/") ||
         cfg.socket.len() > 100 || cfg.socket.contains("\x00") || !pin(cfg.account_identity) ||
         !pin(cfg.calendar_identity) || cfg.account_identity == cfg.calendar_identity ||
@@ -78,16 +123,37 @@ fn parse_config(raw: str) -> Option<Config> {
 
 fn binding(cfg: Config) -> str {
     let bytes: Vec<str> = [cfg.socket.clone(), "${cfg.uid}", cfg.token.clone(), cfg.account_identity.clone(),
-        cfg.calendar_identity.clone(), cfg.address.clone(), cfg.start.clone(), cfg.end.clone()]
+        cfg.calendar_identity.clone(), cfg.address.clone(), cfg.start.clone(), cfg.end.clone(), std.json.encode(cfg.calendars)]
     digest(std.json.encode(bytes))
 }
 
-fn authorized(devices: Vec<Device>, header: str) -> str {
-    if !header.starts_with("Basic ") || header.len() < 62 || header.len() > 512 { return "" }
+fn authorize_device(devices: Vec<Device>, header: str) -> Option<Device> {
+    if !header.starts_with("Basic ") || header.len() < 62 || header.len() > 512 { return .None }
     let hash = digest(header)
-    let scope = ""
+    let device:Option<Device> = .None
     for d in devices {
-        if std.crypto.ct_eq(hash, d.authorization_sha256) { scope = d.scope.clone() }
+        if std.crypto.ct_eq(hash, d.authorization_sha256) { device = .Some(d.clone()) }
     }
-    scope
+    device
+}
+
+fn authorized(devices: Vec<Device>, header: str) -> str {
+    let .Some(device)=authorize_device(devices,header) else {return ""}
+    device.scope.clone()
+}
+
+fn calendar_alias(name:str) -> bool {
+    if name=="default" {return true}
+    if !name.starts_with("calendar-") || name.len()<10 || name.len()>20 || name.byte(9)=='0' {return false}
+    for i in 9..name.len() {if !std.text.is_ascii_digit(name.byte(i)) {return false}}
+    true
+}
+
+fn valid_mount(m:CalendarMount) -> bool {
+    if !calendar_alias(m.alias) || !pin(m.identity) || m.title.trim()=="" || m.title.len()>256 || m.color.len()!=6 {return false}
+    for b in std.bytes.of_str(m.title) {if b<32 || b==127 {return false}}
+    for b in std.bytes.of_str(m.color) {
+        if !(std.text.is_ascii_digit(b) || (b>='A' && b<='F') || (b>='a' && b<='f')) {return false}
+    }
+    true
 }

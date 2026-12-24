@@ -13,7 +13,7 @@ pub fn main() -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Stdio } {
         }
         let raw = private_config(dir) ?? return 3
         let .Some(cfg) = parse_config(raw) else { return 3 }
-        let index = empty_store(std.perf.now_ns())
+        let index = mounted_store(cfg,std.perf.now_ns())
         index.config_dir = move dir
         index.binding_id = binding(cfg)
         return run(mut index, port) ?? 1

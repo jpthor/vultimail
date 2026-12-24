@@ -13,7 +13,7 @@ priv fn pinned(conn: Connection, cfg: Config, card: bool) -> bool needs { std.os
         return match_field.as_bool() ?? false
     }
     let .Some(ids) = doc.root().get("identities") else { return false }
-    field(ids, "default") == cfg.calendar_identity
+    field(ids, cfg.selected) == cfg.calendar_identity
 }
 
 priv fn read_record(conn: Connection, cfg: Config, card: bool, handle: str) -> Option<Item> needs { std.os.Libc } {
@@ -26,6 +26,10 @@ priv fn read_record(conn: Connection, cfg: Config, card: bool, handle: str) -> O
     }
     let .Some(item) = record_item(field(doc.root(), "content"), card) else { return .None }
     item.owner_handle = handle.clone()
+    if !card {
+        item.parent="/vulti/${cfg.selected}/"
+        item.href="${item.parent}${digest(item.uid)}.ics"
+    }
     .Some(move item)
 }
 
@@ -77,7 +81,7 @@ priv fn inventory(conn: Connection, cfg: Config, card: bool, mut snapshot: Store
         let raw = if card { call(conn, "contacts", r#"{"records":true,"page":0}"#) }
             else {
                 bound(conn, cfg.calendar_identity, "calendar",
-                    "{\"calendar\":\"default\",\"start\":\"${cfg.start}\",\"end\":\"${cfg.end}\",\"limit\":50,\"offset\":$offset}")
+                    "{\"calendar\":${std.json.encode(cfg.selected)},\"start\":\"${cfg.start}\",\"end\":\"${cfg.end}\",\"limit\":50,\"offset\":$offset}")
             }
         let doc = std.json.Doc.parse(raw) ?? return false
         if doc.is_empty() { return false }
@@ -147,7 +151,7 @@ fn commit_index(mut index: Store, mut snapshot: Store, parent: str) {
     }
     let version = index.items[ci].revision
     snapshot.items[si].revision = version
-    snapshot.items[si].token = sync_token(index.epoch, index.items[ci].kind, version)
+    snapshot.items[si].token = sync_token(index.epoch, token_stream(index.items[ci]), version)
     snapshot.journal = index.journal.clone()
 }
 
@@ -165,7 +169,8 @@ fn gateway(mut index: Store, request: Request, body: str) -> str needs { std.os.
     let raw = private_config(index.config_dir) ?? return unavailable
     let .Some(cfg) = parse_config(raw) else { return unavailable }
     let req = request
-    let scope = authorized(cfg.devices, req.authorization)
+    let .Some(device) = authorize_device(cfg.devices,req.authorization) else { return challenge() }
+    let scope=device.scope
     let event_write = scope == "calendar-write" || scope == "calendar-delete"
     req.writable = event_write || scope == "contacts-write" || scope == "contacts-delete"
     req.deletable = scope == "contacts-delete" || scope == "calendar-delete"
@@ -176,9 +181,12 @@ fn gateway(mut index: Store, request: Request, body: str) -> str needs { std.os.
     if !writing && !can_read(req.access, req.path, req.method, same) {
         return error_reply("403 Forbidden")
     }
-    let snapshot = empty_store(index.epoch)
+    let snapshot = mounted_store(cfg,index.epoch)
+    restrict_store(mut snapshot,device)
+    let alias=calendar_path_alias(req.path)
+    if alias!="" && !select_calendar(mut cfg,snapshot,alias) { return error_reply("403 Forbidden") }
     let card = req.path.starts_with("/vulti/contacts/")
-    if card || req.path.starts_with("/vulti/default/") {
+    if card || alias!="" {
         let deadline = std.perf.now_ns() + 30000000000
         let conn = Connection { path: cfg.socket.clone(), uid: cfg.uid, key: cfg.token.clone(), deadline }
         if !inventory(conn, cfg, card, mut snapshot) { return unavailable }
@@ -186,7 +194,7 @@ fn gateway(mut index: Store, request: Request, body: str) -> str needs { std.os.
         // configuration during a multi-call inventory.
         let current = private_config(index.config_dir) ?? return unavailable
         if current != raw { return error_reply("403 Forbidden") }
-        let parent = if card { "/vulti/contacts/" } else { "/vulti/default/" }
+        let parent = if card { "/vulti/contacts/" } else { "/vulti/$alias/" }
         commit_index(mut index, mut snapshot, parent)
         if writing {
             if event_write { return submit_event(conn,cfg,snapshot,req,body,index.config_dir,raw) }

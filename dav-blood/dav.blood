@@ -5,6 +5,8 @@ struct Item {
     parent: str,
     title: str,
     kind: str,
+    color: str = "",
+    identity: str = "",
     mime: str = "",
     etag: str = "",
     body: str = "",
@@ -64,6 +66,8 @@ priv fn property(item: Item, key: str, req: Request) -> str {
             "calendar" => "<D:collection/><C:calendar/>",
             _ => "",
         }
+    } else if key=="I:calendar-color" && item.kind=="calendar" && item.color!="" {
+        value=item.color.clone()
     } else if key == "D:displayname" {
         value = escape_xml(item.title)
     } else if key == "D:current-user-principal" || key == "D:owner" {
@@ -104,7 +108,7 @@ priv fn multistatus_row(item: Item, props: Selection, req: Request) -> str {
         ["D:resourcetype", "D:displayname", "D:current-user-principal", "D:owner",
          "D:current-user-privilege-set", "D:principal-URL", "C:calendar-home-set",
          "A:addressbook-home-set", "C:supported-calendar-component-set",
-         "D:getetag", "D:getcontenttype", "D:getcontentlength", "D:sync-token"]
+         "I:calendar-color", "D:getetag", "D:getcontenttype", "D:getcontentlength", "D:sync-token"]
     }
     let found = ""
     let missing = ""
@@ -155,7 +159,7 @@ priv fn multistatus(req: Request, body: str, store: Store, target: Item) -> str 
             if !child_path(req.path, href) { return error_reply("403 Forbidden") }
         }
     } else if props.operation != "D:propfind" { return error_reply("400 Bad Request") }
-    let xml = r#"<?xml version="1.0" encoding="UTF-8"?><D:multistatus xmlns:D="DAV:" xmlns:A="urn:ietf:params:xml:ns:carddav" xmlns:C="urn:ietf:params:xml:ns:caldav">"#
+    let xml = r#"<?xml version="1.0" encoding="UTF-8"?><D:multistatus xmlns:D="DAV:" xmlns:I="http://apple.com/ns/ical/" xmlns:A="urn:ietf:params:xml:ns:carddav" xmlns:C="urn:ietf:params:xml:ns:caldav">"#
     if props.operation == "D:sync-collection" {
         let .Some(since) = sync_since(store, target, props.token) else {
             return response("403 Forbidden", "Content-Type: application/xml; charset=utf-8\r\n",

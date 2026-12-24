@@ -18,7 +18,7 @@ struct Store {
 }
 
 fn permitted(access: str, path: str) -> bool {
-    if path.starts_with("/vulti/default/") { return access == "all" || access == "calendar" }
+    if calendar_path_alias(path)!="" { return access == "all" || access == "calendar" }
     if path.starts_with("/vulti/contacts/") { return access == "all" || access == "contacts" }
     access == "all" || access == "calendar" || access == "contacts"
 }
@@ -31,7 +31,7 @@ fn sync_since(store: Store, target: Item, token: str) -> Option<u64> {
     if token.is_empty() { return .Some(0) }
     let first = if target.revision > 32 { target.revision - 32 } else { 1u64 }
     for n in first..(target.revision + 1) {
-        if token == sync_token(store.epoch, target.kind, n) { return .Some(n) }
+        if token == sync_token(store.epoch, token_stream(target), n) { return .Some(n) }
     }
     .None
 }

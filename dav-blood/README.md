@@ -51,7 +51,7 @@ performs login nor opens account session files. It runs until stopped and
 announces its loopback port on stdout. A supervised TLS endpoint with
 authentication rate limits is needed before allowing outside clients.
 
-The configuration has exactly these nine fields.
+The configuration has nine required fields and an optional `calendars` array.
 
 | JSON field | Owner-supplied value |
 | --- | --- |
@@ -63,6 +63,30 @@ The configuration has exactly these nine fields.
 | `calendar_identity` | Pinned default calendar fingerprint in the same format |
 | `start`, `end` | Increasing UTC timestamps in YYYYMMDDThhmmssZ form within the owner's supported calendar window, at most 31 days |
 | `devices` | Up to 128 unique records containing `authorization_sha256` and `scope` |
+
+### Multiple calendars
+
+The original nine-field configuration remains valid. To mount additional
+owner-approved calendars, add an optional `calendars` array of at most 32
+entries. Each entry has a canonical alias (`default`, `calendar-1`,
+`calendar-2` and so on), the unique owner-issued calendar identity,
+a display title and a six-digit RGB color. A `default` entry customizes
+the original calendar and must match `calendar_identity`. For example,
+replace the identity placeholder with the verified 64-digit pin.
+
+```json
+{"alias":"calendar-2","identity":"REPLACE_WITH_VERIFIED_PIN","title":"Work","color":"417BC6"}
+```
+
+Add `calendar_identities` to a calendar-enabled device to specify its
+nonempty list of allowed pins. Include the default pin explicitly to
+keep access to it. A device without this field retains only its original
+default calendar access. Contacts-only devices cannot select calendars.
+The gateway filters principal discovery, checks visibility before socket
+access, sends the selected identity for each operation and checks the
+alias-to-identity mapping before and after inventory. Multiget and sync
+tokens never span collections. Changes to device grants take effect on
+the next request. Changing mounts requires a restart.
 
 Each device entry holds the lowercase hexadecimal SHA-256 of the exact
 HTTP Authorization value, including the `Basic ` prefix. Use a unique

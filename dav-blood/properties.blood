@@ -41,6 +41,7 @@ priv fn qualified(name: str, ns: Map<str, str>) -> str {
     if uri == "" { return "" }
     match uri {
         "DAV:" => "D:$local",
+        "http://apple.com/ns/ical/" => "I:$local",
         "urn:ietf:params:xml:ns:caldav" => "C:$local",
         "urn:ietf:params:xml:ns:carddav" => "A:$local",
         _ => "$uri|$local",
