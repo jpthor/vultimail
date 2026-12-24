@@ -164,7 +164,7 @@ The native command also accepts these management flags.
 
 - `--status` reports the local worker lock and device count. `--health`
   returns bounded per-collection counts, phases and timestamps from the
-  current instance. A restart invalidates the old report until the next
+  current instance, including retry timestamps. A restart invalidates the old report until the next
   collection scan. `--report-health MARKER` also checks the supplied
   `X-VultiMail-DAV` instance marker.
 - `--pair LABEL --url HTTPS_ORIGIN` selects QR pairing. Use `--password`
@@ -433,15 +433,16 @@ The Blood verification model covers all six combinations of client grant,
 resource existence and current tag reachable through 42 transitions. A
 negative control must detect a stale update. Another model covers all 32
 combinations of device grant, presented credential, account binding, scope
-and request method through 160 transitions. Two generated tests exercise
-multiget path isolation and stale deletes after resource recreation.
+and request method through 160 transitions. Generated tests exercise
+multiget path isolation, stale deletes after resource recreation,
+recurrence selectors, device grants and browser form validation.
 
 ## Before and after
 
 | Path | Legacy gateway | Blood gateway |
 | --- | --- | --- |
 | HTTP | Waitress and Radicale | Loopback TCP, one request per connection |
-| Identity | Enrolled devices and per-device grants | Reloadable device grants or six synthetic scopes |
+| Identity | Enrolled devices and per-device grants | Reloadable per-device grants, one-use DAVx⁵ tickets, browser approvals and isolated tenants |
 | Discovery | DAV principal and collections | OPTIONS, redirects, PROPFIND at depth 0 and 1 |
 | Read | Proton-backed records | GET, HEAD and conditional GET via authenticated owner or synthetic store |
 | Reports | Calendar and address book reports | Scoped queries, UTC event ranges and multiget for both collections |
@@ -457,23 +458,30 @@ Old, foreign or invalid tokens require an initial sync.
 
 ## Limits
 
-The server handles requests serially with five-second HTTP read and write deadlines, a
-16 KiB header limit and a 64 KiB body limit. The synthetic store accepts up to
+The configured server has four workers on one loopback socket and allows up to three
+independent collection scans. The standalone server also enforces the lower
+limit when `max_parallel` is below three. An overlapping scan for the same
+account and collection or reaching the scan limit returns 503 with `Retry-After`.
+The HTTP read and write deadlines are five seconds each. Headers are
+limited to 16 KiB and request bodies to 64 KiB. The synthetic store accepts up to
 128 resources across both collections and 1 MiB per collection. The
 parser accepts a subset of HTTP, XML, vCard and iCalendar. It rejects
 chunked requests, DTDs, XML entities, scheduling and nested calendar
 components. Calendar resources support a UTC master with detached UTC
 overrides, local-zone masters and all-day events.
 Daily, weekly, monthly and yearly rules support INTERVAL, COUNT or
-inclusive UNTIL, and up to 128 matching-type EXDATE values. Weekly BYDAY
-uses a Monday week start and must include DTSTART. Monthly and yearly
-rules follow the day of DTSTART, skipping months without that date.
+inclusive UNTIL, and up to 128 matching-type EXDATE values. Daily and weekly
+BYDAY lists must include the start weekday. Weekly rules honor WKST,
+which defaults to Monday. Monthly and yearly rules support BYMONTH,
+BYMONTHDAY, weekday lists, ordinal weekdays and bounded BYSETPOS.
+Yearly ordinal weekdays require BYMONTH. Yearly BYSETPOS requires a
+single selected month. A month without the selected day is skipped.
 Time-range queries test occurrences and return the original series by
 default. For supported local times, the server resolves each occurrence
 through the host's IANA time zone database.
 For series that begin before the configured window the remote listing
-must include RRule. Range overrides, other BY filters, non-default week starts
-and RDATE remain unsupported.
+must include RRule. Range overrides, unsupported BY filters and RDATE
+remain unavailable.
 
 PROPFIND supports named properties, `propname`, `allprop` and `include`.
 Unscanned collections report unavailable change tokens in a 503 property
@@ -484,14 +492,13 @@ the stored vCard version. For recurring calendars, [CalDAV expansion](https://ww
 uses a bounded UTC window, applies exceptions and detached instances, and
 preserves the original resource ETag. The limits are 4,096 ordinary
 occurrences and 8 MiB of expanded data per resource. Unsupported predicates
-and cross-collection hrefs fail. OPTIONS omits full calendar-access
-and addressbook capability claims.
+and cross-collection hrefs fail. OPTIONS advertises `calendar-access`
+and `addressbook` according to the authorized collections.
 
-Production work remains for automated device provisioning, TLS, concurrency,
-full DAV semantics,
-additional time zone formats, complex recurrence, broader filtering and phone interoperability. Live
-account validation is outstanding. Keep the server on loopback and out of
-production packaging until these gaps are addressed.
+Production use still requires a supervised TLS endpoint and validation
+with target phones and live accounts. Synthetic checks cannot establish
+provider interoperability or full DAV conformance. Keep the gateway on
+loopback.
 
 ## Authenticated backend regression suite
 

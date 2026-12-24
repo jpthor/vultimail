@@ -56,7 +56,7 @@ fn local_health(raw:str) -> str {
         let phase=field(row.value,"phase")
         if phase!="loading" && phase!="ready" && phase!="retrying" && phase!="quarantine" {return ""}
         let fields:Vec<str>=["\"phase\":\"$phase\""]
-        for name in ["records","scan","report","write","blocked","groups","failed"] {
+        for name in ["records","scan","report","write","retry","blocked","groups","failed"] {
             let .Some(value)=row.value.get(name) else {return ""}
             let n=value.as_u64() ?? return ""
             fields.push("\"$name\":$n")
