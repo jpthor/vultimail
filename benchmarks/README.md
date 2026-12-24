@@ -1,4 +1,10 @@
-# Historical benchmarks
+# Linux benchmarks
+
+The [latest audit](AUDIT.md) compares the unified Linux ARM64 release with
+the previous native package and the archived Python implementation. It
+includes the raw measurements and a separate cache diagnostic.
+
+## Earlier reports
 
 These results belong to earlier builds. The reference comparison scripts,
 environments and reproduction commands in the reports are preserved at
