@@ -89,7 +89,32 @@ fn without_guests(raw:str,plan:InvitePlan,existing:bool) -> Option<str> {
     if existing {
         for email in plan.removed {if !guests.contains(filter_fold(email)) {return .None}}
     }
+    // Older VEVENTs can lack DTSTAMP. This placeholder participates only
+    // in comparisons. New scheduling data always gets a fresh timestamp.
+    if !card.contains("\r\nDTSTAMP:") {
+        card=card.replace("BEGIN:VEVENT\r\n","BEGIN:VEVENT\r\nDTSTAMP:20000101T000000Z\r\n")
+    }
     .Some(move card)
+}
+
+fn invite_timing_matches(raw:str,old:CalParts,p:InvitePlan) -> bool needs {std.os.Libc} {
+    if raw==old.timing {return true}
+    // The legacy client included an organizer CN and different line
+    // ordering. Compare a canonical projection of the signed timing part.
+    // The cryptographic bridge still verifies the original bytes.
+    let flat=raw.replace("\r\n","\n").replace("\n ","").replace("\n\t","")
+    for line in flat.split("\n") {
+        let key=line.split(":")[0].split(";")[0]
+        if key!="" && key!="BEGIN" && key!="END" && key!="VERSION" && key!="PRODID" && key!="UID" &&
+            key!="DTSTAMP" && key!="DTSTART" && key!="DTEND" && key!="RRULE" && key!="SEQUENCE" &&
+            key!="ORGANIZER" {return false}
+    }
+    let copy=p.clone()
+    copy.removed=[]
+    let text=without_guests(raw,copy,true) ?? return false
+    let check=text.replace("END:VEVENT\r\n","SUMMARY:check\r\nEND:VEVENT\r\n")
+    let parsed=master_parts(check,p.uid,p.sender,true,0) ?? return false
+    parsed.timing==old.timing
 }
 
 priv fn split_invite_fields(fields:std.json.DocNode) -> Option<str> {
@@ -133,7 +158,7 @@ priv fn cancel_ics(p:InvitePlan,old:CalParts,seq:u64,stamp:str) -> str {
 
 priv fn prepare_invitation(mut a:Account,mut p:InvitePlan,fields:std.json.DocNode)
         -> bool needs {std.os.Libc,std.sys.Clock,Vault,ProtonCurl,std.sys.Random} {
-    if p.sender!=a.address || !a.senders.contains(p.sender) || !a.worker_calendar || !a.mail ||
+    if !a.senders.contains(p.sender) || !a.worker_calendar || !a.mail ||
         !a.grants.contains("send") || a.calendar=="" || a.failed || signing_identity(a,p.sender).is_none() {return false}
     let op=p.action
     let raw=split_invite_fields(fields) ?? return false
@@ -199,7 +224,15 @@ priv fn prepare_invitation(mut a:Account,mut p:InvitePlan,fields:std.json.DocNod
         }
     }
     if !checked_uid(p.uid) {return false}
+    if !deleting {
+        let prior=invite_value(p.content,"DTSTAMP")
+        if !utc_stamp(prior) {return false}
+        p.content=p.content.replace("\r\nDTSTAMP:$prior\r\n","\r\nDTSTAMP:${invite_stamp()}\r\n")
+    }
     let parts=master_parts(p.content,p.uid,p.sender,false,seq) ?? return false
+    let first=seconds(parts.window.start) ?? return false
+    let last=seconds(parts.window.end) ?? return false
+    if last<=first || last-first>2678400 {return false}
     if p.path!="" && (parts.rule!=oldrule || (oldrule!="" && (parts.timezone!=oldzone || parts.window.start!=lo || parts.window.end!=hi))) {return false}
     let loc=invite_value(parts.details,"LOCATION")
     let description=invite_value(parts.details,"DESCRIPTION")

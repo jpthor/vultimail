@@ -109,7 +109,7 @@ func calwrite(data string) []byte {
 		}
 		defer key.Clear()
 		for i, part := range append(input.Previous, input.PreviousAttendees...) {
-			if part.Type != min(3, i+2) || part.Data == "" || part.Signature == "" {
+			if (part.Type != min(3, i+2) && !(i == 2 && part.Type == 2)) || part.Data == "" || part.Signature == "" {
 				return nil
 			}
 			sig, err := pgp.NewPGPSignatureFromArmored(part.Signature)
@@ -117,7 +117,7 @@ func calwrite(data string) []byte {
 				return nil
 			}
 			var plain *pgp.PlainMessage
-			if i == 0 {
+			if part.Type == 2 {
 				plain = pgp.NewPlainMessage([]byte(part.Data))
 			} else {
 				body, err := base64.StdEncoding.DecodeString(part.Data)

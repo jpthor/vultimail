@@ -262,6 +262,12 @@ fn calendar_commit(mut a: Account, args: std.json.DocNode, worker: bool, invitat
     let original=""
     let guest_record=""
     let guest_fields=""
+    let organizer=a.address.clone()
+    if invitation is .Some(plan) {
+        if !worker || !a.grants.contains("send") || !a.senders.contains(plan.sender) || plan.uid!=uid ||
+            plan.path!=path || plan.snapshot!=expected || plan.content!=content {return CAL_INVALID}
+        organizer=plan.sender.clone()
+    }
     let master=Window {}
     let entries:Vec<str> = []
     if !create {
@@ -286,14 +292,17 @@ fn calendar_commit(mut a: Account, args: std.json.DocNode, worker: bool, invitat
             if !snapshot.children.is_empty() {return CAL_INVALID}
             body=without_guests(body,plan,true) ?? return CAL_INVALID
         }
-        let .Some(old) = master_parts(body,uid,a.address,true,0) else { return CAL_INVALID }
+        let .Some(old) = master_parts(body,uid,organizer,true,0) else { return CAL_INVALID }
         if old.timezone!="UTC" && !snapshot.children.is_empty() {return CAL_INVALID}
         if !series_matches(event,old) { return CAL_INVALID }
         recurring = old.rule!=""
         let .Some(cards) = event.get("SharedEvents") else { return CAL_INVALID }
         if !cards.is_array() || cards.len()!=2 { return CAL_INVALID }
         let .Some(first) = cards.at(0) else { return CAL_INVALID }
-        if provider_string(first,"Data")!=old.timing { return CAL_INVALID }
+        let signed=provider_string(first,"Data")
+        if invitation is .Some(plan) {
+            if !invite_timing_matches(signed,old,plan) {return CAL_INVALID}
+        } else if signed!=old.timing {return CAL_INVALID}
         sequence = old.sequence+1
         if event.get("Color") is .Some(c) && !c.is_null() {
             if !c.is_str() || c.encode().len()>80 { return CAL_INVALID }
@@ -307,7 +316,7 @@ fn calendar_commit(mut a: Account, args: std.json.DocNode, worker: bool, invitat
     if !deleting {
         entries=split_calendar(content) ?? return CAL_INVALID
         if entries.is_empty() {return CAL_INVALID}
-        let .Some(parts) = master_parts(entries[0],uid,a.address,false,sequence) else { return CAL_INVALID }
+        let .Some(parts) = master_parts(entries[0],uid,organizer,false,sequence) else { return CAL_INVALID }
         if parts.timezone!="UTC" && (entries.len()>1 || !snapshot.children.is_empty()) {return CAL_INVALID}
         master=parts.window.clone()
         if recurring && parts.rule=="" { return CAL_INVALID }
@@ -315,7 +324,6 @@ fn calendar_commit(mut a: Account, args: std.json.DocNode, worker: bool, invitat
     }
     let metadata=""
     if invitation is .Some(plan) {
-        if !worker || !a.grants.contains("send") || plan.sender!=a.address || plan.uid!=uid || plan.path!=path || plan.snapshot!=expected || plan.content!=content {return CAL_INVALID}
         if !deleting {
             metadata=attendee_fields(plan,guest_record) ?? return CAL_INVALID
             guest_fields.push(plan.sealed)

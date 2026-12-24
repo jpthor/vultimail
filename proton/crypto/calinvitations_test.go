@@ -8,6 +8,7 @@ import (
 	pgp "github.com/ProtonMail/gopenpgp/v2/crypto"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -93,6 +94,8 @@ func TestCalendarInvitations(t *testing.T) {
 	}
 	event["ID"] = "e1"
 	event["CalendarID"] = "fixture-calendar"
+	response := event["Attendees"].([]any)[0].(record)
+	response["Status"], response["Comment"] = 1, "yes"
 	event["SharedEvents"] = event["SharedEventContent"]
 	event["AttendeesEvents"] = event["AttendeesEventContent"]
 	save("event.json", record{"Code": 1000, "Event": event})
@@ -114,6 +117,10 @@ func TestCalendarInvitations(t *testing.T) {
 		t.Fatalf("unexpected partial delivery status %+v", edited)
 	}
 	changed := read()["Event"].(record)
+	kept := changed["Attendees"].([]any)[0].(record)
+	if kept["Status"] != float64(1) || kept["Comment"] != "yes" || !strings.Contains(changed["SharedEventContent"].([]any)[0].(record)["Data"].(string), "SEQUENCE:1") {
+		t.Fatal("attendee response or event sequence lost")
+	}
 	for _, key := range []string{"SharedEventContent", "AttendeesEventContent", "Attendees"} {
 		event[key] = changed[key]
 	}
@@ -139,5 +146,33 @@ func TestCalendarInvitations(t *testing.T) {
 	deleted := submit("delete_event", remove)
 	if deleted["deleted"] != true || deleted["delivery"] != "submitted" || read()["ID"] != "e1" {
 		t.Fatalf("delete or cancellation failed %+v", deleted)
+	}
+	// The legacy VEVENT builder omitted DTSTAMP. Rebuild from the approved
+	// fields, and never forward extra properties or a hidden audience.
+	const raw = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:original\r\nDTSTART:20261224T100000Z\r\nDTEND:20261224T110000Z\r\nSUMMARY:Private\r\nRRULE:FREQ=WEEKLY;COUNT=4\r\nEND:VEVENT\r\nEND:VCALENDAR"
+	card := record{"sender": sender, "attendees": []string{guest}, "calendar": "default"}
+	for _, extra := range []string{"UID:other", "ATTENDEE:mailto:other@example.invalid", "ORGANIZER:mailto:other@example.invalid", "BEGIN:VALARM", "METHOD:REQUEST", "DTSTART:20261224T120000Z"} {
+		card["icalendar"] = strings.Replace(raw, "END:VEVENT", extra+"\r\nEND:VEVENT", 1)
+		if submit("save_event", card) != nil {
+			t.Fatal("ambiguous event accepted", extra)
+		}
+	}
+	clean()
+	card["icalendar"] = raw
+	card["confirmation"] = submit("save_event", card)["confirmation"]
+	if result := submit("save_event", card); result["delivery"] != "submitted" {
+		t.Fatalf("legacy save failed: %+v", result)
+	}
+	stored := read()["Event"].(record)["SharedEventContent"].([]any)[0].(record)["Data"].(string)
+	if !strings.Contains(stored, "UID:original") || !strings.Contains(stored, "RRULE:FREQ=WEEKLY;COUNT=4") || !strings.Contains(stored, "DTSTAMP:") {
+		t.Fatal("missing signed event fields")
+	}
+	local["confirmation"] = previewLocal["confirmation"]
+	if result := submit("create_event", local); result["delivery"] != "submitted" {
+		t.Fatalf("local create failed: %+v", result)
+	}
+	stored = read()["Event"].(record)["SharedEventContent"].([]any)[0].(record)["Data"].(string)
+	if !strings.Contains(stored, "DTSTART;TZID=America/New_York:20240310T033000") {
+		t.Fatal("recurrence lost wall clock")
 	}
 }
