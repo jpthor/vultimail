@@ -52,7 +52,7 @@ The receiver listens on IPv4 loopback and prints its port. Publish only
 `POST /family/join` through the HTTPS reverse proxy on the invitation
 origin. Preserve the binary body, Content-Type and Content-Length. Limit the
 body to 4096 bytes, rate limit requests and keep proof data out of logs.
-Serve the public instructions at the origin root separately.
+Use the [browser setup gateway](../../dav-blood/README.md#private-browser-approval) or serve instructions at the origin root separately.
 
 `.members.sqlite` stores pending labels. The issuer and receiver retain
 the previous SQLite schemas. Secure any existing databases as mode 0600

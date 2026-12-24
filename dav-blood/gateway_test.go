@@ -5,6 +5,7 @@ import (
 	"bufio"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base32"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -337,4 +338,132 @@ func TestPinnedGateway(t *testing.T) {
 	manage(true, "revoke", "phone")
 	manage(false, "revoke", "phone")
 	call("PROPFIND", "/vulti/", "", 401)
+}
+
+// No provider or real browser. Simulate an owner-side approval file after
+// checking the browser reference against the historical encoding.
+func TestBrowserApproval(t *testing.T) {
+	bin := os.Getenv("VULTIDAV_BLOOD_BIN")
+	if bin == "" {
+		t.Skip("set VULTIDAV_BLOOD_BIN")
+	}
+	if !filepath.IsAbs(bin) || os.Geteuid() == 0 {
+		t.Fatal("isolated non-root DAV fixture required")
+	}
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	dir, err := os.MkdirTemp("/tmp", "dav-browser-")
+	must(err)
+	defer os.RemoveAll(dir)
+	digest := func(value string) string { return fmt.Sprintf("%x", sha256.Sum256([]byte(value))) }
+	type row = map[string]any
+	write := func(name string, data row) {
+		t.Helper()
+		b, err := json.Marshal(data)
+		must(err)
+		must(os.WriteFile(filepath.Join(dir, name), b, 0600))
+	}
+	const host = "setup.example.invalid"
+	const origin = "https://" + host
+	const dav = "https://dav.example.invalid"
+	const socket = "/tmp/fixture"
+	const address = "fixture@example.invalid"
+	const start = "20261224T000000Z"
+	const end = "20261225T000000Z"
+	key, account, cal := digest("test-key"), digest("owner"), digest("default")
+	write("config.json", row{"uid": os.Geteuid(), "socket": socket, "token": key, "address": address, "account_identity": account, "calendar_identity": cal,
+		"start": start, "end": end, "devices": []row{}})
+	write("browser.json", row{"auth": origin, "dav": dav})
+	binding, err := json.Marshal([]string{socket, strconv.Itoa(os.Geteuid()), key, account, cal, address, start, end, "[]"})
+	must(err)
+	pinned := digest(digest(string(binding)) + "|" + origin + "|" + dav)
+	cmd := exec.Command(bin, "serve")
+	cmd.Env = []string{"VULTIDAV_CONFIG_DIR=" + dir}
+	out, err := cmd.StdoutPipe()
+	must(err)
+	must(cmd.Start())
+	defer func() { cmd.Process.Kill(); cmd.Wait() }()
+	line, err := bufio.NewReader(out).ReadString('\n')
+	must(err)
+	port, err := strconv.ParseUint(strings.TrimSpace(line), 10, 16)
+	must(err)
+	client := http.Client{Timeout: 4 * time.Second, Transport: &http.Transport{}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	token := ""
+	invoke := func(method, path, from, body string, status int) string {
+		t.Helper()
+		req, err := http.NewRequest(method, fmt.Sprintf("http://127.0.0.1:%d%s", port, path), strings.NewReader(body))
+		must(err)
+		req.Host = host
+		req.Header.Set("Origin", from)
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		if token != "" {
+			req.AddCookie(&http.Cookie{Name: "__Host-vultidav", Value: token})
+		}
+		response, err := client.Do(req)
+		must(err)
+		defer response.Body.Close()
+		data, err := io.ReadAll(response.Body)
+		must(err)
+		if response.StatusCode != status || response.Header.Get("Cache-Control") != "no-store" || strings.Contains(string(data), key) {
+			t.Fatalf("unexpected setup response %d, expected %d", response.StatusCode, status)
+		}
+		if status == 303 {
+			cookies := response.Cookies()
+			if len(cookies) != 1 || !cookies[0].Secure || !cookies[0].HttpOnly || cookies[0].SameSite != http.SameSiteStrictMode || cookies[0].MaxAge != 900 || len(cookies[0].Value) != 43 {
+				t.Fatal("bad browser cookie")
+			}
+			token = cookies[0].Value
+		}
+		return string(data)
+	}
+	invoke("GET", "/", origin, "", 200)
+	invoke("POST", "/begin", dav, "", 403)
+	invoke("GET", "/setup", origin, "", 403)
+	invoke("GET", "/vulti/", origin, "", 404)
+	for _, phone := range []string{"pixel", "iphone"} {
+		invoke("POST", "/begin", origin, "", 303)
+		sum := sha256.Sum256([]byte(token))
+		code := base32.StdEncoding.EncodeToString(sum[:10])
+		waiting := invoke("GET", "/setup", origin, "", 200)
+		if !strings.Contains(strings.ReplaceAll(waiting, " ", ""), code) || strings.Contains(waiting, token) {
+			t.Fatal("invalid reference")
+		}
+		form := "phone=" + phone + "&label=" + phone + "&cal=default"
+		invoke("POST", "/device", origin, form, 403)
+		approve := func(pin string, expires int64) {
+			write("approval-"+digest(code)+".json", row{"binding": pin, "expires": expires})
+		}
+		now := time.Now().Unix()
+		approve("wrong", now+60)
+		invoke("POST", "/device", origin, form, 403)
+		approve(pinned, now-1)
+		invoke("GET", "/setup", origin, "", 403)
+		approve(pinned, now+60)
+		if !strings.Contains(invoke("GET", "/setup", origin, "", 200), "Select services") {
+			t.Fatal("missing choices")
+		}
+		invoke("POST", "/device", dav, form, 403)
+		invoke("POST", "/device", origin, form+"&label=other", 403)
+		invoke("POST", "/device", origin, form+"&cal=default", 403)
+		invoke("POST", "/device", origin, form+"&cal=calendar-9", 403)
+		result := invoke("POST", "/device", origin, form, 200)
+		if phone == "pixel" {
+			for _, path := range []string{"/usr/bin/qrencode", "/opt/homebrew/bin/qrencode", "/usr/local/bin/qrencode"} {
+				if _, err := os.Stat(path); err == nil && !strings.Contains(result, "data:image/svg+xml;base64,") {
+					t.Fatal("installed QR renderer failed")
+				}
+			}
+		}
+		if phone == "pixel" && !strings.Contains(result, "davx5://setup?config="+dav+"/pair/") {
+			t.Fatal("missing DAVx5 setup URI")
+		}
+		if phone == "iphone" && !strings.Contains(result, "Password</p><code>") {
+			t.Fatal("missing setup instructions")
+		}
+		invoke("POST", "/device", origin, form, 403)
+	}
 }

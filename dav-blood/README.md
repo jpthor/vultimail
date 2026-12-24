@@ -107,15 +107,23 @@ device configuration again before returning records. The authenticated
 owner accepts an expected account pin and address and returns the contact
 snapshot with its pin in one socket round trip. Calendar scans and older
 fixture owners use separate pin checks before and after the scan.
-The gateway bounds a complete scan to 30 seconds, 128
-records and 1 MiB of bodies per collection. Unsupported or incomplete scans
+The gateway bounds a complete scan to 30 seconds. The native owner supports
+up to 4,096 contacts and 4 MiB of card bodies within the 8 MiB encoded
+response limit. Each calendar is limited to 128 events and 1 MiB of bodies.
+A complete contact index defines membership. Bulk exports provide the cards,
+and individual reads recover omitted records such as phone-only contacts.
+A duplicate UID is read-only until resolved. The gateway prefers the
+previous representation when it remains present in the current scan. Unsupported or incomplete scans
 fail with 503. Failed scans never serve old data. Device-visible names
 default to UID hashes. Gateway bodies are request-local.
 
 The configuration directory must be writable. Only one gateway can hold
 `sync.lock`. Private, atomically replaced `sync-*.json` files (up to 4 MiB
 each) keep resource paths, UID hashes, ETags and 32 recent collection
-revisions across restarts. Treat these files as sensitive. Client filenames
+revisions across restarts. A journal exceeding 8,192 changes resets the
+sync token to force a full sync. Private `health.json` records the current
+process marker, scan status, conflicts and recent write error codes.
+It omits record contents and stores only hashed resource identifiers. Treat these files as sensitive. Client filenames
 may reveal personal data. An invalid checkpoint blocks its collection.
 Restore a trusted backup while the gateway is stopped. Removing a checkpoint
 resets the collection's sync history and client filename mappings.
@@ -151,6 +159,40 @@ The following commands use the native JSON configuration above.
   digits, hyphens or underscores starting with a letter. Existing unlabelled
   grants remain valid. Assign each a unique `label` in the configuration
   before revoking by name. Revoke and pair again if credential display fails.
+
+### Private browser approval
+
+The gateway owner can opt into browser pairing by adding a 0600
+`browser.json` next to `config.json`. Choose two distinct lowercase HTTPS
+origins. An invalid browser configuration disables request handling.
+Example values are placeholders.
+
+```json
+{"auth":"https://setup.example.invalid","dav":"https://dav.example.invalid"}
+```
+
+Route both sites through a trusted TLS proxy to the same gateway. Preserve
+Host and Origin. On the setup site publish only GET `/`, GET `/setup`,
+POST `/begin` and POST `/device`. If using [family invitations](../proton/transport/FAMILY.md),
+route POST `/family/join` separately to the registration receiver. Keep
+headers, body data, query strings and ticket paths out of logs. Apply rate
+limits. Keep the gateway bound to loopback.
+
+1. Open the trusted setup site in a private browser. Start setup and leave
+   the browser open. The site never asks for a Proton password.
+2. As the gateway owner, run `vultimail-dav-blood approve` privately. Check
+   the account and host, then enter the reference shown in **your own**
+   browser. Never use a reference supplied by someone else.
+3. Return to the same browser and check approval. Within 15 minutes, choose
+   a unique device label and optional calendars. Each approval authorizes
+   one read-only device. Connect within five minutes. An interrupted setup
+   may require revoking the device and obtaining another approval.
+
+The optional `qrencode` executable renders an Android setup code and the
+terminal QR for `pair --qr`. The setup URI is passed on standard input.
+Without it the private DAVx⁵ URI remains available. The gateway checks
+`/usr/bin/qrencode`, `/opt/homebrew/bin/qrencode` and `/usr/local/bin/qrencode`.
+Ensure these paths are trusted before enabling setup.
 
 ### One-time DAVx⁵ setup
 

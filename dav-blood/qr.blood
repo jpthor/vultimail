@@ -1,0 +1,23 @@
+namespace davpilot
+
+// Feed the setup URI over a pipe. Never place its bearer ticket in argv,
+// environment, temporary files, command diagnostics or a child shell.
+fn setup_qr(uri:str,svg:bool) -> str needs {std.sys.Process} {
+    if !uri.starts_with("davx5://setup?config=https://") || !uri.ends_with(".json") || uri.len()>512 {return ""}
+    for path in ["/usr/bin/qrencode","/opt/homebrew/bin/qrencode","/usr/local/bin/qrencode"] {
+        let cmd=std.sys.command(path)
+        cmd.args=["-t",if svg {"SVG"} else {"UTF8"},"-o","-"]
+        cmd.env=.Some(["LC_ALL=C"])
+        cmd.timeout_ns=2000000000
+        let opts=std.sys.SpawnOptions {stdin:.Pipe,stdout:.Capture,stderr:.Null,own_group:true,reset_sigpipe:true}
+        let child=std.sys.spawn_io(cmd,opts) ?? continue
+        let plain=std.bytes.of_str(uri)
+        child.write_all(plain.view_of()) ?? {child.abort();return ""}
+        let result=child.close() ?? return ""
+        if result.status!=(std.sys.Exit.Code {code:0}) || result.stdout.len()>524288 {return ""}
+        if !svg {return result.stdout.clone()}
+        let image=std.bytes.of_str(result.stdout)
+        return "data:image/svg+xml;base64,${std.enc.base64_str(image.view_of(),.Standard)}"
+    }
+    ""
+}

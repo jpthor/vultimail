@@ -2,7 +2,7 @@ namespace davpilot
 
 // Two disjoint launch modes. Public fixture credentials must never access
 // the configured owner. Both modes listen on IPv4 loopback only.
-pub fn main() -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Clock } {
+pub fn main() -> u8 needs {std.sys.Process, std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Clock } {
     let setting = std.sys.Env.var("VULTIDAV_PORT")
     let args=std.os.args()
     if !args.is_empty() {
@@ -42,7 +42,7 @@ pub fn main() -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Ran
     run(mut store, 0) ?? 1
 }
 
-priv fn serve_configured(mut index: Store, port:u16) -> u8 needs {std.sys.Random, std.sys.Clock,std.os.Libc, std.sys.Stdio} fails {std.os.Errno, std.sys.IoError} {
+priv fn serve_configured(mut index: Store, port:u16) -> u8 needs {std.sys.Process,std.sys.Random, std.sys.Clock,std.os.Libc, std.sys.Stdio} fails {std.os.Errno, std.sys.IoError} {
     let lock=std.os.open("${index.config_dir}/sync.lock",std.os.O_CREAT | std.os.O_CLOEXEC | std.os.O_WRONLY | std.os.O_NONBLOCK | std.os.o_nofollow(),0o600)?
     defer std.os.close(move lock)?
     let st=lock.fstat()?
@@ -70,7 +70,7 @@ test "configured port must be canonical nonzero decimal in the TCP range" {
     assert configured_port("65535") == .Some(65535)
 }
 
-priv fn run(mut store: Store, selected: u16) -> u8 needs {std.sys.Random, std.sys.Clock, std.os.Libc, std.sys.Stdio } fails { std.os.Errno, std.sys.IoError } {
+priv fn run(mut store: Store, selected: u16) -> u8 needs {std.sys.Process,std.sys.Random, std.sys.Clock, std.os.Libc, std.sys.Stdio } fails { std.os.Errno, std.sys.IoError } {
     let server = std.os.tcp_listen(0x7f000001, selected, 16)?
     defer std.os.close(move server)?
     let port = std.os.port_of(server)?
@@ -91,7 +91,7 @@ fn ready(client: std.os.Fd, events: i16, deadline: u64) -> bool needs { std.os.L
     std.os.term_poll(client.borrow().raw_fd(), events, ms.to_i32()) > 0
 }
 
-priv fn serve(move client: std.os.Fd, mut store: Store) -> bool needs {std.sys.Random, std.sys.Clock, std.os.Libc } fails { std.os.Errno } {
+priv fn serve(move client: std.os.Fd, mut store: Store) -> bool needs {std.sys.Process,std.sys.Random, std.sys.Clock, std.os.Libc } fails { std.os.Errno } {
     defer std.os.close(move client)?
     std.os.set_nonblocking(client)?
     let deadline = std.perf.now_ns() + 5000000000
@@ -108,7 +108,7 @@ priv fn serve(move client: std.os.Fd, mut store: Store) -> bool needs {std.sys.R
     true
 }
 
-priv fn read_request(client: std.os.Fd, deadline: u64, mut store: Store) -> str needs {std.sys.Random, std.sys.Clock, std.os.Libc } fails { std.os.Errno } {
+priv fn read_request(client: std.os.Fd, deadline: u64, mut store: Store) -> str needs {std.sys.Process,std.sys.Random, std.sys.Clock, std.os.Libc } fails { std.os.Errno } {
     let data = std.bytes.Bytes.new()
     let sep = std.bytes.of_str("\r\n\r\n")
     let start = 0u64
@@ -131,7 +131,10 @@ priv fn read_request(client: std.os.Fd, deadline: u64, mut store: Store) -> str 
             }
             let body = data.to_str_range(end + 4, total) ?? "\x00"
             if body.contains("\x00") { return error_reply("400 Bad Request") }
-            if store.config_dir != "" { return gateway(mut store, req, body) }
+            if store.config_dir != "" {
+                if browser_route(store.config_dir,req,body) is .Some(reply) {return move reply}
+                return gateway(mut store, req, body)
+            }
             if store.read_only { req.writable = false }
             return dispatch(mut store, req, body)
         }
@@ -144,6 +147,7 @@ struct Request {
     method: str = "",
     path: str = "",
     access: str = "",
+    host:str="",origin:str="",cookie:str="",
     authorization: str = "",
     depth: str = "0",
     etag: str = "",
@@ -173,7 +177,10 @@ fn parse_request(headers: str) -> Request {
         }
         let value = pair[1].trim()
         if !seen.insert(key.clone()) || value.contains("\r") || value.contains("\n") { return bad }
-        if key == "authorization" {
+        if key=="host" {req.host=std.text.ascii_lower_str(value)}
+        else if key=="origin" {req.origin=value.clone()}
+        else if key=="cookie" {req.cookie=value.clone()}
+        else if key == "authorization" {
             req.authorization = value.clone()
             req.writable = value == "Basic dnVsdGk6Zml4dHVyZS13cml0ZQ==" ||
                 value == "Basic dnVsdGk6Zml4dHVyZS13cml0ZS1jb250YWN0cw==" ||

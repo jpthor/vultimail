@@ -83,7 +83,7 @@ priv fn plan_device(cfg:Config,args:Vec<str>,secret:str,expires:i64) -> Option<D
     .Some(DeviceGrant {entry:move entry,output:move output})
 }
 
-priv fn issue_device(dir:str,raw:str,cfg:Config,args:Vec<str>) -> u8 needs {std.os.Libc,std.sys.Random,std.sys.Clock} fails {std.os.Errno} {
+priv fn issue_device(dir:str,raw:str,cfg:Config,args:Vec<str>) -> u8 needs {std.sys.Process,std.os.Libc,std.sys.Random,std.sys.Clock} fails {std.os.Errno} {
     // A detached invocation or redirected stdout must never receive a password.
     let tty=std.os.open("/dev/tty",std.os.O_WRONLY | std.os.O_CLOEXEC,0)?
     defer std.os.close(move tty)?
@@ -94,11 +94,15 @@ priv fn issue_device(dir:str,raw:str,cfg:Config,args:Vec<str>) -> u8 needs {std.
     let .Some(plan)=plan_device(cfg,args,secret,now+300) else {return 2}
     let updated=edit_devices(raw,args[1],plan.entry)
     if updated=="" || private_config(dir)?!=raw || !replace_record(dir,"config",updated)? {return 3}
+    if plan.output.starts_with("davx5:") {
+        let qr=setup_qr(plan.output.trim(),false)
+        if qr!="" {std.os.write_all(tty,std.bytes.of_str(qr))?}
+    }
     std.os.write_all(tty,std.bytes.of_str(plan.output))?
     0
 }
 
-fn manage_devices(dir:str,args:Vec<str>) -> u8 needs {std.os.Libc,std.sys.Stdio,std.sys.Random,std.sys.Clock} fails {std.os.Errno} {
+fn manage_devices(dir:str,args:Vec<str>) -> u8 needs {std.sys.Process,std.os.Libc,std.sys.Stdio,std.sys.Random,std.sys.Clock} fails {std.os.Errno} {
     let .Some(uid)=std.os.current_euid() else {return 2}
     if uid==0 || args.is_empty() {return 2}
     let op=args[0]
@@ -121,6 +125,7 @@ fn manage_devices(dir:str,args:Vec<str>) -> u8 needs {std.os.Libc,std.sys.Stdio,
     let st=lock.fstat()?
     if std.sys.stat_uid(st)!=uid || std.sys.stat_mode(st)!=0o100600 || std.sys.stat_nlink(st)!=1 {return 3}
     std.os.flock(lock,.ExclusiveNonBlocking)?
+    if op=="approve" && args.len()==1 {return approve_browser(dir,cfg)?}
     if enroll {
         if args.len()!=1 || !cfg.devices.is_empty() || std.os.exists("$dir/config.json")? || !verify_enrollment(cfg) {return 3}
         if private_file(dir,"candidate.json",65536)?!=raw || std.os.exists("$dir/config.json")? {return 3}

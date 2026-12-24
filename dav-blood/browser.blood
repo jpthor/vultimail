@@ -1,0 +1,219 @@
+namespace davpilot
+
+@derive(std.Json)
+struct BrowserOrigins {auth:str,dav:str}
+
+@derive(std.Json)
+struct PhoneApproval {binding:str,expires:i64}
+
+priv fn browser_origins(dir:str) -> Option<BrowserOrigins> needs {std.os.Libc} {
+    let raw=private_file(dir,"browser.json",2048) ?? return .None
+    let origins=std.json.decode<BrowserOrigins>(raw) ?? return .None
+    if origins.auth==origins.dav {return .None}
+    for url in [origins.auth.clone(),origins.dav.clone()] {
+        if url!=std.text.ascii_lower_str(url) || !valid_pairing(Pairing {origin:url.clone(),username:"vulti",expires:1,ticket_sha256:digest("setup")}) {return .None}
+    }
+    .Some(move origins)
+}
+
+priv fn setup_binding(cfg:Config,origins:BrowserOrigins) -> str {
+    digest("${binding(cfg)}|${origins.auth}|${origins.dav}")
+}
+
+// Preserve the legacy browser's 80-bit base32 SHA-256 reference.
+priv fn browser_reference(token:str) -> str {
+    let hash=std.crypto.sha256(token)
+    let alphabet="ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+    let result=""
+    let bits=0u64
+    let value=0u64
+    for i in 0..10 {
+        value=value*256+hash[i].to_u64()
+        bits+=8
+        while bits>=5 {
+            bits-=5
+            let n=(value>>bits)&31
+            result.push(alphabet[n..n+1])
+        }
+        value=value&((1u64<<bits)-1)
+    }
+    move result
+}
+
+priv fn approval_name(code:str) -> str {
+    "approval-${digest(code)}"
+}
+
+fn approve_browser(dir:str,cfg:Config) -> u8 needs {std.os.Libc,std.sys.Clock} fails {std.os.Errno} {
+    let .Some(origins)=browser_origins(dir) else {return 3}
+    for b in std.bytes.of_str(cfg.address) {if b<33 || b>=127 {return 3}}
+    let tty=std.os.open("/dev/tty",std.os.O_RDWR | std.os.O_CLOEXEC,0)?
+    defer std.os.close(move tty)?
+    let text="Approve one phone for ${cfg.address} at ${origins.auth}. Only enter the reference shown in your own browser. Never use one sent to you.\nBrowser reference "
+    std.os.write_all(tty,std.bytes.of_str(text))?
+    let input=std.bytes.Bytes.new()
+    if input.read_from_fd_upto(tty,64)?==0 {return 2}
+    let raw=input.to_str() ?? return 2
+    if !raw.ends_with("\n") {return 2}
+    let code=std.text.ascii_upper_str(raw.trim().replace(" ",""))
+    if code.len()!=16 {return 2}
+    for b in std.bytes.of_str(code) {
+        if (b<'A' || b>'Z') && (b<'2' || b>'7') {return 2}
+    }
+    let now=std.time.wall_ns()/1000000000
+    let name=approval_name(code)
+    if std.os.exists("$dir/$name.json")? {
+        let existing=private_file(dir,"$name.json",1024)?
+        let record=std.json.decode<PhoneApproval>(existing) ?? return 3
+        if record.expires>now {return 3}
+    }
+    let approval=PhoneApproval {binding:setup_binding(cfg,origins),expires:now+900}
+    if now<=0 || !replace_record(dir,name,std.json.encode(approval))? {return 3}
+    0
+}
+
+priv fn setup_html(value:str) -> str {
+    value.replace("&","&amp;").replace("<","&lt;").replace(">","&gt;").replace("\"","&quot;").replace("'","&#39;")
+}
+
+priv fn setup_page(title:str,content:str,clear:bool) -> str {
+    let headers="Content-Type: text/html; charset=utf-8\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; img-src data:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'\r\n"
+    if clear {headers.push("Set-Cookie: __Host-vultidav=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Strict\r\n")}
+    let style=r#"body{font:17px/1.55 system-ui;background:#eef3f6;color:#173541;padding:2rem 1rem}main{max-width:30rem;margin:auto;padding:2rem;background:white;border-radius:1rem}strong{color:#146a73}h1{line-height:1.15}a{color:#116274}label,img{display:block;margin:1rem 0}button,input[type=text]{font:inherit;padding:.6rem;border-radius:.5rem}button{border:none;background:#115961;color:white;padding:.7rem 1.3rem}code{overflow-wrap:anywhere;padding:.8rem;display:block;background:#eff7f6}img{max-width:100%}"#
+    let page="<!doctype html><html lang=en><meta charset=utf-8><meta name=viewport content=\"width=device-width,initial-scale=1\"><title>$title · VultiDAV</title><style>$style</style><main><strong>VultiDAV</strong><h1>$title</h1>$content<p>Use a private browser on a device you trust.</p></main></html>"
+    response("200 OK",headers,page,false)
+}
+
+priv fn setup_token(cookie:str) -> str {
+    let token=""
+    for field in cookie.split(";") {
+        let pair=std.text.splitn(field.trim(),"=",2)
+        if pair.len()!=2 || pair[0]!="__Host-vultidav" {continue}
+        if token!="" || pair[1].len()!=43 {return ""}
+        for b in std.bytes.of_str(pair[1]) {
+            if !std.text.is_ascii_alnum(b) && b!='_' && b!='-' {return ""}
+        }
+        token=pair[1].clone()
+    }
+    move token
+}
+
+priv fn setup_args(body:str,origin:str) -> Option<Vec<str>> {
+    if body.len()>2048 || body=="" {return .None}
+    let fields=body.split("&")
+    if fields.len()>35 {return .None}
+    let phone=""
+    let label=""
+    let args:Vec<str> = ["pair","",origin.clone(),"--qr"]
+    for item in fields {
+        let pair=item.split("=")
+        if pair.len()!=2 || pair[1]=="" {return .None}
+        let value=pair[1]
+        if pair[0]=="label" && label=="" && device_label(value) {label=value.clone()}
+        else if pair[0]=="phone" && phone=="" && (value=="pixel" || value=="iphone") {phone=value.clone()}
+        else if pair[0]=="cal" && calendar_alias(value) {args.push("--calendar");args.push(value.clone())}
+        else {return .None}
+    }
+    if label=="" || phone=="" {return .None}
+    args[0]=move phone
+    args[1]=move label
+    .Some(move args)
+}
+
+priv fn setup_device(dir:str,code:str,body:str,origins:BrowserOrigins) -> str needs {std.sys.Clock,std.sys.Random,std.os.Libc,std.sys.Process} fails {std.os.Errno} {
+    let denied=error_reply("403 Forbidden")
+    let .Some(args)=setup_args(body,origins.dav) else {return denied}
+    let lock=std.os.open("$dir/devices.lock",std.os.O_CREAT | std.os.O_CLOEXEC | std.os.O_WRONLY | std.os.O_NONBLOCK | std.os.o_nofollow(),0o600)?
+    defer std.os.close(move lock)?
+    let st=lock.fstat()?
+    let .Some(uid)=std.os.current_euid() else {return denied}
+    if std.sys.stat_uid(st)!=uid || std.sys.stat_mode(st)!=0o100600 || std.sys.stat_nlink(st)!=1 {return denied}
+    std.os.flock(lock,.ExclusiveNonBlocking)?
+    let raw=private_config(dir)?
+    let .Some(cfg)=parse_config(raw) else {return denied}
+    let name=approval_name(code)
+    let record=private_file(dir,"$name.json",1024)?
+    let approval=std.json.decode<PhoneApproval>(record) ?? return denied
+    let now=std.time.wall_ns()/1000000000
+    if now<=0 || approval.expires<=now || approval.expires>now+900 || !std.crypto.ct_eq(approval.binding,setup_binding(cfg,origins)) {return denied}
+    let bytes=std.sys.Random.bytes(32)?
+    let ticket=std.enc.base64_str(bytes.view_of(),.Standard).replace("+","-").replace("/","_").replace("=","")
+    let .Some(grant)=plan_device(cfg,args,ticket,now+300) else {return denied}
+    let updated=edit_devices(raw,args[1],grant.entry)
+    if updated=="" {return error_reply("409 Conflict")}
+    let .Some(changed)=parse_config(updated) else {return denied}
+    // Consume under the same lock as terminal pairing and revocation.
+    if private_config(dir)?!=raw || !replace_record(dir,name,std.json.encode(PhoneApproval {binding:"",expires:approval.expires}))? {return denied}
+    if !replace_record(dir,"config",updated)? {return denied}
+    let text="<p>Finish pairing ${args[1]} in five minutes. Keep these details private.</p>"
+    if args[0]=="pixel" {
+        let uri=grant.output.trim()
+        let image=setup_qr(uri,true)
+        if image!="" {text.push("<img alt=\"Scan with DAVx5\" src=\"$image\">")}
+        text.push("<a href=\"${setup_html(uri)}\">Open in DAVx⁵</a>")
+    } else {
+        let profile=std.json.Doc.parse(redeem(dir,changed,"/pair/$ticket.json")?) ?? return denied
+        if profile.is_empty() {return denied}
+        let .Some(creds)=profile.root().get("basicAuth") else {return denied}
+        let password=field(creds,"password")
+        if password.len()!=43 {return denied}
+        text.push("<p>Add the CardDAV or CalDAV account in Settings.</p><p>Server ${origins.dav}</p><p>Username vulti</p><p>Password</p><code>${setup_html(password)}</code>")
+    }
+    setup_page("Connect your phone",text,true)
+}
+
+fn browser_route(dir:str,req:Request,body:str) -> Option<str> needs {std.sys.Clock,std.sys.Random,std.os.Libc,std.sys.Process} {
+    if !(std.os.exists("$dir/browser.json") ?? true) {return .None}
+    let .Some(origins)=browser_origins(dir) else {return .Some(error_reply("503 Service Unavailable"))}
+    if req.host==origins.dav[8..origins.dav.len()] {return .None}
+    if req.host!=origins.auth[8..origins.auth.len()] {return .Some(error_reply("404 Not Found"))}
+    let denied=error_reply("403 Forbidden")
+    if req.method=="GET" && req.path=="/" {
+        return .Some(setup_page("Connect a phone",r#"<p>Ask the account owner to approve this device. Never enter a Proton password here.</p><form method=post action="/begin"><button>Start setup</button></form>"#,false))
+    }
+    if req.method=="POST" {
+        if req.origin!=origins.auth || req.content_type!="application/x-www-form-urlencoded" {return .Some(move denied)}
+        if req.path=="/begin" {
+            let bytes=std.sys.Random.bytes(32) ?? return .Some(move denied)
+            let token=std.enc.base64_str(bytes.view_of(),.Standard).replace("+","-").replace("/","_").replace("=","")
+            return .Some(response("303 See Other","Location: /setup\r\nSet-Cookie: __Host-vultidav=$token; Path=/; Max-Age=900; Secure; HttpOnly; SameSite=Strict\r\n","",false))
+        }
+        if req.path!="/device" {return .Some(error_reply("404 Not Found"))}
+    } else if req.method!="GET" || req.path!="/setup" {return .Some(error_reply("404 Not Found"))}
+    let token=setup_token(req.cookie)
+    if token=="" {return .Some(move denied)}
+    let code=browser_reference(token)
+    if req.method=="POST" {return .Some(setup_device(dir,code,body,origins) ?? denied)}
+    let name=approval_name(code)
+    let raw=private_file(dir,"$name.json",1024) ?? ""
+    if raw=="" {
+        let display="${code[0..4]} ${code[4..8]} ${code[8..12]} ${code[12..16]}"
+        return .Some(setup_page("Approve this browser","<p>Enter this reference in your private owner terminal. Never send it to someone else.</p><code>$display</code><p><a href=/setup>Check approval</a></p>",false))
+    }
+    let record=std.json.decode<PhoneApproval>(raw) ?? return .Some(move denied)
+    let cfg=parse_config(private_config(dir) ?? "") ?? return .Some(move denied)
+    let now=std.time.wall_ns()/1000000000
+    if record.expires<=now || record.expires>now+900 || !std.crypto.ct_eq(record.binding,setup_binding(cfg,origins)) {return .Some(move denied)}
+    let form=r#"<p>Read-only contacts are included. Choose any calendars to sync.</p><form method=post action="/device"><label>Device name <input name=label type=text required maxlength=48 pattern="[a-z][a-z0-9_\-]*"></label><label><input type=radio name=phone value=iphone required> iPhone</label><label><input type=radio name=phone value=pixel required> Android</label><label><input type=checkbox name=cal value=default> Default calendar</label>"#
+    for m in cfg.calendars {
+        if m.alias!="default" {form.push("<label><input type=checkbox name=cal value=\"${m.alias}\"> ${setup_html(m.title)}</label>")}
+    }
+    form.push("<button>Pair phone</button></form>")
+    .Some(setup_page("Select services",form,false))
+}
+
+@tag("generated")
+test "browser approvals require one private cookie and one exact phone form" (seed:u64) {
+    let token=std.text.repeat("a",43)
+    let label="phone-${seed%1000}"
+    let cookie="__Host-vultidav=$token"
+    assert setup_token("unrelated=x; $cookie")==token
+    assert setup_token("$cookie; $cookie")==""
+    assert setup_token("$cookie/")==""
+    let form="label=$label&phone=iphone&cal=default"
+    let origin="https://dav.example.invalid"
+    assert setup_args(form,origin).is_some()
+    for bad in ["$form&phone=pixel","$form&label=b","$form&cal=../x","$form&scope=all","$form&origin=other"] {
+        assert setup_args(bad,origin).is_none()
+    }
+}
