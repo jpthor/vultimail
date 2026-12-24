@@ -16,7 +16,7 @@ export VULTIMAIL_AUTH_MOCK_BIN="$PWD/proton/build/vultimail-auth-mock"
 export VULTIMAIL_BLOOD_BIN="$PWD/dist/vultimail-blood-linux-$arch"
 tests/check_enrollment.sh
 tests/check_native_mcp.sh
-(cd proton/crypto && GOWORK=off go test -tags vmfixture -count=1 -run '^Test(DriveACL|DriveTree|ContactWorkflows|MailWorkflows|DAVInvite|CalendarAdmin|CalendarInvitationContext|CalendarWorkflows)$' .)
+(cd proton/crypto && GOWORK=off go test -tags vmfixture -count=1 -run '^Test(DriveACL|DriveTree|ContactWorkflows|MailWorkflows|DAVInvite|DAVFamily|CalendarAdmin|CalendarInvitationContext|CalendarWorkflows)$' .)
 proton/transport/build.sh
 proton/aliases/build.sh --mock
 tests/check_aliases.sh

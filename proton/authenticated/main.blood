@@ -2,6 +2,7 @@ namespace proton
 pub fn main() -> u8 needs { std.sys.Clock, std.os.Libc, std.sys.Env, std.sys.Random, std.sys.Stdio } {
     provide { Vault, ProtonCurl, PrivateOwner } {
         let args=std.os.args()
+        if args.len()==1 && args[0]=="--family-join" { return family_receiver() ?? 3 }
         let login=args.len()==1 && (args[0]=="--login" || args[0]=="--renew-login")
         if !args.is_empty() {
             if PrivateOwner.private_process()!=1 || std.sys.Env.var("VULTIMAIL_AUTH_ENROLL").is_some() { return 2 }
@@ -118,6 +119,12 @@ fn selected_request(mut a: Account,op:str,args:std.json.DocNode,worker:bool) -> 
         bound: !a.failed && !a.users.is_empty() && !a.addresses.is_empty() }
     if args.is_object() && policy.bound {
         if op == "write_event" && policy.calendar && !worker { return calwrite(mut a,args) }
+        if op=="rsvp_event" {return respond_event(mut a,args)}
+        if caladmin_op(op) && a.worker_calendar_admin && a.worker_calendar && a.worker_event_edit {return caladmin(mut a,op,args)}
+        if op=="get_event" || op=="read_event" || op=="search_events" || op=="check_availability" ||
+            op=="create_event" || op=="update_event" || op=="delete_event" || (op=="delete_resource" && provider_string(args,"service")=="calendar") {
+            return event_ops(mut a,op,args)
+        }
         if op=="bound_calendar" && calendar_mcp_op(args,worker) { return calendar_mcp(mut a,args) }
         if op=="invite_dav_member" || op=="verify_dav_reply" || op=="dav_invitation_info" {return dav_invite(mut a,op,args)}
         if contact_mcp_op(op,args,worker) { return contact_mcp(mut a,op,args) }

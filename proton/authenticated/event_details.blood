@@ -1,0 +1,126 @@
+namespace proton
+
+fn event_ops(mut a:Account,op:str,args:std.json.DocNode) -> str needs {std.sys.Clock,Vault,ProtonCurl,std.sys.Random} {
+    if !a.worker_calendar || a.calendar=="" {return "null"}
+    if op=="check_availability" && a.worker_rsvp {return busy_report(mut a,args)}
+    if !a.worker_event_edit && !(op=="create_event" && a.worker_event_create) {return "null"}
+    if op=="search_events" {
+        if !owner_fields(args,["query","calendar","start","end","offset"]) {return "null"}
+        let query=filter_fold(provider_string(args,"query").trim())
+        if query=="" || std.text.char_count(query)>160 {return "null"}
+        let start=quoted(provider_string(args,"start"))
+        let end=quoted(provider_string(args,"end"))
+        let offset=unsigned_arg(args,"offset",0)
+        let request=obj("{\"start\":$start,\"end\":$end,\"calendar\":${quoted(a.calendar_alias)},\"limit\":50,\"offset\":$offset}")
+        let page=obj(suite_call(mut a,"calendar",request.root()))
+        if page.is_empty() {return "null"}
+        let .Some(rows)=page.root().get("items") else {return "null"}
+        let it=rows.elems()
+        let matches:Vec<str>=[]
+        while it.next(rows) is .Some(row) {
+            if filter_fold(provider_string(row,"title")).contains(query) {matches.push(row.encode())}
+        }
+        return "{\"items\":[${std.text.join(matches,",")}],\"more\":${provider_bool(page.root(),"more")}}"
+    }
+    if op=="read_event" {return read_resource(mut a,args,true)}
+    if op=="get_event" && owner_fields(args,["event_id"]) {
+        let handle=provider_string(args,"event_id")
+        let parts=(a.handles.get(handle) ?? "").split(":")
+        if parts.len()!=2 || parts[0]!="event-${a.calendar_alias}" || !valid_handle(parts[1]) {return "null"}
+        let id=parts[1]
+        let raw=fetch(mut a,"/calendar/v1/${a.calendar}/events/$id")
+        let card=opened_resource(mut a,raw,id,true)
+        if card=="" {return "null"}
+        let series=read_series(mut a,handle,card) ?? return "null"
+        let doc=obj(raw)
+        let .Some(row)=doc.root().get("Event") else {return "null"}
+        let snapshot=fixture_digest(series.content)
+        if a.worker_rsvp {a.handles.insert("rsvp:$handle","$snapshot:${fixture_digest(row.encode())}")}
+        return event_details(card,snapshot,row)
+    }
+    let fields=args.encode()
+    let action=op.clone()
+    if op=="delete_resource" {
+        if !a.drive_grants.contains("tree_write") || !owner_fields(args,["service","path","etag"]) || provider_string(args,"service")!="calendar" {return "null"}
+        action="delete_event"
+        fields="{\"event_id\":${quoted(provider_string(args,"path"))},\"snapshot\":${quoted(provider_string(args,"etag"))}}"
+    }
+    let bound=obj("{\"identity\":\"${binding(a,true)}\",\"action\":${quoted(action)},\"fields\":$fields}")
+    calendar_mcp(mut a,bound.root())
+}
+
+fn event_details(card:str,snapshot:str,row:std.json.DocNode) -> str {
+    let start=unsigned_arg(row,"StartTime",std.u64.MAX)
+    let end=unsigned_arg(row,"EndTime",std.u64.MAX)
+    if start==std.u64.MAX || end==std.u64.MAX || end<start {return "null"}
+    let .Some((title,day))=event_summary(card) else {return "null"}
+    let place=""
+    let description=""
+    let organizer=""
+    let attendees=0u64
+    let recurring=false
+    let depth=0u64
+    let inside=false
+    for line in card.replace("\r\n ","").replace("\r\n\t","").split("\r\n") {
+        let .Some((key,value))=part_field(line) else {continue}
+        if key=="BEGIN" {
+            if inside {depth+=1} else if std.text.upper(value)=="VEVENT" {inside=true}
+        } else if key=="END" && inside {
+            if depth==0 {break}
+            depth-=1
+        } else if inside && depth==0 {
+            if key=="LOCATION" {place=sdk_unescape(value)}
+            if key=="DESCRIPTION" {description=sdk_unescape(value)}
+            if key=="ATTENDEE" {attendees+=1}
+            if key=="ORGANIZER" {organizer=if filter_fold(value).starts_with("mailto:") {value[7..value.len()].clone()} else {value.clone()}}
+            if key=="RRULE" || key=="RDATE" || key=="EXDATE" {recurring=true}
+        }
+    }
+    "{\"title\":${quoted(title)},\"location\":${quoted(place)},\"description\":${quoted(description)},\"start_epoch\":$start,\"end_epoch\":$end,\"all_day\":$day,\"recurring\":$recurring,\"attendees\":$attendees,\"organizer\":${quoted(organizer)},\"snapshot\":\"$snapshot\"}"
+}
+
+fn busy_stamp(seconds:u64) -> str {
+    std.time.format_rfc3339(std.time.Timestamp {ns:seconds.to_i64()*1000000000}).replace("-","").replace(":","")
+}
+
+fn busy_report(mut a:Account,args:std.json.DocNode) -> str needs {std.sys.Clock,Vault,ProtonCurl,std.sys.Random} {
+    if !owner_fields(args,["start","end","attendee"]) || a.senders.is_empty() {return "null"}
+    let address=provider_string(args,"attendee")
+    if address=="" {address=a.senders[0].clone()}
+    if !a.senders.contains(address) || !address_allowed(address) {return "null"}
+    let start=provider_string(args,"start")
+    let end=provider_string(args,"end")
+    let lo=owner_epoch(start) ?? return "null"
+    let hi=owner_epoch(end) ?? return "null"
+    if lo<0 || hi<=lo || hi-lo>2678400 {return "null"}
+    let check=obj(r#"{"supports_pins":true}"#)
+    if dav_request(mut a,"list_calendars",check.root())=="null" {return "null"}
+    let seen=Set.new<str>()
+    let intervals:Vec<str>=[]
+    for kind in 0u64..4 {
+        for page in 0u64..50 {
+            let raw=fetch(mut a,"/calendar/v1/${query_piece(address)}/busy-schedule?Start=$lo&End=$hi&Timezone=UTC&Type=$kind&Page=$page&PageSize=100")
+            let doc=obj(raw)
+            if doc.is_empty() {return "null"}
+            let .Some(data)=doc.root().get("BusySchedule") else {return "null"}
+            let .Some(rows)=data.get("BusyTimeSlots") else {return "null"}
+            if !provider_bool(data,"IsDataAccessible") || !rows.is_array() || rows.len()>100 {return "null"}
+            let it=rows.elems()
+            while it.next(rows) is .Some(row) {
+                let first=unsigned_arg(row,"Start",std.u64.MAX)
+                let last=unsigned_arg(row,"End",std.u64.MAX)
+                if last==std.u64.MAX || last<=first {return "null"}
+                if last<=lo.to_u64() || first>=hi.to_u64() {continue}
+                let slot="FREEBUSY:${busy_stamp(std.num.max(first,lo.to_u64()))}/${busy_stamp(std.num.min(last,hi.to_u64()))}\r\n"
+                if seen.insert(slot.clone()) {intervals.push(move slot)}
+            }
+            let .Some(more)=data.get("More") else {return "null"}
+            if more.as_bool()==.Some(false) || more.as_u64()==.Some(0) {break}
+            if page==49 || rows.len()==0 || (more.as_bool()!=.Some(true) && more.as_u64()!=.Some(1)) {return "null"}
+        }
+    }
+    intervals.sort()
+    let uid=owner_nonce() ?? return "null"
+    let text="BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//VultiMail//EN\r\nBEGIN:VFREEBUSY\r\nUID:${uid[0..32]}\r\nDTSTAMP:${event_clock()}\r\nDTSTART:$start\r\nDTEND:$end\r\n${std.text.join(intervals,"")}END:VFREEBUSY\r\nEND:VCALENDAR\r\n"
+    "{\"address\":${quoted(address)},\"available\":${intervals.is_empty()},\"freebusy\":${quoted(text)}}"
+}

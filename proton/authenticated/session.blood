@@ -231,6 +231,10 @@ fn fetch(mut a: Account, route: str) -> str needs { Vault, ProtonCurl, std.sys.R
         if !rotate(mut a) { return "" }
         res = proton_get(a.uid,a.access,route)
     }
+    if route.starts_with("/core/v4/addresses/canonical?") && res.status==200 {
+        let result=obj(res.body)
+        if !result.is_empty() && unsigned_arg(result.root(),"Code",0)==1001 {return res.body}
+    }
     if !successful(res) { return "" }
     res.body
 }

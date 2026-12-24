@@ -103,6 +103,7 @@ uint64_t vm_proton_https(const uint8_t *uid, size_t uid_len,
         }
         else if (EQ(route,len,"/mail/v4/messages/invite-sent")) file="invite-original";
         else if (contains(route,len,"/mail/v4/messages/")) file = "message";
+        else if (contains(route,len,"/core/v4/addresses/canonical?")) file="canonical";
         else if (EQ(route,len,"/core/v4/addresses")) file = "addresses";
         else if (EQ(route,len,"/core/v4/keys/salts")) file = "salts";
         else if (EQ(route,len,"/calendar/v1")) file = "calendars";
