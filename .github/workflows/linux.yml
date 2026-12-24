@@ -29,3 +29,28 @@ jobs:
       - uses: actions/checkout@v6
       - run: bash deploy/install-dav.sh
       - run: ~/.local/share/vultimail-dav/venv/bin/python -m unittest discover -s tests -p test_dav.py -v
+  standalone-dav:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: |
+          python3.12 -m venv /tmp/vultidav-tests
+          /tmp/vultidav-tests/bin/pip install --require-hashes -r requirements-dav.txt -r requirements-protonlite.txt
+          /tmp/vultidav-tests/bin/python -m unittest discover -s tests -p test_vultidav.py
+      - run: deploy/vultidav/build.sh
+      - run: deploy/vultidav/smoke.sh
+      - name: Verify the systemd installer on a fresh runner
+        run: |
+          pin=$(cut -d ' ' -f 1 dist/vultidav-linux-x86_64.sha256)
+          sudo deploy/vultidav/install.sh dist/vultidav-linux-x86_64 deploy/vultidav/example.toml "$pin"
+          curl -sS --retry 10 --retry-delay 1 --retry-connrefused -o /dev/null \
+            -w '%{http_code}' http://127.0.0.1:5232/.well-known/caldav | grep -x 401
+          systemctl is-active vultidav.service
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vultidav-linux-x86_64
+          path: dist/vultidav-linux-x86_64*
+          if-no-files-found: error

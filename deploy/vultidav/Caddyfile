@@ -1,0 +1,4 @@
+dav.example.org {
+    # Keep access logs off. The one-use QR ticket is in the request path.
+    reverse_proxy 127.0.0.1:5232
+}

@@ -1,0 +1,18 @@
+origin = "https://dav.example.org"
+# All phones use the username vultimail and a unique device password.
+port = 5232
+max_parallel = 1
+
+[users.alex]
+address = "alex@example.org"
+calendars = [
+  { name = "Alex's Calendar", color = "273EB2" },
+  { name = "Sam's Calendar", color = "8080FF" },
+]
+
+[users.sam]
+address = "sam@example.org"
+calendars = [
+  { name = "Sam's Calendar", color = "8080FF" },
+  { name = "Alex's Calendar", color = "273EB2" },
+]

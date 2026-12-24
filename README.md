@@ -6,6 +6,8 @@ Connect a local agent to Proton Mail, Calendar, Contacts and Drive through one o
 
 ## Phone sync
 
+For independent phone sync on a VPS, deploy [VultiDAV](VULTIDAV.md). One pinned Linux executable serves multiple Proton accounts with separate device grants and a shared concurrency limit. Use `vultimail` as the VPS service username and on every phone, with a unique password per pairing. The agent keeps using VultiMail.
+
 See [contact sync and duplicate review](SYNC.md), [encrypted snapshots and recovery](BACKUP.md), [sync health](DAV.md#sync-health-and-duplicate-uids) and [meeting invitations and cancellations](PROTONLITE.md#send-a-calendar-invitation).
 
 The optional [CardDAV and CalDAV gateway](DAV.md) connects iPhone and DAVx⁵ to the complete Proton address book, including phone-only contacts, and selected calendars. See [Android contact import and upgrade](IMPORT.md). For [multiple calendars with names and colours](DAV.md#multiple-calendars-with-names-and-colours) or the default Proton calendar on a running gateway, follow the [managed CardDAV and CalDAV upgrade](DAV.md#managed-carddav-and-caldav). For [managed contacts-only sync](DAV.md#managed-contacts-only-setup), enable read-write Contacts during enrollment. Older connectors require a full upgrade for phone-only contacts. Then choose `sudo vultimail-setup --dav --funnel` for a public Tailscale HTTPS endpoint or `sudo vultimail-setup --dav --private --url https://dav.example.org` for your existing private proxy. Both issue a private five-minute pairing QR. Review the sync limits before enabling either option.

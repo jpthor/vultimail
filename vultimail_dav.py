@@ -27,8 +27,6 @@ from pathlib import Path
 from urllib.parse import quote, urlsplit
 from xml.etree import ElementTree as ET
 
-from mcp import ClientSession, StdioServerParameters
-from mcp.client.stdio import stdio_client
 from radicale import config, pathutils, storage, xmlutils
 from radicale.app import Application
 from radicale.item import Item
@@ -1043,7 +1041,18 @@ class GatewayApplication(Application):
         return self(env, respond)
 
 
-def application(call, db, calendars, devices, allow_delete=False, *, background=True):
+def basic_credentials(header):
+    try:
+        scheme, encoded = header.split()
+        if scheme.lower() == "basic":
+            user, secret = base64.b64decode(encoded, validate=True).decode("ascii").split(":", 1)
+            return user, secret
+    except (ValueError, UnicodeError):
+        pass
+    return None, None
+
+
+def application(call, db, calendars, devices, allow_delete=False, *, background=True, lazy=False):
     cfg = config.load([])
     cfg.update(
         {
@@ -1070,7 +1079,8 @@ def application(call, db, calendars, devices, allow_delete=False, *, background=
             for col in app.contacts.bridge.collections.values():
                 if col.kind:
                     col.background = True
-                    col.start_refresh()
+                    if not lazy:
+                        col.start_refresh()
 
     # Proxies can collapse every client onto one address. Do not trust forwarded
     # IP headers. Bound credential checks globally, including ticket guesses.
@@ -1106,14 +1116,8 @@ def application(call, db, calendars, devices, allow_delete=False, *, background=
             respond("200 OK", headers)
             return [json.dumps(profile).encode()]
         encoded_auth = env.pop("HTTP_AUTHORIZATION", "")
-        try:
-            scheme, encoded = encoded_auth.split()
-            user, secret = (
-                base64.b64decode(encoded, validate=True).decode("ascii").split(":", 1)
-            )
-            valid = scheme.lower() == "basic" and devices.match(secret, user)
-        except (ValueError, UnicodeError):
-            valid = False
+        user, secret = basic_credentials(encoded_auth)
+        valid = user is not None and devices.match(secret, user)
         if not valid:
             if encoded_auth:
                 failed()
@@ -1308,6 +1312,9 @@ def relay_call(invoke, loop):
 
 async def run(state, calendars, allow_delete, listener=None):
     devices = Devices(state, managed=listener is not None)
+    from mcp import ClientSession, StdioServerParameters
+    from mcp.client.stdio import stdio_client
+
     params = StdioServerParameters(command="/usr/local/bin/vultimail-mcp")
     async with stdio_client(params) as streams, ClientSession(*streams) as session:
         invoke = await checked(
