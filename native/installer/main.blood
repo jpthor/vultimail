@@ -1,0 +1,109 @@
+namespace vminstall
+
+fn login(name: str) -> bool {
+    if name.is_empty() || name.len()>32 || name=="root" || name=="vultimail-worker" { return false }
+    let bytes=std.bytes.of_str(name)
+    for i in 0..name.len() {
+        let c = bytes[i]
+        if !(c>=97 && c<=122 || c==95 || (i>0 && (c==45 || (c>=48 && c<=57)))) { return false }
+    }
+    true
+}
+
+fn roles(bot: str, owner: str, bot_id: str, owner_id: str) -> bool {
+    login(bot) && login(owner) && bot!=owner && bot_id!=owner_id &&
+        bot_id!="" && owner_id!="" && bot_id!="0" && owner_id!="0"
+}
+
+fn output(args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let r = std.sys.Process.run(std.sys.argv_command(args)) ?? { return .None }
+    .Some(r.stdout.trim().clone())
+}
+
+fn run(args: Vec<str>) -> bool needs { std.sys.Process, std.sys.Stdio } {
+    if output(args) is .Some(_) { return true }
+    std.sys.Stdio.eprintln("Failed to run ${args[0]}. Inspect the partial installation before retrying.")
+    false
+}
+
+pub fn main() -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Env, std.os.Libc } {
+    let args=std.os.args()
+    if args.len()!=3 { return 2 }
+    if !run(["/usr/bin/sha256sum","--check","--quiet","SHA256SUMS"]) { return 1 }
+    if args[0]=="--stage" && login(args[2]) { return if run(["/bin/bash","stage.sh",args[1].clone(),args[2].clone()]) { 0 } else { 1 } }
+    if args[1]!="--owner" || !login(args[0]) || !login(args[2]) || std.os.current_euid()!=.Some(0) { return 2 }
+    let bot=args[0]
+    let owner=args[2]
+    let uid=output(["/usr/bin/id","-u",owner.clone()]) ?? { return 2 }
+    let bid=output(["/usr/bin/id","-u",bot.clone()]) ?? { return 2 }
+    if !roles(bot,owner,bid,uid) { return 2 }
+    if deploy(bot,owner,uid) { 0 } else { 1 }
+}
+fn deploy(bot:str,owner:str,uid:str) -> bool needs { std.sys.Process, std.sys.Stdio, std.os.Libc } {
+    // No owner home traversal as root. Install immutable user units with a UID condition.
+    for file in ["/usr/bin/socat","/usr/bin/gpg","/usr/share/zoneinfo/UTC","/run/systemd/system","/usr/bin/systemctl","/usr/sbin/useradd","/usr/sbin/groupadd","/usr/sbin/usermod"] {
+        if !(std.os.exists(file) ?? false) {
+            std.sys.Stdio.eprintln("Missing prerequisite $file")
+            return false
+        }
+    }
+    let users = ["vultimail-auth.service","vultimail-aliases.socket","vultimail-aliases@.service","vultimail-dav-blood.service"]
+    let system = ["vultimail.socket","vultimail@.service"]
+    let base="/opt/vultimail-native"
+    let reserved: Vec<str> = ["/opt/vultimail-native","/opt/vultimail","/etc/vultimail","/usr/local/bin/vultimail-mcp","/var/lib/vultimail-protonlite","/var/lib/vultimail-simplelogin","/run/vultimail.sock"]
+    for unit in users { reserved.push("/etc/systemd/user/$unit") }
+    for unit in system { reserved.push("/etc/systemd/system/$unit") }
+    for file in reserved {
+        if (std.os.exists(file) ?? true) || output(["/usr/bin/test","-L",file.clone()]) is .Some(_) {
+            std.sys.Stdio.eprintln("Refusing to replace $file")
+            return false
+        }
+    }
+    if output(["/usr/bin/getent","passwd","vultimail-worker"]) is .Some(_) ||
+        output(["/usr/bin/getent","group","vultimail-clients"]) is .Some(_) ||
+        output(["/usr/bin/getent","group","vultimail-worker"]) is .Some(_) {
+        std.sys.Stdio.eprintln("Service account or group already exists.")
+        return false
+    }
+    if !run(["/usr/bin/mkdir","-m755",base.clone()]) ||
+       !run(["/usr/bin/install","-d","-m755","$base/libexec","$base/licenses"]) ||
+       !run(["/usr/bin/install","-d","-m700","/etc/vultimail"]) ||
+       !run(["/usr/bin/install","-d","-m711","-o",uid.clone(),"/var/lib/vultimail-protonlite","/var/lib/vultimail-simplelogin"]) ||
+       !run(["/usr/bin/cp","-R","licenses/.","$base/licenses/"]) { return false }
+    for binary in ["vultimail-blood","vultimail-auth","vultimail-aliases","vultimail-dav-blood"] {
+        if !run(["/usr/bin/install","-m755","libexec/$binary","$base/libexec/$binary"]) { return false }
+    }
+    for unit in users {
+        if !run(["/usr/bin/install","-D","-m644","systemd/user/$unit","/etc/systemd/user/$unit"]) ||
+           !run(["/usr/bin/sed","-i","-e","s|%h/.local/libexec/|$base/libexec/|g","-e","/^\\[Unit\\]$/a ConditionUser=$uid","/etc/systemd/user/$unit"]) { return false }
+    }
+    for unit in system {
+        if !run(["/usr/bin/install","-D","-m644","systemd/system/$unit","/etc/systemd/system/$unit"]) { return false }
+    }
+    if !run(["/usr/bin/install","-D","-m755","vultimail-mcp","/usr/local/bin/vultimail-mcp"]) ||
+       !run(["/usr/sbin/groupadd","--system","vultimail-clients"]) ||
+       !run(["/usr/sbin/useradd","--system","--user-group","--no-create-home","--home-dir","/nonexistent","--shell","/usr/sbin/nologin","vultimail-worker"]) ||
+       !run(["/usr/sbin/usermod","-aG","vultimail-clients",bot.clone()]) ||
+       !run(["/usr/bin/systemctl","daemon-reload"]) { return false }
+    let worker=output(["/usr/bin/id","-u","vultimail-worker"]) ?? { return false }
+    std.sys.Stdio.eprintln("Installed for $owner with worker_uid=$worker. Services remain disabled until private configuration. Restart the bot login for group membership.")
+    true
+}
+test "roles require distinct nonroot accounts" {
+    assert roles("mail-bot","owner","1200","1001")
+    assert !roles("mail-bot","owner","1200","1200")
+    assert !roles("mail-bot","owner","0","1200")
+    assert !roles("mail-bot","owner","1000","0")
+    for bad in ["root","vultimail-worker","", "a/b","--help","0","a\nb",";id"] { assert !login(bad) }
+}
+
+@tag("generated")
+test "owner and bot cannot alias or inject options" (seed:u64, mut tape:std.Tape) {
+    let id=std.json.encode(tape.pick(65536))
+    let name="bot-$id"
+    assert login(name)
+    assert !roles(name,"owner",id,id)
+    assert !login("-$name")
+    assert !login("../$name")
+    assert !login("$name/other")
+}

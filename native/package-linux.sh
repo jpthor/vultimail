@@ -20,11 +20,13 @@ proton/aliases/build.sh
 stage=$(mktemp -d dist/.native.XXXXXXXX)
 trap 'rm -rf -- "$stage"' EXIT
 root="$stage/vultimail-native"
+mkdir -p "$root"
+native/build-installer.sh "$PWD/$root/install"
 mkdir -p "$root"/{libexec,systemd/user,systemd/system,licenses}
 install -m755 "dist/vultimail-blood-linux-$arch" "$root/libexec/vultimail-blood"
 install -m755 proton/build/vultimail-{auth,aliases} "$root/libexec/"
 install -m755 dav-blood/davpilot "$root/libexec/vultimail-dav-blood"
-for file in "$root"/libexec/*; do
+for file in "$root/install" "$root"/libexec/*; do
     [[ $(od -An -tx1 -j18 -N2 "$file" | tr -d ' \n') == "$machine" ]]
     readelf -d "$file" > "$stage/linked"
     if grep -qi python "$stage/linked"; then exit 1; fi
@@ -44,11 +46,12 @@ while read -r module version directory; do
     done
 done < "$stage/modules"
 install -m644 "$(go env GOROOT)/LICENSE" "$root/licenses/Go-LICENSE"
-(cd "$root" && sha256sum stage.sh vultimail-mcp libexec/* systemd/system/* systemd/user/* licenses/* README.md Caddyfile > SHA256SUMS && sha256sum --check SHA256SUMS)
-"$root/stage.sh" "$PWD/$stage/check" fixture
+(cd "$root" && sha256sum install stage.sh vultimail-mcp libexec/* systemd/system/* systemd/user/* licenses/* README.md Caddyfile > SHA256SUMS && sha256sum --check SHA256SUMS)
+dest="$PWD/$stage/check"
+(cd "$root" && ./install --stage "$dest" fixture)
 [[ -x $stage/check/home/fixture/.local/libexec/vultimail-auth ]]
 [[ -x $stage/check/opt/vultimail-native/libexec/vultimail-blood ]]
 archive="dist/vultimail-native-linux-$arch.tar.gz"
 tar --owner=0 --group=0 --numeric-owner --sort=name --mtime=@0 -C "$stage" -cf - vultimail-native | gzip -n > "$stage/package"
 mv -fT "$stage/package" "$archive"
-sha256sum "$archive"
+sha256sum "$archive" | tee "$archive.sha256"

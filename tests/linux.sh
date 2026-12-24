@@ -4,13 +4,13 @@ set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
 useradd --create-home box
 if [[ $1 == systemd ]]; then
-  ./install-ubuntu.sh box
+  ./install-legacy.sh box
   systemctl is-active vultimail.socket
 else
   useradd --create-home protonbridge
   install -d -m 0700 /etc/vultimail
   echo '{"sha256":"test","folders":["INBOX"],"blocked_senders":["@example.invalid"]}' >/etc/vultimail/config.json
-  SUDO_USER=box ./install.sh box --owner protonbridge </dev/null
+  SUDO_USER=box ./install-legacy.sh box --owner protonbridge </dev/null
   # No live provider. Check the exact delegated operations on a synthetic configuration.
   setup=/usr/local/bin/vultimail-setup
   delegated() { runuser -u protonbridge -- sudo -n "$setup" "$@"; }
@@ -116,7 +116,7 @@ bash tests/dav_linux.sh
 python=/opt/vultimail/venv/bin/python
 # Use a copy accessible to the unprivileged test account on both runners.
 work=$(mktemp -d)
-cp -R tests vendor deploy install.sh install-ubuntu.sh vultimail_cleanup.py vultimail_backup.py vultimail_dav.py vultidav.py vultidav_web.py vultimail_import.py vultimail.py lite.py providers.py native.py suite.py simplelogin.py "$work/"
+cp -R tests vendor deploy install-legacy.sh install.sh install-ubuntu.sh vultimail_cleanup.py vultimail_backup.py vultimail_dav.py vultidav.py vultidav_web.py vultimail_import.py vultimail.py lite.py providers.py native.py suite.py simplelogin.py "$work/"
 chmod 755 "$work"
 cd "$work"
 runuser -u box -- /opt/vultimail/dav-venv/bin/python -B -m unittest discover -s tests -p "test_dav*.py" -v

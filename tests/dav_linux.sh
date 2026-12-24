@@ -24,7 +24,7 @@ cmp "$base/dav_invitations.py" deploy/dav_invitations.py
 echo '# local edit' >> "$base/dav_invitations.py"
 if "$stage/update-connector.sh"; then exit 1; fi
 grep -q '^# local edit' "$base/dav_invitations.py"
-./install.sh box --calendar-refresh
+./install-legacy.sh box --calendar-refresh
 vultimail-dav --help | grep -q -- '--device-calendars'
 cmp deploy/calendar_invites.py "$base/calendar_invites.py"
 cmp deploy/owner.py "$base/owner.py"
@@ -119,4 +119,4 @@ for funnel in (False,True):
 PY
 [[ $(sha256sum "$cfg") == "$before" ]]
 rm "$cfg" "$base/dav-fixture"
-./install.sh box --dav-only
+./install-legacy.sh box --dav-only

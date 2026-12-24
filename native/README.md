@@ -1,38 +1,59 @@
-# Native Linux staging package
+# Native Linux installation
 
-Build with `native/package-linux.sh` on Linux ARM64 or x86-64. It requires
-Blood 0.0.22, Go 1.25+ with cgo, a C compiler, libcurl development files,
-binutils, the Clang AddressSanitizer runtime (libclang-rt-18-dev on
+Use a fresh Ubuntu or Debian systemd host on ARM64 or x86-64. This
+installer deploys the programs and units. Enrollment, private policy and
+activation are separate. It will refuse an existing VultiMail installation.
+It does not translate existing credentials, settings or approvals.
+
+## Build from a trusted checkout
+
+Use Blood 0.0.22, Go 1.25+ with cgo, a C compiler, libcurl development
+files, binutils, the Clang AddressSanitizer runtime (libclang-rt-18-dev on
 Ubuntu 24.04) and standard GNU tools. The first build fetches dependencies.
-The archive contains four native programs and user unit templates.
-It excludes Python, the reference SDK, mock transports and credentials.
-Check a trusted archive's contents with `sha256sum -c SHA256SUMS` from
-the extracted directory. The manifest checks integrity, not provenance.
+Run as a regular user from the repository root.
 
-The package does not activate or replace installed services. The owner
-and DAV server require private configuration. See proton/AUTHENTICATED.md,
-proton/aliases/README.md and dav-blood/README.md in the source tree.
-Runtime dependencies include system libraries, trusted CAs, libcurl,
-GnuPG for the protected session and a TLS proxy for external DAV.
-The user units expect binaries in ~/.local/libexec. The MCP worker
-expects a systemd credential named config.json and a dedicated worker
-UID matching the owner policy. Never give it the owner credentials.
-Do not mix the fixed owner sockets with existing running installations.
+```sh
+./install.sh --build
+```
 
-Live interoperability and complete suite coverage are pending. This
-archive is for isolated staging. Keep the existing installation for
-workflows unsupported by the native owner.
+The archive contains a Blood installer, four native service programs,
+systemd units, licenses, shell launchers and a sample TLS proxy configuration.
+Python is absent from the build, archive and runtime. The source checkout
+retains the reference implementation and its test harness.
 
-## Inspect an installation tree
+## Install on a fresh host
 
-From the extracted archive, run `./stage.sh /absolute/new-root owner-login`
-with a nonexistent destination. This prepares a tree for inspection,
-including the stdio relay (requires socat), system and user units and
-all four binaries. It never runs them. It assumes /home/owner-login.
-The system socket uses the existing vultimail-clients group. The service
-uses a dedicated non-login vultimail-worker user with a stable UID, as
-required by the owner socket policy. The staging tree does not create
-users, groups, runtime directories or configuration. Ownership in the
-tree belongs to the invoking user. Deployment needs root ownership for
-system files and owner ownership for private files. Do not copy this
-tree over a running VultiMail installation.
+Install socat, GnuPG, tzdata, libcurl and trusted CA certificates. Provide
+two different existing unprivileged accounts. Use trusted source and
+archives only. Verify the archive digest independently before extracting.
+The included checksums detect corruption but cannot authenticate a release.
+
+From the source tree after building, run
+`sudo ./install.sh BOT_LINUX_USER --owner OWNER_LINUX_USER`.
+From a trusted extracted archive instead, change into `vultimail-native`,
+check `sha256sum -c SHA256SUMS`, then run
+`sudo ./install BOT_LINUX_USER --owner OWNER_LINUX_USER`.
+
+The installer creates a non-login vultimail-worker account, adds the bot
+to vultimail-clients, creates private policy and socket directories, and
+installs root-owned executables under /opt/vultimail-native/libexec. User
+units in /etc/systemd/user are restricted to the specified owner UID.
+Restart the bot login to pick up group membership. On error inspect any
+partially installed files and accounts before retrying. There is no
+automatic rollback.
+
+The services remain disabled. Before enabling any units, the owner must
+prepare private settings, including a protected Proton session, a matching
+worker_uid and root-owned /etc/vultimail/config.json for the worker.
+Consult proton/AUTHENTICATED.md, proton/aliases/README.md, dav-blood/README.md
+and native/COVERAGE.md in the source tree. Never give the worker the owner's
+credentials. External DAV also needs a TLS proxy. Live interoperability
+and automated native enrollment are pending.
+
+## Inspect without installing
+
+From the extracted directory run `./install --stage /absolute/new-root owner-login`
+as a regular user. This creates a separate inspection tree with the original
+per-user templates, binaries and relay. No accounts or groups are created.
+The host installer rewrites the unit executable paths and restricts them
+to the owner. Do not copy the inspection tree over a running installation.
