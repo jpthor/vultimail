@@ -63,7 +63,15 @@ cp "$temp/staged" "$family"
 "$admin" --commit-upgrade
 [[ ! -e $base/pending-release && $(state) == "$before" ]]
 deny "$admin" --rollback-upgrade
-for binary in libexec/*; do cmp "$binary" "$base/$binary"; done
+# systemd provides its own activation and credential delivery. The standalone
+# supervisor is installed only by --migrate-container.
+for binary in libexec/*; do
+    if [[ $binary == libexec/vultimail-container ]]; then
+        [[ ! -e $base/$binary && ! -L $base/$binary ]]
+    else
+        cmp "$binary" "$base/$binary"
+    fi
+done
 systemd-analyze verify "/etc/systemd/system/$name"{.socket,@.service}
 if systemctl is-active --quiet "$name.socket"; then exit 1; fi
 echo 'Native upgrade, owner restrictions, configuration preservation, rollback and commit passed.'
