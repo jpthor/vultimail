@@ -12,6 +12,11 @@ blood/build-linux.sh
 blood/verify-linux.sh
 tests/verify_worker.sh
 proton/transport/build.sh --mock --check
+export VULTIMAIL_AUTH_MOCK_BIN="$PWD/proton/build/vultimail-auth-mock"
+export VULTIMAIL_BLOOD_BIN="$PWD/dist/vultimail-blood-linux-$arch"
+tests/check_enrollment.sh
+tests/check_native_mcp.sh
+(cd proton/crypto && GOWORK=off go test -tags vmfixture -count=1 -run ^TestDriveACL$ .)
 proton/transport/build.sh
 proton/aliases/build.sh --mock
 tests/check_aliases.sh
