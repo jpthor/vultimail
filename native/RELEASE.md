@@ -2,7 +2,7 @@
 
 This package includes the VultiMail MCP worker, the ProtonLite owner
 (`vultimail-auth`), the DAV gateway, the optional SimpleLogin adapter,
-the installer and systemd units. Each service keeps its own permissions.
+the import and backup utility, the installer and systemd units. Each service keeps its own permissions.
 There is no Python runtime. Host dependencies and private configuration
 are still required.
 
@@ -30,11 +30,17 @@ are still required.
 ## Before cutover
 
 Check [coverage and limitations](native/COVERAGE.md) and the
-[workflow audit](native/AUDIT.md). In particular, private DAV enrollment
-requires a separately prepared, pinned candidate file. The installer
-does not generate that file or provision SimpleLogin credentials.
+[workflow audit](native/AUDIT.md). Use the [owner candidate exporter](proton/ENROLLMENT.md#prepare-a-dav-device)
+to pin a DAV device. See [additional permissions](native/README.md#review-an-access-change)
+for SimpleLogin, sender approvals and filters.
 Keep the existing service available for rollback. Live account and phone
 interoperability remain unverified.
+
+## Maintenance
+
+- [Upgrade and rollback](native/UPGRADE.md)
+- [Encrypted backups and selective restore](native/RECOVERY.md)
+- [Resumable Android contact import](native/IMPORT.md)
 
 ## Service guides
 

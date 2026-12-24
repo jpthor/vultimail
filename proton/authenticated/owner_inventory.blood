@@ -26,7 +26,16 @@ priv fn available_senders(raw:str) -> Option<Vec<str>> {
     while it.next(doc.root()) is .Some(row) {
         if unsigned_arg(row,"Status",0)!=1 || unsigned_arg(row,"Send",0)!=1 {continue}
         let keys=row.get("Keys") ?? continue
-        if !keys.is_array() || keys.len()==0 {continue}
+        if !keys.is_array() || keys.len()==0 || keys.len()>64 {continue}
+        let primary=0u64
+        let usable=false
+        let entries=keys.elems()
+        while entries.next(keys) is .Some(key) {
+            if unsigned_arg(key,"Primary",0)!=1 {continue}
+            primary+=1
+            usable=unsigned_arg(key,"Active",1)==1 && provider_string(key,"PrivateKey")!=""
+        }
+        if primary!=1 || !usable {continue}
         let address=provider_string(row,"Email")
         if !address_allowed(address) || !seen.insert(filter_fold(address)) {return .None}
         senders.push(move address)
@@ -189,6 +198,6 @@ test "calendar inspection projects only metadata and rejects ambiguous inventori
     assert rows.contains("\"owner\":null") && rows.contains("(unnamed)")
     let duplicate=OwnerInventory {}
     assert !list_owner_calendars(mut duplicate,raw.replace("\"new\"","\"old\""),true)
-    let senders=available_senders(r#"[{"Email":"ok@example.org","Status":1,"Send":1,"Keys":[{}]},{"Email":"readonly@example.org","Status":1,"Send":0,"Keys":[{}]}]"#) ?? {assert false;return}
+    let senders=available_senders(r#"[{"Email":"ok@example.org","Status":1,"Send":1,"Keys":[{"Primary":1,"PrivateKey":"test"}]},{"Email":"missing@example.org","Status":1,"Send":1,"Keys":[{}]},{"Email":"readonly@example.org","Status":1,"Send":0,"Keys":[{}]}]"#) ?? {assert false;return}
     assert senders.len()==1 && senders[0]=="ok@example.org"
 }

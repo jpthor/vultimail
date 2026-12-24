@@ -48,7 +48,7 @@ login 123456 --renew-login
 [[ ! -s $work/out && $(ls -di "$target") != "$before" ]]
 unset VM_ENROLL_FIXTURE
 printf '%s\n' '{"Code":1000,"User":{"ID":"fixture-owner"}}' > "$work/users.json"
-printf '%s\n' '{"Code":1000,"Addresses":[{"Email":"fixture@example.invalid","Status":1,"Send":1,"Keys":[{"ID":"private-key-id"}]}]}' > "$work/addresses.json"
+printf '%s\n' '{"Code":1000,"Addresses":[{"Email":"fixture@example.invalid","Status":1,"Send":1,"Keys":[{"ID":"private-key-id","Primary":1,"PrivateKey":"fixture"}]}]}' > "$work/addresses.json"
 "$bin" --unlock
 "$bin" --check-access
 "$bin" --identity > "$work/out"
@@ -77,6 +77,8 @@ printf '%s\n' '{"user_id":"fixture-owner","previous":[],"enable":true}' > "$work
 deny --refresh-senders "$work/sender"
 cp "$work/addresses.json" "$work/primary"
 printf '%s\n' '{"Code":1000,"Addresses":[{"Email":"fixture@example.invalid","Status":1,"Send":1,"Keys":[{}]},{"Email":"extra@example.invalid","Status":1,"Send":1,"Keys":[{}]}]}' > "$work/addresses.json"
+deny --refresh-senders "$work/sender"
+printf '%s\n' '{"Code":1000,"Addresses":[{"Email":"fixture@example.invalid","Status":1,"Send":1,"Keys":[{"Primary":1,"PrivateKey":"test"}]},{"Email":"extra@example.invalid","Status":1,"Send":1,"Keys":[{"Primary":1,"PrivateKey":"test"}]}]}' > "$work/addresses.json"
 cp "$work/addresses.json" "$work/all"
 silent() {
     "$bin" "$@" > "$work/out" 2>&1

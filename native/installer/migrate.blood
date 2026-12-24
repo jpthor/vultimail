@@ -88,6 +88,7 @@ fn admin(op:str) -> bool needs { std.sys.Stdio, std.os.Libc } fails { std.os.Err
     let lock=std.os.open("/etc/$name",std.os.O_RDONLY | std.os.O_CLOEXEC | std.os.o_nofollow(),0)?
     defer std.os.close(move lock)?
     std.os.flock(lock,.ExclusiveNonBlocking)?
+    if std.os.exists("/opt/vultimail-native/pending-release")? {return false}
     let dest="/etc/$name/config.json"
     if op=="--commit-access" || op=="--rollback-access" {return finish_access(dest,op=="--rollback-access")?}
     let input=std.bytes.Bytes.new()
@@ -97,7 +98,7 @@ fn admin(op:str) -> bool needs { std.sys.Stdio, std.os.Libc } fails { std.os.Err
     if policy_command(op) {return change_access(dest,parts[0],op,data)?}
     let next=parse_scope(data)
     if !next.ok || std.json.encode(next.uid)!=parts[0] || next.token==std.text.repeat("0",64) ||
-       !alias_token(next) || (migration && !narrower(old,next)) {return false}
+       !alias_ready(data,next) || (migration && !narrower(old,next)) {return false}
     create_private("/etc/$name/config.json",data)?
 }
 

@@ -1,44 +1,38 @@
-# One-package workflow audit
+# Workflow regression audit
 
-The evidence comes from tracked tests, setup guides and fixes in the
-[Python reference](https://github.com/jpthor/vultimail/tree/1952659)
-and a review of the native code at `a8c6253`. The phone and account scenarios
-are regression fixtures. They do not establish usage frequency or live
-compatibility. See [current coverage](COVERAGE.md) for the 104-tool contract
-and its limits.
+The reference is [1952659](https://github.com/jpthor/vultimail/tree/1952659).
+The [coverage matrix](COVERAGE.md) covers discovery and dispatch. These
+additional tests exercise historical workflows and failure cases with
+synthetic identities. They do not measure frequency of use or certify
+live interoperability.
 
-## Checks restored in this pass
+## Setup, upgrades and DAV
 
-- The release includes the connector, MCP example, permission guide, DAV
-  JSON and TOML instructions, staging proxy and service guides. The package
-  check verifies the binaries, units, manifest and relative guide links.
-- `TestOwnerBoundary` in `proton/crypto/worker_contract_test.go` restores
-  five cases from `tests/test_authenticated_owner.py` and
-  `tests/test_authenticated_mcp.py`. Wrong accounts and overexposed policies
-  must fail silently before listening. After token rotation both unread
-  listing and search must work. An uppercase domain block must hide both
-  results. Denying mail in the owner must override worker discovery.
-
-## Resolve before relying on a new installation
-
-| Workflow | Evidence and risk | Next acceptance test |
-| --- | --- | --- |
-| First DAV device | `dav-blood/manage.blood` consumes a pinned `candidate.json`. Owner initialization writes policy and worker files. The package lacks a private candidate generator. | Start with an empty private directory. Generate a candidate from approved account and calendar pins, enroll, check, pair and discover. Reject a mismatched pin and a preexisting target. Repeat for contacts only. |
-| Owner restart and family accounts | In `proton/authenticated/main.blood`, worker-enabled owners use one fixed socket and refuse an existing path. The standalone configuration supports multiple users. Restart after abrupt termination and simultaneous owner startup need verification. | Stop the synthetic owner during a scan, restart and verify reconnection. Protect a live listener. Run two isolated owner processes with overlapping device names and verify cross-account denial. |
-| Phone discovery during initial sync | Legacy `tests/test_dav.py::test_cold_pixel_discovery_and_bulk_sync` and fixes `ca64888`, `4fa3d9c` block the final page of 2,969 cards. Native collection discovery enters the same scan queue as a report. Root discovery alone misses this case. | Pause the final page. Require collection OPTIONS 200 and depth-zero PROPFIND 207 without a stale token. Resume, multiget 50 cards and verify phone-only records. Repeat with a slow calendar on the same mock-linked owner. |
-| SimpleLogin provisioning | `native/installer/migrate.blood` rejects a nonempty SimpleLogin token even for fresh configuration. Shipping the adapter does not enable its 13 tools. | Cover independently approved fresh provisioning and denial of unapproved migration grants. Verify capabilities with the synthetic alias socket. |
-| Upgrade and role separation | The installer refuses an existing native installation and writes worker configuration once. Legacy preflight checked owner membership in the client group. | Exercise upgrade and rollback while preserving device and scope data. Refuse legacy migration with the owner in the bot group. Verify separate approvals for new senders and filter access, including rollback on a failed probe (`7d0174a`). |
-
-## More historical regressions to port
-
-| Reference | Scenario to reproduce offline |
+| Historical risk | Current check |
 | --- | --- |
-| `tests/test_authenticated_outgoing.py` | Change Reply-To after a scheduled preview and verify no draft. Check immediate reply-all with no schedule grant, exclusion of self and Bcc, Cc and ParentID. Refuse implicit plaintext downgrade and inspect the encrypted forwarded EML. |
-| `tests/test_authenticated_filters.py` | Reject provider check issues, stale rules and duplicate reorder IDs. Verify the entire order, pause, resume, replace and delete through the owner socket. |
-| `tests/test_authenticated_mail.py`, `tests/test_native_arrival.py`, `tests/test_protonlite.py` | Exercise empty poll, batch continuation, changed source folder, per-message failure, redacted verification result and a draft forward. |
-| `tests/test_dav.py::test_rate_limit_and_late_commit_on_resume` (`ea7c99f`) | Simulate an interrupted 2,941-contact import. Of 100 writes, 96 commit immediately and one later. Reconcile UIDs before retrying only the remaining three. Refuse collisions. |
-| `tests/test_backup.py` (`b103229`) | Restore only missing contacts and events from encrypted backup. Reject remapped calendars and reconcile ambiguous writes. Contact merge undo and Drive versions do not cover this workflow. |
+| Incomplete archive | `native/check-package.sh` compares all shipped files with the manifest and checks executables, templates and local guide links before and after archiving. |
+| Owner mismatch or overexposed policy | `TestOwnerBoundary` requires silent refusal before listening. It verifies token rotation, blocked domains and owner denial through MCP. |
+| No pinned DAV candidate or isolated family accounts | `tests/check_enrollment.sh` and `TestDAVBootstrap` cover owner export, two DAV-only accounts, separate sockets, restart and discovery. `TestOwnerSharedRestart` covers stale socket recovery and protecting a live listener. See [private enrollment](../proton/ENROLLMENT.md). |
+| Cold Android sync, fixes `ca64888` and `4fa3d9c` | `dav-blood/gateway_test.go` checks discovery during a stalled 2,969-card inventory, missing sync tokens, a 50-card multiget and delayed calendar scans. Collection OPTIONS can bypass inventory. Same-collection work remains serialized. |
+| Alias setup and sender refresh, fix `7d0174a` | `tests/native_access_linux.sh` exercises a fresh alias policy, owner-UID stats socket, credential separation, stale worker refusal and rollback. Owner tests cover interrupted changes and active sender inventory. |
+| Replacing an existing installation | `tests/native_upgrade_linux.sh` exercises the [upgrade procedure](UPGRADE.md), including a missing old template or utility, refusal of a substituted path, preservation of configuration and rollback before commit. |
 
-Run these cases with generated identities, private temporary directories
-and the mock-linked owner. Keep production credentials, live delivery and
-device configuration outside automated tests.
+## Mail, import and recovery
+
+| Historical workflow | Current check |
+| --- | --- |
+| Reviewed reply-all and encrypted forwarding | `proton/crypto/mail_delivery_test.go` and related fixtures check stale recipients, immediate and scheduled replies, Bcc and self exclusion, recipient classification and signed encrypted EML round trips. |
+| Filters and arrivals | `proton/crypto/mail_regression_test.go` and the worker fixtures exercise provider check failures, order changes, rule lifecycle, stale folder membership, per-message failures, cursors and polling through draft creation. |
+| Interrupted 2,941-contact import, fix `ea7c99f` | `native/tools/import_test.go` exercises throttling, a partially acknowledged batch and a late commit. The [importer](IMPORT.md) reconciles UIDs before another write. |
+| Encrypted backup and recovery, fix `b103229` | `native/tools/backup_test.go` independently opens a v1 archive, writes a compatible fixture, checks tampering, extracts exact records, selects a missing UID, rejects changed inventory and calendar pins, and simulates a lost response. Blood tests cover detached records across windows and exclusions from [automatic restore](RECOVERY.md). |
+
+## Boundaries
+
+The Linux release build uses mock-linked programs with temporary state.
+Run privileged installation checks only in a disposable systemd guest.
+The tests do not activate production units or exercise a real GPG key,
+provider account, external alias service, TLS route or physical phone.
+Synthetic device grants exercise discovery without disclosing a password.
+Phone pairing and live sender confirmation still require the owner.
+A provider can change records between reconciliation and submission. Stop
+after an uncertain write and inspect the current state before proceeding.

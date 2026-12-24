@@ -321,3 +321,87 @@ func TestImport(t *testing.T) {
 		})
 	}
 }
+
+// Check the full JSON-RPC framing and defaults with the compiled worker.
+// The relay here is a temporary wrapper around the test socket. Only the
+// mock-linked CLI and mock owner may participate. This is preview-only.
+func TestImportWorkerPreview(t *testing.T) {
+	bin, owner, worker := os.Getenv("VULTIMAIL_TOOLS_MOCK_BIN"), os.Getenv("VULTIMAIL_AUTH_MOCK_BIN"), os.Getenv("VULTIMAIL_BLOOD_BIN")
+	if worker == "" || owner == "" || bin == "" {
+		t.Skip("requires all three synthetic binaries")
+	}
+	if !filepath.IsAbs(worker) || !filepath.IsAbs(bin) || !filepath.IsAbs(owner) || filepath.Base(bin) != "vultimail-tools-mock" || filepath.Base(owner) != "vultimail-auth-mock" {
+		t.Fatal("invalid synthetic executable")
+	}
+	d, err := os.MkdirTemp("/tmp", "vm-import-stack-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(d)
+	write := func(path string, value any) {
+		b, err := json.Marshal(value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(d+"/"+path, b, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const email = "fixture@example.invalid"
+	fp, token := strings.Repeat("A", 40), strings.Repeat("a", 64)
+	grants := []string{"contact_details", "contact_edit", "contact_create"}
+	write("config.json", obj{"backend": "protonlite", "protonlite": obj{"uid": os.Geteuid(), "token": token, "services": []string{"contacts", "calendar"}, "grants": append(grants, "event_edit")}})
+	write("policy.json", obj{"fingerprint": fp, "token": token, "user_id": "fixture-owner", "address": email, "mail": true, "blocked_senders": []string{}, "contacts": true, "worker_contacts": true, "contact_grants": grants, "worker_calendar": true, "calendar_id": "test-calendar"})
+	write("calendars.json", obj{"Code": 1000, "Calendars": []obj{{"ID": "test-calendar"}}})
+	event := obj{"ID": "e1", "StartTime": 1798106400, "EndTime": 1798110000, "SharedEvents": []obj{{"Type": 0, "Data": "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:demo\r\nDTSTART:20261224T100000Z\r\nDTEND:20261224T110000Z\r\nSUMMARY:Fixture meeting\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"}}}
+	write("events.json", obj{"Code": 1000, "Events": []obj{event}})
+	write("event.json", obj{"Code": 1000, "Event": event})
+	write("protonlite-session."+fp+".gpg", obj{"version": 1, "uid": "fixture-uid", "username": email, "access_token": "fixture-access", "refresh_token": "fixture-refresh", "salted_key_pass": ""})
+	write("users.json", obj{"Code": 1000, "User": obj{"ID": "fixture-owner"}})
+	write("addresses.json", obj{"Code": 1000, "Addresses": []obj{{"Email": email, "Status": 1, "ID": "fixture-address"}}})
+	write("emails.json", obj{"Code": 1000, "Total": 0, "ContactEmails": []obj{}})
+	write("index0.json", obj{"Code": 1000, "Total": 0, "Contacts": []obj{}})
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	server := exec.CommandContext(ctx, owner)
+	server.Env = []string{"VULTIMAIL_AUTH_DIR=" + d, "VULTIMAIL_MOCK_DIR=" + d, "VM_BULK=1"}
+	if err := server.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { server.Process.Kill(); server.Wait() }()
+	for i := 0; i < 500; i++ {
+		if _, err := os.Stat(d + "/socket"); err == nil {
+			break
+		}
+		if i == 499 {
+			t.Fatal("missing owner socket")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	script := "#!/bin/sh\nexport CREDENTIALS_DIRECTORY=" + d + " VULTIMAIL_TEST_SOCKET=" + d + "/socket\nexec '" + strings.ReplaceAll(worker, "'", "'\\''") + "'\n"
+	if err := os.WriteFile(d+"/relay", []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	source := []byte("BEGIN:VCARD\nVERSION:2.1\nFN:Test\nEND:VCARD\n")
+	if err := os.WriteFile(d+"/input", source, 0600); err != nil {
+		t.Fatal(err)
+	}
+	proc := exec.CommandContext(ctx, bin, "import", d+"/input", "--account", email, "--expected", "1", "--sha256", fmt.Sprintf("%x", sha256.Sum256(source)))
+	proc.Env = []string{"VULTIMAIL_TOOLS_RELAY=" + d + "/relay"}
+	out, err := proc.CombinedOutput()
+	if err != nil || !bytes.Contains(out, []byte("Already verified 0, remaining 1.")) || bytes.Contains(out, []byte(email)) {
+		t.Fatal("native preview failed", err)
+	}
+	for _, args := range [][]string{
+		{"keygen", d + "/key"},
+		{"create", d + "/archive", "--key", d + "/key", "--contacts", "--account", email, "--calendar", "default", "--start", "2026-12-24", "--end", "2026-12-25"},
+		{"inspect", d + "/archive", "--key", d + "/key"},
+	} {
+		cmd := exec.CommandContext(ctx, bin, append([]string{"backup"}, args...)...)
+		cmd.Env = proc.Env
+		result, err := cmd.CombinedOutput()
+		if err != nil || bytes.Contains(result, []byte(email)) || bytes.Contains(result, []byte("Fixture meeting")) || args[0] != "keygen" && (!bytes.Contains(result, []byte("default 1")) || !bytes.Contains(result, []byte("contacts 0"))) {
+			t.Fatalf("worker backup %s failed %v", args[0], err)
+		}
+	}
+}
