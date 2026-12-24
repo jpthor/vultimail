@@ -1,0 +1,54 @@
+#!/bin/bash
+# Builds from source without Python or a configured account. Never activates services.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+export LC_ALL=C BLOOD_CPU=generic
+case "$(uname -sm)" in
+    'Linux x86_64') arch=x86_64; machine=3e00 ;;
+    'Linux aarch64') arch=arm64; machine=b700 ;;
+    *) exit 2 ;;
+esac
+blood/build-linux.sh
+blood/verify-linux.sh
+tests/verify_worker.sh
+proton/transport/build.sh --mock --check
+proton/transport/build.sh
+proton/aliases/build.sh --mock
+tests/check_aliases.sh
+proton/aliases/build.sh
+(cd dav-blood && blood pkg fetch && blood check && blood test && blood test --seeds 2000 && blood test --asan && blood test --release && blood build --release -o davpilot)
+stage=$(mktemp -d dist/.native.XXXXXXXX)
+trap 'rm -rf -- "$stage"' EXIT
+root="$stage/vultimail-native"
+mkdir -p "$root"/{libexec,systemd/user,systemd/system,licenses}
+install -m755 "dist/vultimail-blood-linux-$arch" "$root/libexec/vultimail-blood"
+install -m755 proton/build/vultimail-{auth,aliases} "$root/libexec/"
+install -m755 dav-blood/davpilot "$root/libexec/vultimail-dav-blood"
+for file in "$root"/libexec/*; do
+    [[ $(od -An -tx1 -j18 -N2 "$file" | tr -d ' \n') == "$machine" ]]
+    readelf -d "$file" > "$stage/linked"
+    if grep -qi python "$stage/linked"; then exit 1; fi
+done
+install -m644 proton/deploy/vultimail-{auth.service,aliases.socket,aliases@.service} dav-blood/deploy/vultimail-dav-blood.service "$root/systemd/user/"
+install -m644 native/system/* "$root/systemd/system/"
+install -m755 native/stage.sh deploy/vultimail-mcp "$root/"
+install -m644 dav-blood/deploy/Caddyfile native/README.md "$root/"
+install -m644 proton/LICENSE proton/crypto/GO-SRP-LICENSE.txt deploy/PROTONLITE-NOTICES.md "$root/licenses/"
+(cd proton/crypto && GOWORK=off go list -mod=readonly -deps -f '{{with .Module}}{{if not .Main}}{{.Path}} {{.Version}} {{.Dir}}{{end}}{{end}}' . | sort -u) > "$stage/modules"
+while read -r module version directory; do
+    [[ -n $module ]] || continue
+    printf '%s %s\n' "$module" "$version" >> "$root/licenses/modules.txt"
+    for license in "$directory"/{LICENSE*,COPYING*,NOTICE*}; do
+        [[ -f $license ]] || continue
+        install -m644 "$license" "$root/licenses/${module//\//_}-${license##*/}"
+    done
+done < "$stage/modules"
+install -m644 "$(go env GOROOT)/LICENSE" "$root/licenses/Go-LICENSE"
+(cd "$root" && sha256sum stage.sh vultimail-mcp libexec/* systemd/system/* systemd/user/* licenses/* README.md Caddyfile > SHA256SUMS && sha256sum --check SHA256SUMS)
+"$root/stage.sh" "$PWD/$stage/check" fixture
+[[ -x $stage/check/home/fixture/.local/libexec/vultimail-auth ]]
+[[ -x $stage/check/opt/vultimail-native/libexec/vultimail-blood ]]
+archive="dist/vultimail-native-linux-$arch.tar.gz"
+tar --owner=0 --group=0 --numeric-owner --sort=name --mtime=@0 -C "$stage" -cf - vultimail-native | gzip -n > "$stage/package"
+mv -fT "$stage/package" "$archive"
+sha256sum "$archive"
