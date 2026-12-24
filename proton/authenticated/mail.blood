@@ -111,7 +111,7 @@ fn metadata(mut a: Account, args: std.json.DocNode) -> str needs { Vault, Proton
         let date = std.time.format_rfc3339(std.time.Timestamp { ns: stamp.to_i64() * 1000000000 }).replace("Z","+00:00")
         let token = ""
         let id_field = ""
-        if a.content || a.organize || a.grants.contains("send") || a.grants.contains("draft") {
+        if a.content || a.organize || a.grants.contains("send") || a.grants.contains("draft") || a.grants.contains("attachments") {
             token = issue_handle(mut a,"mail-$label",ids[index])
             if token == "" { return "null" }
             id_field = ",\"message_id\":${quoted(token)}"
