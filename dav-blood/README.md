@@ -99,7 +99,7 @@ No public fixture credentials are accepted in this mode. The scopes
 allow contact or calendar mutations as described below. Atomically replace the file to update or
 revoke devices. An empty list disables all access. Changing owner or window
 settings requires a restart. See the synthetic configuration in
-[the HTTP tests](../proton/crypto/calendar_override_test.go) for a complete example.
+[the HTTP tests](https://github.com/jpthor/vultimail/blob/a8c6253/proton/crypto/calendar_override_test.go) for a complete example.
 
 Each authorized collection request refreshes only its own collection.
 The gateway checks the peer UID before sending a token and checks the
@@ -398,7 +398,7 @@ For changes to a series schedule, submit the complete reviewed master via
 `save_event`. Pinned `delete_event` requires
 `worker_event_delete` in addition to the edit permissions. Use the
 `read_event` ETag as the reviewed snapshot. The
-[calendar tests](../proton/crypto/calendar_override_test.go) exercise these
+[calendar tests](https://github.com/jpthor/vultimail/blob/a8c6253/proton/crypto/calendar_override_test.go) exercise these
 paths with generated keys and mock HTTP responses only.
 
 ## Optional Linux staging templates

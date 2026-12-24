@@ -1,7 +1,7 @@
 # Native coverage and regression audit
 
 The reference is [1952659](https://github.com/jpthor/vultimail/tree/1952659).
-The [worker regression test](../blood/arguments.blood) checks all 104 visible
+The [worker regression test](https://github.com/jpthor/vultimail/blob/a8c6253/blood/arguments.blood) checks all 104 visible
 tools under a fully authorized synthetic policy. It hashes the ordered
 discovery JSON including defaults, schemas and annotations. A route review
 accounted for 82 direct operations, seven translated queries, 13 SimpleLogin

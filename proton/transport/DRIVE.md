@@ -1,7 +1,7 @@
 # Native Drive sharing and file versions
 
 The authenticated owner implements Drive membership, copy sharing and versioning
-operations in the [MCP catalog](../../blood/catalog.blood). Sharing publishes
+operations in the [MCP catalog](https://github.com/jpthor/vultimail/blob/a8c6253/blood/catalog.blood). Sharing publishes
 a new encrypted copy in an existing dedicated shared folder. Versioning
 uses the VultiMail snapshot directory. Direct access control has its own
 grant. Public links and provider revision history remain unchanged.

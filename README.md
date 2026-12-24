@@ -18,6 +18,8 @@ libraries, GnuPG and libcurl.
 
 The installer leaves services disabled. Live interoperability remains
 unverified. Review [coverage and limits](native/COVERAGE.md) before rollout.
+The [workflow audit](native/AUDIT.md) tracks remaining setup and regression
+gaps against historical phone, mailbox and recovery scenarios.
 Use [CalDAV series editing](dav-blood/README.md) for detached occurrences
 and [Drive access control](proton/transport/DRIVE.md#direct-access-control)
 for reviewed membership changes.

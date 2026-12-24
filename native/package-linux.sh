@@ -41,7 +41,7 @@ done
 install -m644 proton/deploy/vultimail-{auth.service,aliases.socket,aliases@.service} dav-blood/deploy/vultimail-dav-blood.service "$root/systemd/user/"
 install -m644 native/system/* "$root/systemd/system/"
 install -m755 native/stage.sh deploy/vultimail-mcp "$root/"
-install -m644 dav-blood/deploy/Caddyfile native/README.md proton/ENROLLMENT.md "$root/"
+native/package-guides.sh "$root"
 install -m644 proton/LICENSE proton/crypto/GO-SRP-LICENSE.txt deploy/PROTONLITE-NOTICES.md "$root/licenses/"
 (cd proton/crypto && GOWORK=off go list -mod=readonly -deps -f '{{with .Module}}{{if not .Main}}{{.Path}} {{.Version}} {{.Dir}}{{end}}{{end}}' . | sort -u) > "$stage/modules"
 while read -r module version directory; do
@@ -53,12 +53,16 @@ while read -r module version directory; do
     done
 done < "$stage/modules"
 install -m644 "$(go env GOROOT)/LICENSE" "$root/licenses/Go-LICENSE"
-(cd "$root" && sha256sum install stage.sh vultimail-mcp libexec/* systemd/system/* systemd/user/* licenses/* README.md ENROLLMENT.md Caddyfile > SHA256SUMS && sha256sum --check SHA256SUMS)
+(cd "$root" && sha256sum install stage.sh vultimail-mcp libexec/* systemd/system/* systemd/user/* licenses/* *.md Caddyfile mcp.example.json native/*.md dav-blood/{README.md,deploy/*} proton/{*.md,aliases/*.md,deploy/*,transport/*.md} > SHA256SUMS)
+native/check-package.sh "$root"
 dest="$PWD/$stage/check"
 (cd "$root" && ./install --stage "$dest" fixture)
 [[ -x $stage/check/home/fixture/.local/libexec/vultimail-auth ]]
 [[ -x $stage/check/opt/vultimail-native/libexec/vultimail-blood ]]
 archive="dist/vultimail-native-linux-$arch.tar.gz"
 tar --owner=0 --group=0 --numeric-owner --sort=name --mtime=@0 -C "$stage" -cf - vultimail-native | gzip -n > "$stage/package"
+mkdir "$stage/extracted"
+tar -xzf "$stage/package" -C "$stage/extracted"
+native/check-package.sh "$stage/extracted/vultimail-native"
 mv -fT "$stage/package" "$archive"
 sha256sum "$archive" | tee "$archive.sha256"

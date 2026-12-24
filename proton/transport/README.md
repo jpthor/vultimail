@@ -94,7 +94,7 @@ the folder and sender policy. The owner issues each PUT once and checks the
 provider's single-message result. An error can leave the result uncertain.
 Inspect the source folder before attempting another action.
 
-The [mail tests](../../tests/check_native_mcp.sh) exercise only the
+The [mail tests](https://github.com/jpthor/vultimail/blob/a8c6253/tests/check_native_mcp.sh) exercise only the
 mock-linked owner with temporary inputs and ephemeral OpenPGP keys. Real
 account and provider interoperability are unverified.
 

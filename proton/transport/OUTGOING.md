@@ -26,7 +26,7 @@ Reply-To header or the sender, To and Cc. It excludes duplicate and
 account addresses and never includes Bcc.
 
 The first request returns a preview without creating a draft. Follow
-[the reviewed workflow](../../WORKFLOWS.md#mail-search-reply-all-and-scheduling).
+the approval steps below.
 Obtain explicit approval for the exact sender, expanded recipients, subject,
 body and delivery time before resubmitting with `confirmation`. One pending
 approval per owner covers scheduled mail and reply-all. Another preview

@@ -22,7 +22,7 @@ Only `proton/build/vultimail-auth-mock` runs in integration tests. Its
 transport and storage are replaced at link time. The fixture supplies
 ephemeral keys and a synthetic SRP peer. Never install the mock binary.
 To compile the real executable alone, run `proton/transport/build.sh`.
-See [transport](transport/README.md) and [Linux results](../benchmarks/LINUX.md).
+See [transport](transport/README.md).
 
 ## Service boundary
 
