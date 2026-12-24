@@ -238,10 +238,14 @@ before submission. The owner rechecks the UID and content digest. These
 checks cannot rule out a concurrent change at the provider after the
 last read.
 
-Use a single UTF-8 vCard with VERSION 3.0 or 4.0, UID, FN and optional
-EMAIL, TEL, ORG, TITLE or NOTE fields. Grouped fields, parameters and
-unsupported properties are rejected. The owner also checks the existing
-record layout. A successful create returns 201. A successful replace
+Use a single UTF-8 vCard with VERSION 3.0 or 4.0, UID and FN. A phone
+contact can omit EMAIL. The editor preserves groups, parameters, telephone
+values, labels, structured names and addresses, photos and vendor extensions.
+The signed public card contains the version, UID, FN, email addresses and
+product identifier. Other fields stay in the signed, encrypted card.
+The owner verifies the original signatures and matching UIDs before a
+replacement or deletion. It rejects nested cards, ambiguous fields and
+quoted-printable soft line breaks. A successful create returns 201. A successful replace
 or delete returns 204. Read back the resource to obtain its new ETag.
 The gateway sends one mutation and does not retry. On a lost response
 or service error, inspect the resource before issuing another write.
@@ -385,19 +389,28 @@ Daily, weekly, monthly and yearly rules support INTERVAL, COUNT or
 inclusive UNTIL, and up to 128 matching-type EXDATE values. Weekly BYDAY
 uses a Monday week start and must include DTSTART. Monthly and yearly
 rules follow the day of DTSTART, skipping months without that date.
-Time-range queries test occurrences and return the original series.
+Time-range queries test occurrences and return the original series by
+default. For supported local times, the server resolves each occurrence
+through the host's IANA time zone database.
 For series that begin before the configured window the remote listing
-must include RRule. Range overrides, other BY filters, non-default week starts, RDATE
-and local time zones remain unsupported. REPORT
-supports explicit property lists, unfiltered address book queries,
-calendar queries for the full calendar or VEVENT with an optional UTC
-range, and up to 64 direct-child multiget hrefs. Unsupported predicates
+must include RRule. Range overrides, other BY filters, non-default week starts
+and RDATE remain unsupported.
+
+PROPFIND supports named properties, `propname`, `allprop` and `include`.
+Unscanned collections report unavailable change tokens in a 503 property
+status. REPORT supports address book and VEVENT property and parameter
+filters, text and absence tests, CardDAV `anyof` and `allof`, partial field
+selection and up to 64 direct-child multiget hrefs. Partial responses keep
+the stored vCard version. For recurring calendars, [CalDAV expansion](https://www.rfc-editor.org/rfc/rfc4791.html#section-9.6.5)
+uses a bounded UTC window, applies exceptions and detached instances, and
+preserves the original resource ETag. The limits are 4,096 ordinary
+occurrences and 8 MiB of expanded data per resource. Unsupported predicates
 and cross-collection hrefs fail. OPTIONS omits full calendar-access
 and addressbook capability claims.
 
 Production work remains for automated device provisioning, TLS, concurrency,
 full DAV semantics,
-time zones, complex recurrence, broader filtering and phone interoperability. Live
+additional time zone formats, complex recurrence, broader filtering and phone interoperability. Live
 account validation is outstanding. Keep the server on loopback and out of
 production packaging until these gaps are addressed.
 
