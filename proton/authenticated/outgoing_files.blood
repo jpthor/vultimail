@@ -1,0 +1,150 @@
+namespace proton
+
+struct MailFile {
+    name: str,
+    mime: str,
+    key: str,
+    fields: str,
+}
+
+priv fn protect_file(auth: str, name: str, mime: str, encoded: str) -> Option<MailFile> needs { Vault } {
+    if name=="" || name.contains("/") || name!=clean_text(name,400) || encoded=="" { return .None }
+    let request = "{\"Action\":\"file\",\"Data\":${quoted(encoded)}}"
+    let material = obj(mail_bridge(auth,request,8388608))
+    if material.is_empty() { return .None }
+    let data = provider_string(material.root(),"Data")
+    let packet = provider_string(material.root(),"Packet")
+    let signature = provider_string(material.root(),"Signature")
+    let key = provider_string(material.root(),"Key")
+    if data=="" || packet=="" || signature=="" || key=="" { return .None }
+    let fields = "\"Data\":${quoted(data)},\"Packet\":${quoted(packet)},\"Signature\":${quoted(signature)}"
+    .Some(MailFile { name: name.clone(), mime: mime.clone(), key: move key, fields: move fields })
+}
+
+fn prepare_uploads(mut a: Account, args: std.json.DocNode, bytes: u64, auth: str) -> Option<Vec<MailFile>>
+    needs { Vault, ProtonCurl, std.sys.Random } {
+    let total = bytes
+    let out: Vec<MailFile> = []
+    if provider_bool(args,"forward_as_message") {
+        let eml = forwarded_eml(mut a,args)
+        total += eml.len()
+        if total>5242880 { return .None }
+        let .Some(file) = protect_file(auth,"forwarded.eml","message/rfc822",eml) else { return .None }
+        out.push(move file)
+    }
+    let event = provider_string(args,"invitation")
+    if event!="" {
+        let text = event.replace("\r\n","\n").trim()
+        if event.len()>100000 || event.contains("\x00") || !text.starts_with("BEGIN:VCALENDAR\n") ||
+            !text.ends_with("\nEND:VCALENDAR") { return .None }
+        let method = false
+        for line in text.split("\n") {
+            if std.text.upper(line).starts_with("METHOD:") {
+                if method || line!="METHOD:REPLY" { return .None }
+                method = true
+            }
+        }
+        if !method { return .None }
+        let encoded = mail_bridge("","{\"Action\":\"encode\",\"Text\":${quoted(event)}}",150000)
+        total += encoded.len()
+        if total>5242880 { return .None }
+        let .Some(file) = protect_file(auth,"reply.ics","text/calendar; method=REPLY",encoded) else { return .None }
+        out.push(move file)
+    }
+    if args.get("files") is .Some(files) && !files.is_null() {
+        if !files.is_object() || files.len()>10 { return .None }
+        let seen = Set.new<str>()
+        let it = files.fields()
+        while it.next(files) is .Some(pair) {
+            let path = pair.key_str()
+            let expected = pair.value.as_str() ?? ""
+            if !a.drive_grants.contains("download") || a.drive_root=="" || expected.len()!=64 ||
+               !safe_path(path) || !seen.insert(path.clone()) { return .None }
+            let doc = obj(drive_mail_file(mut a,path))
+            if doc.is_empty() || !std.crypto.ct_eq(expected,provider_string(doc.root(),"sha256")) { return .None }
+            let encoded = provider_string(doc.root(),"base64")
+            total += encoded.len()
+            if total>5242880 { return .None }
+            let parts = path.split("/")
+            let .Some(file) = protect_file(auth,parts[parts.len()-1],"application/octet-stream",encoded) else { return .None }
+            out.push(move file)
+        }
+    }
+    .Some(move out)
+}
+
+fn send_upload(a: Account, id: str, file: MailFile) -> str needs { Vault, ProtonCurl } {
+    let data = "{\"Action\":\"multipart\",\"Message\":${quoted(id)},\"Name\":${quoted(file.name)},\"Mime\":${quoted(file.mime)},${file.fields}}"
+    let request = "{\"op\":\"outgoing\",\"Data\":${quoted(data)}}"
+    let bytes = std.bytes.Bytes.zeroed(8388608)
+    let n = Vault.call(request,mut bytes.slice_mut(0,8388608))
+    if n==0 || n>8388608 { return "" }
+    let out = std.bytes.Bytes.zeroed(65536)
+    let used = ProtonCurl.upload_mail(a.uid,a.access,bytes.view_range(0,n),mut out.slice_mut(0,65536))
+    if used==0 || used>65536 { return "" }
+    let doc = obj(out.to_str_range(0,used) ?? "")
+    if doc.is_empty() || unsigned_arg(doc.root(),"Code",0)!=1000 { return "" }
+    let .Some(attachment) = doc.root().get("Attachment") else { return "" }
+    provider_string(attachment,"ID")
+}
+
+priv fn open_mail_file(a: Account, address: str, request: str) -> str needs { Vault } {
+    if !valid_handle(address) { return "" }
+    let doc = obj(a.addresses)
+    if doc.is_empty() || !doc.root().is_array() { return "" }
+    let it = doc.root().elems()
+    while it.next(doc.root()) is .Some(row) {
+        if provider_string(row,"ID")!=address || unsigned_arg(row,"Status",0)!=1 { continue }
+        let .Some(keys) = row.get("Keys") else { return "" }
+        if !keys.is_array() || keys.len()>64 { return "" }
+        let list = keys.elems()
+        while list.next(keys) is .Some(key) {
+            let auth = address_auth(a,key)
+            if auth=="" { continue }
+            let result = mail_bridge(auth,request,8388608)
+            if result!="" { return result }
+        }
+    }
+    ""
+}
+
+fn receive_attachment(mut a: Account, op: str, args: std.json.DocNode) -> str needs { Vault, ProtonCurl, std.sys.Random } {
+    let save = op=="save_attachment"
+    let text = op=="read_attachment"
+    if !text && !save && op!="download_attachment" { return "null" }
+    if !owner_fields(args,["message_id","folder","number","path"]) || save!=args.get("path").is_some() { return "null" }
+    let path = provider_string(args,"path")
+    if save && (a.drive_root=="" || !safe_path(path) || !a.drive_grants.contains("upload")) { return "null" }
+    let number = unsigned_arg(args,"number",0)
+    if number==0 || number>512 { return "null" }
+    let source = obj(outgoing_source(mut a,provider_string(args,"folder"),provider_string(args,"message_id")))
+    if source.is_empty() { return "null" }
+    let .Some(files) = source.root().get("Attachments") else { return "null" }
+    if !files.is_array() || files.len()>512 { return "null" }
+    let .Some(file) = files.at(number-1) else { return "null" }
+    let id = provider_string(file,"ID")
+    let packet = provider_string(file,"KeyPackets")
+    if !valid_handle(id) || packet=="" || unsigned_arg(file,"Size",0)>5242880 { return "null" }
+    let mime = clean_text(provider_string(file,"MIMEType"),400)
+    if mime=="" { mime = "application/octet-stream" }
+    if text {
+        mime = std.text.ascii_lower_str(mime.split(";")[0].trim())
+        if mime!="text/plain" && mime!="text/csv" && mime!="text/calendar" { return "null" }
+    }
+    let name = clean_text(provider_string(file,"Name"),400)
+    let data = obj(fetch(mut a,"/mail/v4/attachments/$id"))
+    if data.is_empty() { return "null" }
+    let encrypted = provider_string(data.root(),"Data")
+    let action = if text { "text" } else { "open" }
+    let request = "{\"Action\":\"$action\",\"Packet\":${quoted(packet)},\"Data\":${quoted(encrypted)}}"
+    let raw = open_mail_file(a,provider_string(source.root(),"AddressID"),request)
+    if raw.len()<3 || !raw.starts_with("{") || !raw.ends_with("}") { return "null" }
+    if save {
+        let doc = obj(raw)
+        if doc.is_empty() { return "null" }
+        let encoded = provider_string(doc.root(),"base64")
+        if encoded=="" { return "null" }
+        return drive_store_file(mut a,path,encoded,"application/octet-stream")
+    }
+    "{\"name\":${quoted(name)},\"type\":${quoted(mime)},${raw[1..raw.len()]}"
+}

@@ -1,0 +1,93 @@
+namespace proton
+
+struct SendTarget {
+    address: str,
+    internal: bool,
+    packets: Vec<str> = [],
+}
+
+priv fn wrap_session(key: str, armor: str) -> str needs { Vault } {
+    let input = "{\"Action\":\"wrap\",\"Key\":${quoted(key)},\"Public\":${quoted(armor)}}"
+    mail_bridge("",input,65536)
+}
+
+// A missing key or ambiguous recipient classification must never turn an
+// intended internal delivery into a clear delivery.
+fn send_target(mut a: Account, recipient: str, key: str, files: Vec<MailFile>) -> Option<SendTarget>
+    needs { Vault, ProtonCurl, std.sys.Random } {
+    let route = "/core/v4/keys?Email=${mail_query(recipient)}"
+    let info = obj(fetch(mut a,route))
+    if info.is_empty() { return .None }
+    let kind = unsigned_arg(info.root(),"RecipientType",0)
+    if kind==2 {
+        let .Some(rows) = info.root().get("Keys") else { return .None }
+        if !rows.is_array() || rows.len()!=0 { return .None }
+        return .Some(SendTarget { address: recipient.clone(), internal: false })
+    }
+    if kind!=1 { return .None }
+    let .Some(keys) = info.root().get("Keys") else { return .None }
+    if !keys.is_array() || keys.len()==0 { return .None }
+    let .Some(first) = keys.at(0) else { return .None }
+    let public = provider_string(first,"PublicKey")
+    let packet = wrap_session(key,public)
+    if packet.is_empty() { return .None }
+    let packets: Vec<str> = [move packet]
+    for file in files {
+        let wrapped = wrap_session(file.key,public)
+        if wrapped.is_empty() { return .None }
+        packets.push(move wrapped)
+    }
+    .Some(SendTarget { address: recipient.clone(), internal: true, packets: move packets })
+}
+
+priv fn clear_material(key: str) -> str {
+    "{\"Key\":${quoted(key)},\"Algorithm\":\"aes256\"}"
+}
+
+fn send_packages(targets: Vec<SendTarget>, files: Vec<MailFile>, ids: Vec<str>, payload: str, key: str) -> str {
+    if files.len()!=ids.len() || targets.is_empty() || payload=="" || key=="" { return "" }
+    let private_entries: Vec<str> = []
+    let ordinary_entries: Vec<str> = []
+    for target in targets {
+        let email = quoted(target.address)
+        if target.internal {
+            if target.packets.len()!=ids.len()+1 { return "" }
+            let fields: Vec<str> = []
+            for i in 0..ids.len() {
+                fields.push("${quoted(ids[i])}:${quoted(target.packets[i+1])}")
+            }
+            let extra = if fields.is_empty() { "" } else {
+                ",\"AttachmentKeyPackets\":{${std.text.join(fields,",")}}"
+            }
+            private_entries.push("$email:{\"Type\":1,\"Signature\":0,\"BodyKeyPacket\":${quoted(target.packets[0])}$extra}")
+        } else {
+            ordinary_entries.push("$email:{\"Type\":4,\"Signature\":0}")
+        }
+    }
+    let packages: Vec<str> = []
+    if !private_entries.is_empty() {
+        packages.push("{\"Addresses\":{${std.text.join(private_entries,",")}},\"Type\":1,\"MIMEType\":\"text/plain\",\"Body\":${quoted(payload)}}")
+    }
+    if !ordinary_entries.is_empty() {
+        let fields: Vec<str> = []
+        for i in 0..ids.len() {
+            fields.push("${quoted(ids[i])}:${clear_material(files[i].key)}")
+        }
+        packages.push("{\"Addresses\":{${std.text.join(ordinary_entries,",")}},\"Type\":4,\"MIMEType\":\"text/plain\",\"Body\":${quoted(payload)},\"BodyKey\":${clear_material(key)},\"AttachmentKeys\":{${std.text.join(fields,",")}}}")
+    }
+    "{\"Packages\":[${std.text.join(packages,",")}]}"
+}
+
+test "internal recipients receive only encrypted session key packets" {
+    let target = SendTarget { address: "a@example.invalid", internal: true, packets: ["wrapped"] }
+    let private = send_packages([target.clone()],[],[],"ciphertext","raw-secret")
+    assert private.contains("wrapped") && !private.contains("raw-secret")
+    let mixed = send_packages([target, SendTarget {address:"b@example.invalid",internal:false}],[],[],"ciphertext","raw-secret")
+    let doc = std.json.Doc.parse(mixed)?
+    let .Some(packages) = doc.root().get("Packages") else { assert false; return }
+    assert packages.len()==2
+    let .Some(internal) = packages.at(0) else { assert false; return }
+    let .Some(clear) = packages.at(1) else { assert false; return }
+    assert !internal.get("BodyKey").is_some() && !internal.encode().contains("b@example.invalid")
+    assert clear.get("BodyKey").is_some() && !clear.encode().contains("a@example.invalid")
+}

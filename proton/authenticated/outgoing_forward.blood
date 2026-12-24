@@ -1,0 +1,54 @@
+namespace proton
+
+priv fn forwarded_addresses(row: std.json.DocNode, name: str) -> str {
+    let .Some(list) = row.get(name) else { return "[]" }
+    if !list.is_array() || list.len()>1000 { return "" }
+    let entries: Vec<str> = []
+    let it = list.elems()
+    while it.next(list) is .Some(item) {
+        let email = provider_string(item,"Address")
+        if !address_allowed(email) { return "" }
+        entries.push(move email)
+    }
+    std.json.encode(entries)
+}
+
+fn forwarded_eml(mut a: Account, args: std.json.DocNode) -> str needs { Vault, ProtonCurl, std.sys.Random } {
+    let folder = provider_string(args,"folder")
+    let token = provider_string(args,"forward_id")
+    let snapshot = outgoing_source(mut a,folder,token)
+    let doc = obj(snapshot)
+    if doc.is_empty() { return "" }
+    let row = doc.root()
+    let .Some(text) = mail_text(a,row) else { return "" }
+    let from = mail_allowed_sender(a,row,selected_label(a,folder))
+    let to = forwarded_addresses(row,"ToList")
+    let cc = forwarded_addresses(row,"CCList")
+    let date = unsigned_arg(row,"Time",std.u64.MAX)
+    let subject = provider_string(row,"Subject")
+    if subject.is_empty() { subject = "(no subject)" }
+    if from=="" || to=="" || cc=="" || date>9223372036 || clean_text(subject,400)!=subject { return "" }
+    let size = text.len()
+    let parts: Vec<str> = []
+    if row.get("Attachments") is .Some(files) {
+        if !files.is_array() || files.len()>10 { return "" }
+        if files.len()>0 && !outgoing_allowed(a.grants,a.drive_grants,"download_attachment") { return "" }
+        let seen = Set.new<str>()
+        for i in 0..files.len() {
+            let .Some(file) = files.at(i) else { return "" }
+            let name = provider_string(file,"Name")
+            if !safe_path(name) || name.contains("/") || name.trim()!=name || name!=clean_text(name,400) ||
+               !seen.insert(provider_string(file,"ID")) { return "" }
+            let request = obj("{\"folder\":${quoted(folder)},\"message_id\":${quoted(token)},\"number\":${i+1}}")
+            let opened = obj(receive_attachment(mut a,"download_attachment",request.root()))
+            if opened.is_empty() || provider_string(opened.root(),"name")!=name { return "" }
+            let data = provider_string(opened.root(),"base64")
+            size += data.len()
+            if size>5242880 { return "" }
+            parts.push("{\"Name\":${quoted(name)},\"Data\":${quoted(data)}}")
+        }
+    }
+    if !parts.is_empty() && outgoing_source(mut a,folder,token)!=snapshot { return "" }
+    let payload = "{\"Action\":\"eml\",\"From\":${quoted(from)},\"To\":$to,\"Cc\":$cc,\"Subject\":${quoted(subject)},\"Date\":$date,\"Text\":${quoted(text)},\"Files\":[${std.text.join(parts,",")}]}"
+    mail_bridge("",payload,6990508)
+}
