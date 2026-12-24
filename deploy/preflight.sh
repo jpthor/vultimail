@@ -79,7 +79,7 @@ vultimail_check_roles() {
 vultimail_owner_rules() {
   local uid=$1 action
   [[ $uid =~ ^[1-9][0-9]*$ ]] || return 1
-  for action in --policy --activate-lite --reset-lite --save-simplelogin --save-senders; do
+  for action in --policy --activate-lite --reset-lite --save-simplelogin --save-senders --save-filters; do
     printf '#%s ALL=(root) NOPASSWD: NOSETENV: /usr/local/bin/vultimail-setup %s\n' "$uid" "$action"
   done
 }

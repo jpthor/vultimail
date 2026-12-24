@@ -794,6 +794,249 @@ class Pilot(unittest.TestCase):
         owner.reset_lite(path, self.cfg["uid"])
         self.assertFalse(path.exists())
 
+    def test_filter_tools_require_explicit_grant_in_both_processes(self):
+        names = {"list_filters", "save_filter", "delete_filter"}
+        self.expanded()
+        self.cfg["grants"] = [g for g in self.cfg["grants"] if g != "filters"]
+        old = vm.configured_server({"backend": "protonlite", "protonlite": self.cfg})
+        self.assertFalse(
+            names.intersection(t.name for t in asyncio.run(old.list_tools()))
+        )
+        tools = {t.name: t for t in asyncio.run(self.host.list_tools())}
+        self.assertTrue(tools["list_filters"].annotations.readOnlyHint)
+        self.assertFalse(tools["save_filter"].annotations.readOnlyHint)
+        self.assertTrue(names.issubset(self.call("capabilities")["operations"]))
+        self.policy["grants"].remove("filters")
+        for name in names:
+            with self.assertRaises(PermissionError):
+                self.reader.dispatch(name, {})
+        with self.assertRaises(ToolError):
+            self.call("list_filters")
+        self.client.api.get.assert_not_called()
+
+    def filter_fixture(self):
+        self.expanded()
+        self.policy["user_id"] = "fixture-owner"
+        labels = [
+            {"ID": "folder-1", "Type": 3, "Name": "GitHub"},
+            {"ID": "label-1", "Type": 1, "Name": "Review"},
+        ]
+        self.client.list_labels.return_value = labels
+        api = self.client.api
+        rows = [
+            dict(
+                ID="private-filter",
+                Name="Earlier",
+                Priority=2,
+                Status=0,
+                Sieve='require "fileinto";',
+                Version=2,
+            ),
+            dict(
+                ID="standard",
+                Name="Primary",
+                Priority=1,
+                Status=1,
+                Simple={"Conditions": ["sales"]},
+                Version=2,
+            ),
+        ]
+        api.get.return_value = {"Filters": rows}
+        api.put.return_value = {"Issues": []}
+        args = dict(
+            name="GitHub",
+            field="domain",
+            value="*@github.com",
+            destination="Folders/GitHub",
+        )
+        return api, rows, labels, args
+
+    def test_filter_lifecycle_through_mcp_and_owner_socket(self):
+        api, rows, _, args = self.filter_fixture()
+        page = self.call("list_filters", limit=1)
+        first = page["filters"][0]
+        self.assertTrue(page["more"])
+        self.assertEqual(first["simple"], rows[1]["Simple"])
+        second = self.call("list_filters", offset=1)["filters"][0]
+        self.assertFalse(second["enabled"])
+        self.assertEqual(second["sieve"], rows[0]["Sieve"])
+        self.assertNotIn("private-filter", str(second))
+        preview = self.call("save_filter", **args)
+        self.assertTrue(preview["requires_confirmation"])
+        script = preview["after"]["sieve"]
+        self.assertIn('address :domain :is "From" "github.com"', script)
+        self.assertIn('fileinto "GitHub";', script)
+        self.assertIn("spamtest", script)
+        api.post.assert_not_called()
+        api.put.assert_not_called()
+        created = dict(Name="GitHub", Sieve=script, Version=2, Status=1)
+        api.post.return_value = {"Filter": dict(created, Priority=3, ID="created")}
+        confirm = preview["confirmation"]
+        self.assertTrue(self.call("save_filter", **args, confirmation=confirm)["saved"])
+        api.put.assert_called_once_with(
+            "/mail/v4/filters/check", json_body=dict(Version=2, Sieve=script)
+        )
+        api.post.assert_called_once_with(
+            "/mail/v4/filters", json_body=dict(created, ID="")
+        )
+        with self.assertRaises(ToolError):
+            self.call("save_filter", **args, confirmation=confirm)
+        api.post.assert_called_once()
+        args.update(
+            filter_id=second["filter_id"],
+            field="recipient",
+            value="bot@example.org",
+            destination="Labels/Review",
+            enabled=False,
+        )
+        review = self.call("save_filter", **args)
+        self.assertEqual(review["before"], second)
+        self.assertEqual(review["action"], "replace")
+        updated = review["after"]["sieve"]
+        self.assertIn('["To", "Cc", "Bcc"] "bot@example.org"', updated)
+        self.assertIn('fileinto "Review";', updated)
+        body = dict(Name="GitHub", Status=0, Version=2, Sieve=updated)
+        api.put.side_effect = [{"Issues": []}, {"Filter": dict(rows[0], **body)}]
+        self.call("save_filter", **args, confirmation=review["confirmation"])
+        api.put.assert_called_with("/mail/v4/filters/private-filter", json_body=body)
+        rows[0].update(body)
+        delete = dict(filter_id=second["filter_id"])
+        preview = self.call("delete_filter", **delete)
+        self.assertEqual(preview["before"]["sieve"], updated)
+        api.delete.assert_not_called()
+        delete["confirmation"] = preview["confirmation"]
+        self.assertTrue(self.call("delete_filter", **delete)["deleted"])
+        with self.assertRaises(ToolError):
+            self.call("delete_filter", **delete)
+        api.delete.assert_called_once_with("/mail/v4/filters/private-filter")
+
+    def test_filters_fail_closed_on_changed_review_target_or_expiry(self):
+        api, rows, labels, args = self.filter_fixture()
+
+        def preview():
+            return self.call("save_filter", **args)["confirmation"]
+
+        token = preview()
+        labels[0]["ID"] = "replaced-folder"
+        with self.assertRaises(ToolError):
+            self.call("save_filter", **args, confirmation=token)
+        token = preview()
+        with self.assertRaises(ToolError):
+            self.call(
+                "save_filter", **dict(args, value="example.org"), confirmation=token
+            )
+        token = preview()
+        rows[1]["Priority"] = 9
+        with self.assertRaises(ToolError):
+            self.call("save_filter", **args, confirmation=token)
+        token = preview()
+        with patch.dict(self.policy, user_id="different"), self.assertRaises(ToolError):
+            self.call("save_filter", **args, confirmation=token)
+        token = preview()
+        old = self.reader.operations.previews["mail-filter"]
+        self.reader.operations.previews["mail-filter"] = (0, *old[1:])
+        with self.assertRaises(ToolError):
+            self.call("save_filter", **args, confirmation=token)
+        handle = self.call("list_filters")["filters"][0]["filter_id"]
+        token = self.call("delete_filter", filter_id=handle)["confirmation"]
+        rows[0]["Sieve"] = "changed"
+        with self.assertRaises(ToolError):
+            self.call("delete_filter", filter_id=handle, confirmation=token)
+        api.put.assert_not_called()
+        api.delete.assert_not_called()
+        api.post.assert_not_called()
+
+    def test_filter_inventory_and_confirmation_fail_closed(self):
+        api, rows, _, args = self.filter_fixture()
+        first = self.call("save_filter", **args)["confirmation"]
+        self.call("save_filter", **dict(args, name="Second preview"))
+        with self.assertRaises(ToolError):
+            self.call("save_filter", **args, confirmation=first)
+        for broken in (
+            None,
+            [rows[0], rows[0]],
+            [dict(rows[0], ID="order")],
+            [dict(rows[0], Status=42)],
+            [dict(rows[0], Priority="unexpected")],
+        ):
+            api.get.return_value = {"Filters": broken}
+            with self.subTest(rows=broken), self.assertRaises(ToolError):
+                self.call("save_filter", **args)
+        api.put.assert_not_called()
+        api.post.assert_not_called()
+        api.delete.assert_not_called()
+
+    def test_filters_validation_and_escaping(self):
+        api, _, labels, args = self.filter_fixture()
+        for invalid in (
+            dict(destination="Trash"),
+            dict(destination="Folders/Missing"),
+            dict(destination="Labels/GitHub"),
+            dict(destination="Folders/a/b"),
+            dict(field="script"),
+            dict(field="sender", value="*@example.org"),
+            dict(value="example.org*"),
+            dict(value="foo\r\nbar"),
+            dict(field="subject", value="${1}"),
+            dict(name="earlier"),
+            dict(filter_id="private-filter"),
+            dict(field="subject", value=""),
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(ToolError):
+                self.call("save_filter", **dict(args, **invalid))
+        labels.append({"ID": "conflict", "Name": "github", "Type": 1})
+        with self.assertRaises(ToolError):
+            self.call("save_filter", **args)
+        labels.pop()
+        args.update(field="subject", value='a"b\\c')
+        script = self.call("save_filter", **args)["after"]["sieve"]
+        self.assertIn('header :contains "Subject" "a\\"b\\\\c"', script)
+        args.update(field="sender", value="notifications@example.org")
+        preview = self.call("save_filter", **args)
+        self.assertIn(
+            'address :is "From" "notifications@example.org"', preview["after"]["sieve"]
+        )
+        api.put.return_value = {"Issues": [{"error": "bad rule"}]}
+        with self.assertRaises(ToolError):
+            self.call("save_filter", **args, confirmation=preview["confirmation"])
+        api.post.assert_not_called()
+        api.put.return_value = {"Issues": []}
+        api.post.side_effect = TimeoutError()
+        token = self.call("save_filter", **args)["confirmation"]
+        for _ in range(2):
+            with self.assertRaises(ToolError):
+                self.call("save_filter", **args, confirmation=token)
+        api.post.assert_called_once()
+
+    def test_filter_transport_is_separate_from_folder_grant(self):
+        base = "https://mail.proton.me/api/mail/v4/filters"
+        for grants in (["folders", "send"], ["filters"]):
+            http = Mock()
+            http.request.return_value.status_code = 200
+            service.provider.restrict_transport(http, grants)
+            for verb, suffix in (
+                ("GET", ""),
+                ("POST", ""),
+                ("PUT", "/check"),
+                ("PUT", "/id"),
+                ("DELETE", "/id"),
+            ):
+                if "filters" in grants:
+                    http.request(verb, base + suffix)
+                else:
+                    with self.assertRaises(PermissionError):
+                        http.request(verb, base + suffix)
+            for verb, suffix in (
+                ("POST", "/apply"),
+                ("PUT", "/order"),
+                ("PUT", "/id/enable"),
+                ("DELETE", "/check"),
+                ("PUT", "/../messages"),
+                ("DELETE", ""),
+            ):
+                with self.assertRaises(PermissionError):
+                    http.request(verb, base + suffix)
+
     def test_native_transport(self):
         http = Mock()
         http.request.return_value.status_code = 200
@@ -1020,7 +1263,7 @@ class SDKIntegration(unittest.TestCase):
                 "uid": os.getuid(),
                 "token": "d" * 64,
                 "services": ["contacts"],
-                "grants": ["organize", "empty_trash", "contact_details"],
+                "grants": ["organize", "empty_trash", "contact_details", "filters"],
                 "folders": ["INBOX", "Trash"],
             }
             owner.save(
@@ -1083,6 +1326,9 @@ class SDKIntegration(unittest.TestCase):
                                 "organize_email",
                                 "delete_email",
                                 "empty_trash",
+                                "list_filters",
+                                "save_filter",
+                                "delete_filter",
                                 "list_contacts",
                                 "search_contacts",
                                 "list_contact_records",
@@ -1100,6 +1346,39 @@ class SDKIntegration(unittest.TestCase):
                         )
                         self.assertNotIn("fixture-pass", str(result))
                         self.assertNotIn("new-fixture", str(result))
+                        rule = dict(
+                            name="GitHub",
+                            field="domain",
+                            value="github.com",
+                            destination="Folders/GitHub",
+                        )
+                        preview = await client.call_tool("save_filter", rule)
+                        self.assertFalse(preview.isError)
+                        saved = await client.call_tool(
+                            "save_filter",
+                            dict(
+                                rule,
+                                confirmation=preview.structuredContent["confirmation"],
+                            ),
+                        )
+                        self.assertTrue(saved.structuredContent["saved"])
+                        listing = await client.call_tool("list_filters", {})
+                        self.assertEqual(listing.structuredContent["total"], 1)
+                        self.assertNotIn("private-rule", str(listing))
+                        key = listing.structuredContent["filters"][0]["filter_id"]
+                        preview = await client.call_tool(
+                            "delete_filter", {"filter_id": key}
+                        )
+                        removed = await client.call_tool(
+                            "delete_filter",
+                            {
+                                "filter_id": key,
+                                "confirmation": preview.structuredContent[
+                                    "confirmation"
+                                ],
+                            },
+                        )
+                        self.assertTrue(removed.structuredContent["deleted"])
                         token = result.structuredContent["messages"][0]["message_id"]
                         moved = await client.call_tool(
                             "delete_email", {"message_id": token, "folder": "INBOX"}
@@ -1274,7 +1553,7 @@ class PrivateSetup(unittest.TestCase):
             ):
                 owner.setup_lite(read_only=False)
             local, _ = json.loads(run.call_args.kwargs["input"])
-            self.assertEqual(set(local["grants"]), set(lite.GRANTS))
+            self.assertEqual(set(local["grants"]), set(lite.GRANTS) - {"filters"})
             self.assertEqual(local["folders"], list(lite.LABELS))
             self.assertEqual(local["senders"], ["owner@example.org"])
             self.assertIn("--activate-lite", run.call_args.args)

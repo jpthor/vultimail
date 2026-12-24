@@ -21,6 +21,7 @@ class Provider(Protocol):
 
 SERVICES = ("calendar", "contacts", "drive")
 GRANTS = {
+    "filters": ("mail", "inspect and manage reviewed server-side mail rules"),
     "groups": ("contacts", "manage contact groups"),
     "tree_write": ("drive", "manage directories, recovery and snapshots"),
     "shares": ("drive", "publish copies to approved destinations"),
@@ -50,6 +51,7 @@ GRANTS = {
     "upload": ("drive", "create files and folders directly inside the selected folder"),
 }
 WRITES = {
+    "filters",
     "groups",
     "tree_write",
     "shares",

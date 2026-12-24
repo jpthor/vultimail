@@ -371,7 +371,7 @@ def setup_lite(*, read_only=True):
     if not read_only:
         local["folders"] = list(lite.LABELS)
         local["grants"] = [key for key, (scope, _) in lite.GRANTS.items()
-                           if scope == "mail" or scope in local["services"]]
+                           if key != "filters" and (scope == "mail" or scope in local["services"])]
         addresses = details["senders"]
         if not addresses:
             raise SystemExit("No sending address is available on this account.")
@@ -399,6 +399,8 @@ def setup_lite(*, read_only=True):
             aliases = configure_simplelogin(attach=False)
         policy["simplelogin"] = bool(aliases)
     activate_account(local, policy, blocked, aliases)
+    if not read_only:
+        print("Mail filters remain off. Use vultimail-setup --filters privately to opt in.")
 
 
 def activate_account(local, policy, blocked, aliases):
@@ -462,6 +464,12 @@ def main():
                 raise ValueError()
             check_senders(CONFIG, uid, **data)
             switch_config(save_senders, CONFIG, uid, data["expected"], data["senders"])
+        elif action == ["--save-filters"]:
+            data = json.load(sys.stdin)
+            if set(data) != {"expected", "enabled"}:
+                raise ValueError()
+            filter_config(CONFIG, uid, **data)
+            switch_config(save_filters, CONFIG, uid, data["expected"], data["enabled"])
         elif action == ["--save-simplelogin"]:
             data = json.load(sys.stdin)
             if isinstance(data, dict) and set(data) == {"expected", "attach"}:
@@ -607,24 +615,75 @@ def refresh_senders():
         return
     if input("Replace the approved senders? Type APPLY to confirm: ") != "APPLY":
         return
+    apply_mail_change(path, original, policy, local, {"senders": selected},
+                      "--save-senders", {"senders": selected})
+    print("Approved senders updated. Reconnect clients and verify from_addresses.")
+
+
+def filter_grants(local, uid, enabled):
+    lite.validate(local)
+    grants = local.get("grants", [])
+    if (type(enabled) is not bool or local["uid"] != uid
+            or (enabled and not lite.providers.WRITES.intersection(grants))
+            or ("filters" in grants) == enabled):
+        raise ValueError("Expected an existing writable owner and a filter grant change.")
+    return [*grants, "filters"] if enabled else [g for g in grants if g != "filters"]
+
+
+def filter_config(path, uid, expected, enabled):
+    # Accept only the requested boolean change against an exact live enrollment.
+    cfg = json.loads(path.read_text())
+    if cfg.get("backend") != "protonlite" or cfg.get("protonlite") != expected:
+        raise ValueError("Connector configuration changed.")
+    cfg["protonlite"]["grants"] = filter_grants(expected, uid, enabled)
+    return cfg
+
+
+def save_filters(path, uid, expected, enabled):
+    save(path, json.dumps(filter_config(path, uid, expected, enabled), indent=2) + "\n")
+
+
+def configure_filters():
+    path = STATE / "protonlite.json"
+    original = path.read_text()
+    policy = json.loads(original)
+    local = {k: policy[k] for k in lite.LOCAL_KEYS if k in policy}
+    if not policy.get("user_id"):
+        raise SystemExit("Missing enrolled account.")
+    enabled = "filters" not in local.get("grants", [])
+    grants = filter_grants(local, os.getuid(), enabled)
+    print("Pause sync and disconnect MCP clients. This restarts ProtonLite.")
+    print("All connector clients can inspect rules, create or replace routing rules and "
+          "delete reviewed rules when enabled. This affects future mail across the account.")
+    action = "ENABLE" if enabled else "DISABLE"
+    if input(f"Type {action} to {action.lower()} mail filters, or Enter to cancel: ") != action:
+        return
+    apply_mail_change(path, original, policy, local, {"grants": grants},
+                      "--save-filters", {"enabled": enabled})
+    print("Filter permission updated. Reconnect clients and check capabilities.")
+
+
+def apply_mail_change(path, original, policy, local, changes, command, fields):
     authorize_setup()
     if path.read_text() != original:
         raise SystemExit("Configuration changed. No changes made.")
     stop_lite()
     try:
-        save(path, json.dumps(dict(policy, senders=selected)))
+        save(path, json.dumps(dict(policy, **changes)))
         start(names=("protonlite",))
-        probe_lite(dict(local, senders=selected))
-        run("sudo", "-n", "/usr/local/bin/vultimail-setup", "--save-senders",
-            input=json.dumps({"expected": local, "senders": selected}), text=True)
+        updated = dict(local, **changes)
+        probe_lite(updated)
+        if fields.get("enabled"):
+            lite.call(updated, "list_filters", offset=0, limit=1)
+        run("sudo", "-n", "/usr/local/bin/vultimail-setup", command,
+            input=json.dumps({"expected": local, **fields}), text=True)
     except BaseException:
         stop_lite()
         save(path, original)
         start(names=("protonlite",))
         raise SystemExit(
-            "Sender refresh failed. Previous owner policy restored. Verify connector status."
+            "Permission update failed. Previous owner policy restored. Verify connector status."
         ) from None
-    print("Approved senders updated. Reconnect clients and verify from_addresses.")
 
 
 def check_calendar_service(local, expected):
@@ -726,6 +785,9 @@ def owner_action():
         import enrollment
         enrollment.arm(headless=sys.argv[2])
         return
+    if private and sys.argv[1:] == ["--filters"]:
+        configure_filters()
+        return
     if private and sys.argv[1:] == ["--refresh-senders"]:
         refresh_senders()
         return
@@ -773,7 +835,7 @@ def owner_action():
         save(STATE / "protonlite.json", json.dumps(policy))
         print("SimpleLogin configured. Reconnect MCP clients.")
     else:
-        raise SystemExit("Run vultimail-setup [--arm-agent|--disarm-agent|--start|--simplelogin|--refresh-senders|--refresh-calendars|--read-only|--reset] in a private terminal.")
+        raise SystemExit("Run vultimail-setup [--arm-agent|--disarm-agent|--start|--simplelogin|--filters|--refresh-senders|--refresh-calendars|--read-only|--reset] in a private terminal.")
 
 
 if __name__ == "__main__":

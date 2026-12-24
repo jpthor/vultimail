@@ -25,6 +25,7 @@ import lite
 
 
 trash = []
+filters = []
 
 
 def simulate(method, url, **kwargs):
@@ -36,6 +37,23 @@ def simulate(method, url, **kwargs):
         data = {"AccessToken": "new-fixture", "RefreshToken": "new-refresh"}
     elif url.endswith("/core/v4/users") and method == "GET":
         data = {"User": {"ID": "stable-owner"}}
+    elif url.endswith("/core/v4/labels") and method == "GET":
+        data = {"Labels": [{"Type": 3, "ID": "folder-id", "Name": "GitHub"}]
+                if kwargs["params"]["Type"] == 3 else []}
+    elif url.endswith("/mail/v4/filters") and method == "GET":
+        data = {"Filters": filters}
+    elif url.endswith("/mail/v4/filters/check") and method == "PUT":
+        assert kwargs["json"]["Version"] == 2
+        assert 'fileinto "GitHub";' in kwargs["json"]["Sieve"]
+        data = {"Code": 1000, "Issues": []}
+    elif url.endswith("/mail/v4/filters") and method == "POST":
+        assert not filters and kwargs["json"]["Status"] == 1
+        saved = dict(kwargs["json"], ID="private-rule", Priority=1)
+        filters.append(saved)
+        data = {"Code": 1000, "Filter": saved}
+    elif url.endswith("/mail/v4/filters/private-rule") and method == "DELETE":
+        assert filters.pop()["ID"] == "private-rule"
+        data = {"Code": 1000}
     elif url.endswith("/contacts/v4/contacts") and method == "GET":
         assert kwargs["params"] == {"Page": 0, "PageSize": 500}
         data = {"Total": 28, "Contacts": [{"ID": f"private-contact-{n}"} for n in range(28)]}

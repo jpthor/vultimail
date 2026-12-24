@@ -34,6 +34,21 @@ print(json.dumps(dict(expected=local, senders=["new@example.invalid"])))
 PYTEST
   grep -q 'new@example.invalid' /etc/vultimail/config.json
   if runuser -u protonbridge -- sudo -n -l "$setup" --save-senders extra; then exit 1; fi
+  if runuser -u protonbridge -- sudo -n -l "$setup" --save-filters extra; then exit 1; fi
+  for enabled in true false; do
+    python3 - "$enabled" <<'PYTEST' | delegated --save-filters
+import json, sys
+with open("/etc/vultimail/config.json") as file:
+    local = json.load(file)["protonlite"]
+print(json.dumps(dict(expected=local, enabled=json.loads(sys.argv[1]))))
+PYTEST
+    python3 - "$enabled" <<'PYTEST'
+import json, sys
+with open("/etc/vultimail/config.json") as file:
+    local = json.load(file)["protonlite"]
+assert local["grants"] == (["send", "filters"] if sys.argv[1] == "true" else ["send"])
+PYTEST
+  done
   delegated --reset-lite
   test ! -e /etc/vultimail/config.json
   grep -q '@example.invalid' /etc/vultimail/retired-config.json

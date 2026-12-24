@@ -70,6 +70,64 @@ class SenderRefresh(unittest.TestCase):
         with patch("builtins.input", side_effect=answers):
             owner.refresh_senders()
 
+    def test_filter_toggle_is_explicit_and_preserves_all_other_permissions(self):
+        def commit(*args, **kwargs):
+            self.assertEqual(args[-1], "--save-filters")
+            owner.save_filters(self.config, 101, **json.loads(kwargs["input"]))
+
+        self.run.side_effect = commit
+        with (
+            patch("builtins.input", side_effect=["", "ENABLE", "DISABLE"]),
+            patch.object(owner.lite, "call", return_value={"filters": []}) as call,
+        ):
+            owner.configure_filters()
+            self.assertEqual(self.path.read_text(), self.original)
+            self.run.assert_not_called()
+            owner.configure_filters()
+            active = dict(self.local, grants=self.local["grants"] + ["filters"])
+            self.assertEqual(
+                json.loads(self.config.read_text()), dict(self.cfg, protonlite=active)
+            )
+            self.assertEqual(
+                json.loads(self.path.read_text()), dict(self.policy, **active)
+            )
+            call.assert_called_once_with(active, "list_filters", offset=0, limit=1)
+            owner.configure_filters()
+            self.assertEqual(json.loads(self.config.read_text()), self.cfg)
+            self.assertEqual(json.loads(self.path.read_text()), self.policy)
+            call.assert_called_once()
+
+    def test_filter_setup_refuses_background_and_stale_or_readonly_scopes(self):
+        with (
+            patch.object(owner.sys, "argv", ["setup", "--filters"]),
+            patch.object(owner.os, "isatty", return_value=False),
+            self.assertRaises(SystemExit),
+        ):
+            owner.owner_action()
+        for uid, local, enabled in (
+            (102, self.local, True),
+            (101, self.local, "yes"),
+            (101, dict(self.local, services=[]), True),
+            (101, self.local, False),
+        ):
+            with self.assertRaises(ValueError):
+                owner.save_filters(self.config, uid, local, enabled)
+        self.assertEqual(json.loads(self.config.read_text()), self.cfg)
+        with self.assertRaises(ValueError):
+            owner.filter_grants(dict(self.local, grants=["content"]), 101, True)
+        self.run.assert_not_called()
+
+    def test_filter_probe_failure_rolls_back(self):
+        with (
+            patch("builtins.input", return_value="ENABLE"),
+            patch.object(owner.lite, "call", side_effect=ValueError()),
+            self.assertRaisesRegex(SystemExit, "restored"),
+        ):
+            owner.configure_filters()
+        self.assertEqual(self.path.read_text(), self.original)
+        self.assertEqual(json.loads(self.config.read_text()), self.cfg)
+        self.run.assert_not_called()
+
     def test_add_then_remove_preserves_other_scopes(self):
         for raw, selected in [("1 2", self.addresses), ("2", self.addresses[1:])]:
             self.refresh("y", raw, "APPLY")

@@ -47,7 +47,7 @@ class Delegation(unittest.TestCase):
             ["bash", "-c", "source deploy/preflight.sh; vultimail_owner_rules 101"],
             cwd=ROOT, text=True)
         expected = {"--policy", "--activate-lite",
-                    "--reset-lite", "--save-simplelogin", "--save-senders"}
+                    "--reset-lite", "--save-simplelogin", "--save-senders", "--save-filters"}
         self.assertEqual(set(rules.splitlines()), {
             "#101 ALL=(root) NOPASSWD: NOSETENV: /usr/local/bin/vultimail-setup " + action
             for action in expected})

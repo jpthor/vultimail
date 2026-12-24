@@ -4,6 +4,8 @@
 
 Connect a local agent to Proton Mail, Calendar, Contacts and Drive through one owner session and one MCP command. SimpleLogin has a separate authorization in the same wizard.
 
+[Set up reviewed Proton Mail filters](PROTONLITE.md#manage-proton-mail-filters) to file future mail in folders or apply labels. Filter access requires a separate owner opt-in.
+
 ## Phone sync
 
 For independent phone sync on a VPS, deploy [VultiDAV](VULTIDAV.md). One pinned Linux executable serves multiple Proton accounts with separate device grants and a shared concurrency limit. Use `vultimail` as the VPS service username and on every phone, with a unique password per pairing. The agent keeps using VultiMail. Configure a separate HTTPS host for [browser pairing](VULTIDAV.md#private-owner-setup) and optionally [invite family members by email](DAV-INVITES.md).
