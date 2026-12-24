@@ -31,7 +31,7 @@ fn run(args: Vec<str>) -> bool needs { std.sys.Process, std.sys.Stdio } {
 pub fn main() -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Env, std.os.Libc } {
     let args=std.os.args()
     if args.len()==1 && std.os.current_euid()==.Some(0) {
-        if args[0]=="--export-policy" || args[0]=="--configure" {
+        if args[0]=="--export-policy" || args[0]=="--configure" || policy_command(args[0]) {
             if admin(args[0]) ?? false { return 0 }
             std.sys.Stdio.eprintln("Invalid worker configuration, permissions, or existing destination. Nothing was activated.")
             return 1
@@ -44,6 +44,10 @@ pub fn main() -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Env, std.os.
     if args[1]!="--owner" || !login(args[0]) || !login(args[2]) || std.os.current_euid()!=.Some(0) { return 2 }
     let bot=args[0]
     let owner=args[2]
+    if migration {
+        let groups=output(["/usr/bin/id","-Gn",owner.clone()]) ?? return 2
+        if groups.split(" ").contains("vultimail-clients") {return 2}
+    }
     let uid=output(["/usr/bin/id","-u",owner.clone()]) ?? { return 2 }
     let bid=output(["/usr/bin/id","-u",bot.clone()]) ?? { return 2 }
     if !roles(bot,owner,bid,uid) {
@@ -60,7 +64,7 @@ fn deploy(bot:str,owner:str,uid:str,migration:bool) -> bool needs { std.sys.Proc
             return false
         }
     }
-    let users = ["vultimail-auth.service","vultimail-aliases.socket","vultimail-aliases@.service","vultimail-dav-blood.service"]
+    let users = ["vultimail-auth.service","vultimail-auth@.service","vultimail-aliases.socket","vultimail-aliases@.service","vultimail-dav-blood.service"]
     let system = ["vultimail.socket","vultimail@.service"]
     let base="/opt/vultimail-native"
     let reserved:Vec<str> = ["/opt/vultimail-native"]

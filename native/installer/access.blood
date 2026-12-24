@@ -1,0 +1,97 @@
+namespace vminstall
+
+fn policy_command(op:str) -> bool {
+    op=="--refresh-senders" || op=="--enable-filters" || op=="--attach-simplelogin" ||
+    op=="--rollback-access" || op=="--commit-access"
+}
+
+fn alias_token(s:Scope) -> bool {
+    if s.sl_token=="" {return true}
+    if s.sl_token.len()!=64 || s.sl_token==s.token || s.sl_token==std.text.repeat("0",64) {return false}
+    for c in std.bytes.of_str(s.sl_token) {
+        if !std.text.is_ascii_digit(c) && !(c>='a' && c<='f') {return false}
+    }
+    true
+}
+
+fn single_change(before:Scope,next:Scope,op:str) -> bool {
+    if !before.ok || !next.ok || next.uid!=before.uid || before.token!=next.token ||
+       before.event_delete!=next.event_delete || std.json.encode(before.services)!=std.json.encode(next.services) ||
+       std.json.encode(before.folders)!=std.json.encode(next.folders) {return false}
+    if op=="--refresh-senders" {
+        if next.senders.len()!=before.senders.len()+1 || std.json.encode(next.grants)!=std.json.encode(before.grants) {return false}
+        for i in 0..before.senders.len() {if before.senders[i]!=next.senders[i] {return false}}
+        return !before.senders.contains(next.senders[before.senders.len()])
+    }
+    if op!="--enable-filters" || std.json.encode(before.senders)!=std.json.encode(next.senders) ||
+       before.grants.contains("filters") || !next.grants.contains("filters") {return false}
+    let remaining:Vec<str>=[]
+    for g in next.grants {if g!="filters" {remaining.push(g.clone())}}
+    next.grants.len()==before.grants.len()+1 && std.json.encode(before.grants)==std.json.encode(remaining)
+}
+
+// A separate one-use administrator action. Only the alias credential and
+// permissions can be attached. Owner handoffs cannot modify those settings.
+fn revised_policy(old:str,op:str,data:str) -> Option<str> {
+    let before=parse_scope(old)
+    if !before.ok {return .None}
+    let doc=std.json.Doc.parse(old) ?? return .None
+    let raw=doc.root().get("protonlite")?.encode()
+    let result=""
+    if op=="--attach-simplelogin" {
+        if before.sl_token!="" {return .None}
+        result="{\"backend\":\"protonlite\",\"protonlite\":$raw,\"simplelogin\":$data}"
+        let next=parse_scope(result)
+        if !next.ok || next.sl_token=="" || !alias_token(next) {return .None}
+    } else {
+        let next=parse_scope(data)
+        if !single_change(before,next,op) || next.sl_token!="" {return .None}
+        let handoff=std.json.Doc.parse(data) ?? return .None
+        let cfg=handoff.root().get("protonlite")?.encode()
+        let extra=""
+        if doc.root().get("simplelogin") is .Some(sl) {extra=",\"simplelogin\":${sl.encode()}"}
+        result="{\"backend\":\"protonlite\",\"protonlite\":$cfg$extra}"
+        let final_scope=parse_scope(result)
+        if final_scope.sl_write!=before.sl_write || final_scope.sl_delete!=before.sl_delete ||
+           final_scope.sl_forwarding!=before.sl_forwarding {return .None}
+    }
+    if result.len()>65536 || !parse_scope(result).ok {return .None}
+    .Some(move result)
+}
+
+fn change_access(path:str,uid:str,op:str,data:str) -> bool needs {std.os.Libc} fails {std.os.Errno} {
+    let old=root_file(path)?
+    if std.json.encode(parse_scope(old).uid)!=uid {return false}
+    let result=revised_policy(old,op,data) ?? return false
+    let prior="$path.previous"
+    let pending="$path.proposed"
+    if std.os.exists(prior)? || std.os.exists(pending)? {return false}
+    if !create_private(prior,old)? || !create_private(pending,result)? {return false}
+    if root_file(path)?!=old {return false}
+    std.os.rename(pending,path)?
+    true
+}
+
+fn finish_access(path:str,rollback:bool) -> bool needs {std.os.Libc} fails {std.os.Errno} {
+    let previous="$path.previous"
+    let old=parse_scope(root_file(previous)?)
+    let now=parse_scope(root_file(path)?)
+    if !old.ok || !now.ok || old.uid!=now.uid || old.token!=now.token {return false}
+    if rollback {std.os.rename(previous,path)?} else {std.os.unlink(previous)?}
+    true
+}
+
+test "administrator changes preserve the owner, existing grants and alias policy" {
+    let raw=r#"{"backend":"protonlite","protonlite":{"uid":1,"token":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","services":[],"grants":["content"],"senders":["one@example.org"]}}"#
+    let alias=r#"{"token":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","write":true}"#
+    let linked=revised_policy(raw,"--attach-simplelogin",alias) ?? {assert false;return}
+    assert parse_scope(linked).sl_write
+    assert revised_policy(linked,"--attach-simplelogin",alias).is_none()
+    assert !alias_token(Scope {token:"same",sl_token:"same"})
+    let add=raw.replace("org\"]","org\",\"two@example.org\"]")
+    let changed=revised_policy(linked,"--refresh-senders",add) ?? {assert false;return}
+    assert parse_scope(changed).sl_write && parse_scope(changed).senders.len()==2
+    assert revised_policy(linked,"--refresh-senders",add.replace("content","send")).is_none()
+    assert revised_policy(linked,"--enable-filters",raw.replace("\"content\"","\"content\",\"filters\"")).is_some()
+    assert revised_policy(linked,"--enable-filters",raw.replace("content","filters")).is_none()
+}
