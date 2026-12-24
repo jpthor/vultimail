@@ -31,6 +31,11 @@ fn run(args: Vec<str>) -> bool needs { std.sys.Process, std.sys.Stdio } {
 pub fn main() -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Env, std.os.Libc } {
     let args=std.os.args()
     if args.len()==1 && std.os.current_euid()==.Some(0) {
+        if args[0]=="--upgrade" || args[0]=="--rollback-upgrade" || args[0]=="--commit-upgrade" {
+            if upgrade(args[0]) ?? false { return 0 }
+            std.sys.Stdio.eprintln("Release operation refused or incomplete. Inspect the installation and pending-release before restarting services.")
+            return 1
+        }
         if args[0]=="--export-policy" || args[0]=="--configure" || policy_command(args[0]) {
             if admin(args[0]) ?? false { return 0 }
             std.sys.Stdio.eprintln("Invalid worker configuration, permissions, or existing destination. Nothing was activated.")

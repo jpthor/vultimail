@@ -1,0 +1,236 @@
+namespace vminstall
+
+// Native upgrades use a fixed file inventory. No account data, policy files,
+// device ledgers, user homes or legacy deployment units enter a release.
+struct ReleaseFile {
+    src:str,
+    dest:str,
+    mode:str = "755",
+    owner_unit:bool = false,
+    optional_old:bool = false,
+}
+
+fn release_inventory(name:str) -> Vec<ReleaseFile> {
+    let files:Vec<ReleaseFile>=[]
+    if name!="vultimail" && name!="vultimail-native" {return files}
+    let base="/opt/vultimail-native"
+    for bin in ["vultimail-blood","vultimail-auth","vultimail-aliases","vultimail-dav-blood"] {
+        files.push(ReleaseFile {src:"libexec/$bin",dest:"$base/libexec/$bin"})
+    }
+    for unit in ["vultimail-auth.service","vultimail-auth@.service","vultimail-aliases.socket","vultimail-aliases@.service","vultimail-dav-blood.service"] {
+        files.push(ReleaseFile {src:"systemd/user/$unit",dest:"/etc/systemd/user/$unit",mode:"644",
+            owner_unit:true,optional_old:unit=="vultimail-auth@.service"})
+    }
+    for suffix in [".socket","@.service"] {
+        files.push(ReleaseFile {src:"systemd/system/vultimail$suffix",dest:"/etc/systemd/system/$name$suffix",mode:"644"})
+    }
+    // Migration shares the legacy relay and must leave it untouched.
+    if name=="vultimail" {files.push(ReleaseFile {src:"vultimail-mcp",dest:"/usr/local/bin/vultimail-mcp"})}
+    files.push(ReleaseFile {src:"install",dest:"$base/install"})
+    files
+}
+
+fn release_owner(uid:str) -> bool {
+    let number=std.num.parse_u64(uid) ?? return false
+    number>0 && number<4294967295 && std.json.encode(number)==uid
+}
+
+fn release_path(dir:str) -> bool {
+    let prefix="/opt/vultimail-native/.release-"
+    if !dir.starts_with(prefix) || dir.len()!=prefix.len()+10 {return false}
+    for i in prefix.len()..dir.len() {
+        let c=dir.byte(i)
+        if !std.text.is_ascii_digit(c) && !(c>='A' && c<='Z') && !(c>='a' && c<='z') {return false}
+    }
+    true
+}
+
+fn trusted_release_dir(path:str,private:bool) -> bool needs {std.os.Libc} fails {std.os.Errno} {
+    let st=std.os.lstat(path)?
+    if std.sys.stat_uid(st)!=0 {return false}
+    if private {return std.sys.stat_mode(st)==0o040700}
+    std.sys.stat_mode(st)&0o170022 == 0o040000
+}
+
+fn release_file(path:str,mode:str) -> bool needs {std.os.Libc} fails {std.os.Errno} {
+    let st=std.os.lstat(path)?
+    if std.sys.stat_uid(st)!=0 || std.sys.stat_nlink(st)!=1 || std.sys.stat_size(st)<=0 {return false}
+    if mode=="755" {return std.sys.stat_mode(st)==0o100755}
+    mode=="644" && std.sys.stat_mode(st)==0o100644
+}
+
+fn release_copy(src:str,dest:str,mode:str) -> bool needs {std.sys.Process} {
+    output(["/usr/bin/install","-m",mode.clone(),src.clone(),dest.clone()]).is_some()
+}
+
+// Store an inventory digest for both sides so rollback cannot install a
+// corrupted snapshot. Old releases lack the per-label owner template.
+fn release_digest(dir:str,files:Vec<ReleaseFile>) -> str needs {std.sys.Process,std.os.Libc} fails {std.os.Errno} {
+    let argv:Vec<str>=["/usr/bin/sha256sum"]
+    for i in 0..files.len() {
+        let old="$dir/old-$i"
+        let next="$dir/new-$i"
+        if !files[i].optional_old || std.os.exists(old)? {
+            if !release_file(old,files[i].mode)? {return ""}
+            argv.push(move old)
+        }
+        if !release_file(next,files[i].mode)? {return ""}
+        argv.push(move next)
+    }
+    let sums=output(argv) ?? return ""
+    std.enc.hex_32(std.crypto.sha256(sums))
+}
+
+fn stage_release(dir:str,files:Vec<ReleaseFile>,name:str,uid:str) -> bool needs {std.os.Libc,std.sys.Process} fails {std.os.Errno} {
+    for i in 0..files.len() {
+        let f=files[i]
+        let old="$dir/old-$i"
+        let next="$dir/new-$i"
+        let dest=f.dest
+        if !f.optional_old || std.os.exists(dest)? {
+            if !release_file(dest,f.mode)? || !release_copy(dest,old,f.mode) {return false}
+            if f.owner_unit && output(["/usr/bin/grep","-Fxq","ConditionUser=$uid",old.clone()]).is_none() {return false}
+        } else if output(["/usr/bin/test","-L",dest.clone()]).is_some() {return false}
+        if !release_copy(f.src,next,f.mode) {return false}
+        if f.owner_unit {
+            if output(["/usr/bin/sed","-i","-e","s|%h/.local/libexec/|/opt/vultimail-native/libexec/|g",
+                       "-e","/^\\[Unit\\]$/a ConditionUser=$uid",next.clone()]).is_none() ||
+               output(["/usr/bin/grep","-Fxq","ConditionUser=$uid",next.clone()]).is_none() {return false}
+        }
+        if name=="vultimail-native" && f.src.starts_with("systemd/system/") &&
+            output(["/usr/bin/sed","-i","s|/etc/vultimail/config.json|/etc/vultimail-native/config.json|",next.clone()]).is_none() {return false}
+    }
+    output(["/usr/bin/install","-d","-m755","$dir/new-licenses"]).is_some() &&
+    output(["/usr/bin/cp","-R","licenses/.","$dir/new-licenses/"]).is_some()
+}
+
+fn matches_release(path:str,image:str) -> bool needs {std.sys.Process} {
+    output(["/usr/bin/cmp","-s",path.clone(),image.clone()]).is_some()
+}
+
+// Check the entire set before replacing any file. After a crash, rollback
+// accepts either the staged version or the original at each location.
+fn release_matches(dir:str,files:Vec<ReleaseFile>,action:str) -> bool needs {std.os.Libc,std.sys.Process} fails {std.os.Errno} {
+    for i in 0..files.len() {
+        let f=files[i]
+        let old="$dir/old-$i"
+        let next="$dir/new-$i"
+        let prior=std.os.exists(old)?
+        if !std.os.exists(f.dest)? {
+            if action=="--commit-upgrade" || prior || !f.optional_old ||
+               output(["/usr/bin/test","-L",f.dest.clone()]).is_some() {return false}
+            continue
+        }
+        if !release_file(f.dest,f.mode)? {return false}
+        let before=prior && matches_release(f.dest,old)
+        let after=matches_release(f.dest,next)
+        if action=="--upgrade" && !before || action=="--commit-upgrade" && !after || !before && !after {return false}
+    }
+    true
+}
+
+fn switch_release(dir:str,files:Vec<ReleaseFile>,rollback:bool) -> bool needs {std.os.Libc,std.sys.Process} fails {std.os.Errno} {
+    let live="/opt/vultimail-native/licenses"
+    let saved="$dir/old-licenses"
+    if rollback {
+        if std.os.exists(saved)? {
+            if std.os.exists(live)? {std.os.rename(live,"$dir/replaced-licenses")?}
+            std.os.rename(saved,live)?
+        }
+    } else {
+        std.os.rename(live,saved)?
+        std.os.rename("$dir/new-licenses",live)?
+    }
+    for i in 0..files.len() {
+        let f=files[i]
+        let dest=f.dest
+        let src=if rollback {"$dir/old-$i"} else {"$dir/new-$i"}
+        if rollback && f.optional_old && !std.os.exists(src)? {
+            if std.os.exists(dest)? {std.os.unlink(dest)?}
+            continue
+        }
+        if std.os.exists(dest)? && matches_release(dest,src) {continue}
+        // A temporary in the same directory gives an atomic rename even
+        // when /etc, /usr/local and /opt are on different filesystems.
+        let tmp=output(["/usr/bin/mktemp","$dest.release-XXXXXXXXXX"]) ?? return false
+        if !release_copy(src,tmp,f.mode) || !matches_release(tmp,src) {
+            std.os.unlink(tmp)?
+            return false
+        }
+        std.os.rename(tmp,dest)?
+    }
+    output(["/usr/bin/systemctl","daemon-reload"]).is_some()
+}
+
+fn upgrade(action:str) -> bool needs {std.os.Libc,std.sys.Process,std.sys.Stdio} fails {std.os.Errno} {
+    let base="/opt/vultimail-native"
+    if !trusted_release_dir(base,false)? || !trusted_release_dir("$base/libexec",false)? {return false}
+    let marker=root_file("$base/installation")?
+    let parts=marker.split(" ")
+    if parts.len()!=2 || !release_owner(parts[0]) {return false}
+    let name=parts[1]
+    let files=release_inventory(name)
+    if files.is_empty() || !trusted_release_dir("/etc/$name",true)? {return false}
+    let lock=std.os.open("/etc/$name",std.os.O_RDONLY | std.os.O_CLOEXEC | std.os.o_nofollow(),0)?
+    defer std.os.close(move lock)?
+    std.os.flock(lock,.ExclusiveNonBlocking)?
+    let pending="$base/pending-release"
+    if action!="--commit-upgrade" {
+        if std.os.exists("/run/vultimail.sock")? {return false}
+        let state=output(["/usr/bin/systemctl","show","--property=ActiveState","--value","$name.socket"]) ?? return false
+        if state!="inactive" && state!="failed" {return false}
+        let processes=output(["/usr/bin/ps","-eo","exe="]) ?? return false
+        if processes.contains("$base/libexec/") {return false}
+    }
+    if action=="--upgrade" {
+        if std.os.exists(pending)? || std.os.exists("/etc/$name/config.json.previous")? ||
+           !trusted_release_dir("$base/licenses",false)? ||
+           !run(["/usr/bin/sha256sum","--check","--quiet","SHA256SUMS"]) {return false}
+        let dir=output(["/usr/bin/mktemp","-d","$base/.release-XXXXXXXXXX"]) ?? return false
+        if !release_path(dir) || !trusted_release_dir(dir,true)? ||
+           !stage_release(dir,files,name,parts[0])? || !release_matches(dir,files,action)? {return false}
+        let digest=release_digest(dir,files)?
+        if digest=="" || !create_private(pending,"$marker $dir $digest")? {return false}
+        std.os.sync_dir(base)?
+        if switch_release(dir,files,false) ?? false {
+            std.sys.Stdio.eprintln("Release staged. Reload the owner user manager and validate before --commit-upgrade. Snapshot: $dir")
+            return true
+        }
+        if release_matches(dir,files,"--rollback-upgrade")? && switch_release(dir,files,true)? {
+            std.os.unlink(pending)?
+            std.sys.Stdio.eprintln("Previous release restored.")
+        }
+        return false
+    }
+    let saved=root_file(pending)?.split(" ")
+    if saved.len()!=4 || saved[0]!=parts[0] || saved[1]!=name || !release_path(saved[2]) {return false}
+    let dir=saved[2]
+    if !trusted_release_dir(dir,true)? || saved[3].len()!=64 || release_digest(dir,files)?!=saved[3] ||
+        !release_matches(dir,files,action)? {return false}
+    if action=="--rollback-upgrade" {
+        if !switch_release(dir,files,true)? {return false}
+    } else if action!="--commit-upgrade" || !trusted_release_dir("$dir/old-licenses",false)? {return false}
+    if !trusted_release_dir("$base/licenses",false)? {return false}
+    std.os.unlink(pending)?
+    std.os.sync_dir(base)?
+    std.sys.Stdio.eprintln("Release transaction closed. The private release snapshot remains at $dir.")
+    true
+}
+
+test "native upgrades preserve legacy units and isolate release paths" {
+    assert release_inventory("vultimail").len()==13
+    let migrated=release_inventory("vultimail-native")
+    assert migrated.len()==12
+    for file in migrated {
+        assert !file.dest.starts_with("/etc/systemd/system/vultimail.")
+        assert !file.dest.starts_with("/etc/systemd/system/vultimail@")
+        assert !file.dest.starts_with("/usr/local/")
+        assert !file.dest.contains("config.json")
+    }
+    assert release_inventory("../etc").is_empty()
+    assert release_owner("1000")
+    for uid in ["0","00","01","-1","x","4294967295","1\n2"] {assert !release_owner(uid)}
+    let base="/opt/vultimail-native/.release-"
+    assert release_path("${base}5XR0h32x9p")
+    for bad in ["x","../x345678","abc/123456","a12345678.","01234567890"] {assert !release_path("$base$bad")}
+}
