@@ -28,6 +28,7 @@ stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 cp ../build/libvmdb.a "$stage/"
 if "$check"; then
+    ../vmhttp/drive-test.sh
     "${CC:-cc}" -std=c11 -Wall -Wextra -Werror test_response.c -o "$stage/response-test"
     "$stage/response-test"
     (cd ../crypto && GOFLAGS= GOWORK=off go test -mod=readonly -count=1 -run ^TestBoundedOutput$ .)

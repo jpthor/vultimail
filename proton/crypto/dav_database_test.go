@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -85,6 +87,76 @@ func TestDAVSQLiteCompatibility(t *testing.T) {
 			}()
 			if got := sql("PRAGMA integrity_check; SELECT label FROM members ORDER BY label;"); got != "ok\nfirst\nsecond" {
 				t.Fatal(got)
+			}
+		})
+	}
+}
+
+// This historical database predates native JSON ledgers. Verify the file is
+// readable without importing unbound legacy names into any owner's ledger.
+func TestDAVLegacyNames(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "names.sqlite")
+	uid := strings.Repeat("a", 64)
+	sql := func(statement string) string {
+		t.Helper()
+		out, err := exec.Command("sqlite3", "-batch", "-bail", "-init", os.DevNull, path, statement).CombinedOutput()
+		if err != nil {
+			t.Fatalf("%v: %s", err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	sql("CREATE TABLE names (collection TEXT, uid TEXT, href TEXT, PRIMARY KEY(collection,uid), UNIQUE(collection,href)); INSERT INTO names VALUES('vulti/contacts','" + uid + "','phone.vcf');")
+	if err := os.Chmod(path, 0600); err != nil {
+		t.Fatal(err)
+	}
+	func() {
+		d := openInviteStore(path)
+		if d == nil {
+			t.Fatal("open names")
+		}
+		defer d.close()
+		row, ok := d.run("SELECT href FROM names WHERE collection=? AND uid=?", "vulti/contacts", uid)
+		if !ok || len(row) != 1 || row[0] != "phone.vcf" {
+			t.Fatal("legacy href")
+		}
+	}()
+	if sql("PRAGMA integrity_check;SELECT href FROM names;") != "ok\nphone.vcf" {
+		t.Fatal("changed legacy names")
+	}
+}
+
+func TestDAVConcurrentWriter(t *testing.T) {
+	for _, mode := range []string{"wal", "delete"} {
+		t.Run(mode, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), ".members.sqlite")
+			if err := os.WriteFile(path, nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.Command("sqlite3", "-batch", "-bail", "-init", os.DevNull, path)
+			input, err := cmd.StdinPipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			output, err := cmd.StdoutPipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			defer func() { input.Close(); cmd.Wait() }()
+			if _, err = io.WriteString(input, "PRAGMA journal_mode="+mode+"; CREATE TABLE members(label TEXT PRIMARY KEY); BEGIN IMMEDIATE; INSERT INTO members VALUES('uncommitted');\n.print ready\n"); err != nil {
+				t.Fatal(err)
+			}
+			reader := bufio.NewScanner(output)
+			if !reader.Scan() || reader.Text() != mode || !reader.Scan() || reader.Text() != "ready" {
+				t.Fatal("lock fixture")
+			}
+			if d := openInviteStore(path); d != nil {
+				defer d.close()
+				if d.exec("BEGIN IMMEDIATE") {
+					t.Fatal("concurrent writer admitted")
+				}
 			}
 		})
 	}

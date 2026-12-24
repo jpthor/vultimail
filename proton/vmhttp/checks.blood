@@ -16,3 +16,49 @@ test "no redirects, truncated bodies or oversized responses" {
     assert !vmhttp.reply(b"HTTP/1.1 200 OK\r\n\r\nab",false,0,mut out.view_of_mut(),mut meta.view_of_mut())
     assert !vmhttp.reply(b"HTTP/1.1 200 OK\r\n\r\nabcd",true,0,mut out.view_of_mut(),mut meta.view_of_mut())
 }
+
+// Check the actual production response parser across every short body,
+// authenticated close, and framing combination. The harness does no I/O.
+@derive(Copy,Eq,Hash)
+struct Frame { size:u64=0,closed:bool=false,framed:bool=false,redirect:bool=false }
+@derive(Copy)
+enum Change { Byte, Close, Length, Redirect }
+struct ResponseSafety {}
+impl verify.Model<Frame,Change> for ResponseSafety {
+    fn init(_m:Self,mut out:Vec<Frame>) {out.push(Frame {})}
+    fn actions(_m:Self,_s:Frame,mut out:Vec<Change>) {
+        out.push(.Byte)
+        out.push(.Close)
+        out.push(.Length)
+        out.push(.Redirect)
+    }
+    fn step(_m:Self,s:Frame,c:Change) -> Option<Frame> {
+        let next=s
+        match c {
+            .Byte=>{if s.size<3 {next.size+=1}},
+            .Close=>{next.closed=true},
+            .Length=>{next.framed=true},
+            .Redirect=>{next.redirect=true},
+        }
+        .Some(next)
+    }
+    fn check(_m:Self,_s:Frame,mut _failures:Vec<verify.FailureId>) {}
+}
+test "framing state space is exhausted" {
+    let graph=verify.spec<ResponseSafety,Frame,Change>(ResponseSafety {}).explore(verify.ExploreOptions {})
+    assert graph.is_exhausted()
+    assert graph.states_len()==32
+    assert graph.generated_edges()==128
+    for i in 0..graph.states_len() {
+        let .Some(s)=graph.get_cloned(i) else {assert false;return}
+        let status=if s.redirect {"302 Found"} else {"200 OK"}
+        let framing=if s.framed {"Content-Length: 3\r\n"} else {""}
+        let body="abc"[0..s.size]
+        let raw="HTTP/1.1 $status\r\n$framing\r\n$body"
+        let out:Vec<u8>=[0,0,0]
+        let meta:Vec<u64>=[0,0,0]
+        let ok=vmhttp.reply(std.bytes.of_str(raw),s.closed,0,mut out.view_of_mut(),mut meta.view_of_mut())
+        assert ok==(!s.redirect && (if s.framed {s.size==3} else {s.closed}))
+        if ok {assert meta[0]==200 && meta[1]==s.size}
+    }
+}
