@@ -47,7 +47,7 @@ func startDriveFixture(t *testing.T, scope record) (string, func(string, record)
 	write("users.json", record{"Code": 1000, "User": record{"ID": "fixture-owner"}})
 	TestDriveFixture(t)
 	cmd := exec.Command(bin)
-	cmd.Env = []string{"VULTIMAIL_AUTH_DIR=" + dir, "VULTIMAIL_MOCK_DIR=" + dir, "VM_CLEANUP_CAPTURE=1", "VM_MAIL_PAGES=1", "VM_BULK=1"}
+	cmd.Env = []string{"VULTIMAIL_AUTH_DIR=" + dir, "VULTIMAIL_MOCK_DIR=" + dir, "VM_CLEANUP_CAPTURE=1", "VM_MAIL_CAPTURE=1", "VM_FILTER_CAPTURE=1", "VM_MAIL_PAGES=1", "VM_BULK=1"}
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
