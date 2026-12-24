@@ -93,6 +93,31 @@ func TestCalendarInvitations(t *testing.T) {
 	if fetched["etag"] == nil {
 		t.Fatalf("cannot read created event %+v", fetched)
 	}
+	update := record{"sender": sender, "attendees": []string{guest}, "event_id": created["path"], "snapshot": fetched["etag"], "location": "Private room"}
+	update["confirmation"] = submit("update_event", update)["confirmation"]
+	clean()
+	// A lost mail reply follows an accepted write. It cannot trigger automatic resubmission.
+	save("send.json", record{"Code": 999})
+	edited := submit("update_event", update)
+	if edited["updated"] != true || edited["delivery"] != "unconfirmed" || edited["warning"] == nil {
+		t.Fatalf("unexpected partial delivery status %+v", edited)
+	}
+	changed := read()["Event"].(record)
+	for _, key := range []string{"SharedEventContent", "AttendeesEventContent", "Attendees"} {
+		event[key] = changed[key]
+	}
+	event["SharedEvents"] = changed["SharedEventContent"]
+	event["AttendeesEvents"] = changed["AttendeesEventContent"]
+	save("event.json", record{"Code": 1000, "Event": event})
+	save("send.json", record{"Code": 1000, "Sent": record{"ID": "s1"}})
+	if submit("update_event", update) != nil {
+		t.Fatal("replayed an uncertain submission")
+	}
+	clean()
+	fetched = call("read_event", record{"path": created["path"]})
+	if fetched["etag"] == nil || !bytes.Contains([]byte(fetched["content"].(string)), []byte("LOCATION:Private room")) {
+		t.Fatal("edit missing")
+	}
 	remove := record{"sender": sender, "attendees": []string{guest}, "event_id": created["path"], "snapshot": fetched["etag"]}
 	approval := submit("delete_event", remove)
 	if approval["requires_confirmation"] != true {

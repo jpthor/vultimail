@@ -134,7 +134,7 @@ priv fn cancel_ics(p:InvitePlan,old:CalParts,seq:u64,stamp:str) -> str {
 priv fn prepare_invitation(mut a:Account,mut p:InvitePlan,fields:std.json.DocNode)
         -> bool needs {std.sys.Clock,Vault,ProtonCurl,std.sys.Random} {
     if p.sender!=a.address || !a.senders.contains(p.sender) || !a.worker_calendar || !a.mail ||
-        !a.grants.contains("send") || a.calendar=="" || a.failed {return false}
+        !a.grants.contains("send") || a.calendar=="" || a.failed || signing_identity(a,p.sender).is_none() {return false}
     let op=p.action
     let raw=split_invite_fields(fields) ?? return false
     let input=obj(raw)

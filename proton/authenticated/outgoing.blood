@@ -35,7 +35,7 @@ fn address_auth(a: Account, key: std.json.DocNode) -> str needs { Vault } {
 
 // Require the owner-approved identity and one active primary address key.
 // Read-only addresses cannot be selected as senders.
-priv fn signing_identity(a: Account, sender: str) -> Option<(str,str)> needs { Vault } {
+fn signing_identity(a: Account, sender: str) -> Option<(str,str)> needs { Vault } {
     if !address_allowed(sender) || !a.senders.contains(sender) { return .None }
     let doc = obj(a.addresses)
     if doc.is_empty() || !doc.root().is_array() { return .None }
