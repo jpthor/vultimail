@@ -87,3 +87,136 @@ func TestWorkerContract(t *testing.T) {
 		t.Fatal("worker escalated past owner grant")
 	}
 }
+
+// Exercise startup before the synthetic owner listens, including the cases
+// where a fixture helper that waits for the socket would hide the exit status.
+func TestOwnerBoundary(t *testing.T) {
+	bin, worker := os.Getenv("VULTIMAIL_AUTH_MOCK_BIN"), os.Getenv("VULTIMAIL_BLOOD_BIN")
+	if bin == "" || worker == "" {
+		t.Skip("mock owner and native worker required")
+	}
+	if !filepath.IsAbs(bin) || filepath.Base(bin) != "vultimail-auth-mock" || !filepath.IsAbs(worker) {
+		t.Fatal("invalid fixture binaries")
+	}
+	for _, name := range []string{"wrong-account", "open-policy", "refresh", "blocked", "denied"} {
+		t.Run(name, func(t *testing.T) {
+			dir := fixture[string](t)(os.MkdirTemp("/tmp", "vm-boundary-"))
+			defer os.RemoveAll(dir)
+			write := func(path string, r record) {
+				t.Helper()
+				if err := os.WriteFile(filepath.Join(dir, path), driveJSON(r), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			const address = "fixture@example.invalid"
+			token, fp := strings.Repeat("a", 64), strings.Repeat("A", 40)
+			blocked := []string{}
+			if name == "blocked" {
+				blocked = append(blocked, "@EXAMPLE.INVALID")
+			}
+			write("policy.json", record{"fingerprint": fp, "token": token, "user_id": "fixture-owner", "address": address, "mail": name != "denied", "contacts": true, "blocked_senders": blocked})
+			uid := "fixture-owner"
+			exit := 0
+			if name == "wrong-account" {
+				uid = "different"
+				exit = 3
+			}
+			if name == "open-policy" {
+				if err := os.Chmod(dir+"/policy.json", 0644); err != nil {
+					t.Fatal(err)
+				}
+				exit = 2
+			}
+			write("users.json", record{"Code": 1000, "User": record{"ID": uid}})
+			write("addresses.json", record{"Code": 1000, "Addresses": []record{{"ID": "fixture-address", "Email": address, "Status": 1}}})
+			session := "protonlite-session." + fp + ".gpg"
+			access := "fixture-access"
+			if name == "refresh" {
+				access = "expired-token"
+			}
+			write(session, record{"version": 1, "uid": "fixture-uid", "username": address, "access_token": access, "refresh_token": "fixture-refresh", "salted_key_pass": ""})
+			write("refresh.json", record{"Code": 1000, "UID": "fixture-uid", "AccessToken": "fixture-rotated", "RefreshToken": "fixture-next"})
+			write("config.json", record{"backend": "protonlite", "protonlite": record{"uid": os.Geteuid(), "token": token, "services": []string{}}})
+			write("messages.json", record{"Code": 1000, "Total": 1, "Messages": []record{{"ID": "m1", "Sender": record{"Address": address}, "Time": 1735689600, "Subject": "Synthetic message", "Unread": 1, "LabelIDs": []string{"0"}}}})
+			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+			defer cancel()
+			owner := exec.CommandContext(ctx, bin)
+			owner.Env = []string{"VULTIMAIL_AUTH_DIR=" + dir, "VULTIMAIL_MOCK_DIR=" + dir}
+			if exit != 0 {
+				out, err := owner.CombinedOutput()
+				if err == nil || owner.ProcessState == nil || owner.ProcessState.ExitCode() != exit || len(out) != 0 {
+					t.Fatalf("expected silent exit %d, got %v", exit, err)
+				}
+				if _, err := os.Lstat(dir + "/socket"); !os.IsNotExist(err) {
+					t.Fatal("unexpected socket")
+				}
+				return
+			}
+			if err := owner.Start(); err != nil {
+				t.Fatal(err)
+			}
+			defer func() { owner.Process.Kill(); owner.Wait() }()
+			for i := 0; i < 500; i++ {
+				if _, err := os.Stat(dir + "/socket"); err == nil {
+					break
+				}
+				if i == 499 {
+					t.Fatal("no fixture socket")
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+			proc := exec.CommandContext(ctx, worker)
+			proc.Env = []string{"CREDENTIALS_DIRECTORY=" + dir, "VULTIMAIL_TEST_SOCKET=" + dir + "/socket"}
+			proc.Stdin = strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}
+{"jsonrpc":"2.0","method":"notifications/initialized"}
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_unread_emails","arguments":{}}}
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"search_emails","arguments":{"query":"Synthetic"}}}
+`)
+			var diagnostics bytes.Buffer
+			proc.Stderr = &diagnostics
+			out := fixture[[]byte](t)(proc.Output())
+			for _, secret := range []string{token, "fixture-access", "expired-token", "fixture-rotated", "fixture-next", "fixture-refresh"} {
+				if bytes.Contains(out, []byte(secret)) || bytes.Contains(diagnostics.Bytes(), []byte(secret)) {
+					t.Fatal("secret in MCP output")
+				}
+			}
+			lines := bytes.Split(bytes.TrimSpace(out), []byte("\n"))
+			if len(lines) != 3 {
+				t.Fatal("missing responses")
+			}
+			for i, line := range lines[1:] {
+				var reply struct {
+					ID     int
+					Result struct {
+						IsError           bool
+						StructuredContent *struct{ Messages []struct{ Subject string } }
+					}
+				}
+				if json.Unmarshal(line, &reply) != nil || reply.ID != i+2 {
+					t.Fatal("bad response")
+				}
+				body := reply.Result.StructuredContent
+				if name == "denied" {
+					if !reply.Result.IsError || body != nil {
+						t.Fatal("mail scope exceeded")
+					}
+				} else if reply.Result.IsError || body == nil || body.Messages == nil {
+					t.Fatal("missing mail result")
+				} else if name == "blocked" {
+					if len(body.Messages) != 0 {
+						t.Fatal("blocked domain leaked")
+					}
+				} else if len(body.Messages) != 1 || body.Messages[0].Subject != "Synthetic message" {
+					t.Fatal("missing message after refresh")
+				}
+			}
+			if name == "refresh" {
+				raw := fixture[[]byte](t)(os.ReadFile(filepath.Join(dir, session)))
+				var rotated record
+				if json.Unmarshal(raw, &rotated) != nil || rotated["access_token"] != "fixture-rotated" || rotated["refresh_token"] != "fixture-next" {
+					t.Fatal("missing rotation")
+				}
+			}
+		})
+	}
+}
