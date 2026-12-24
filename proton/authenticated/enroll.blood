@@ -51,9 +51,12 @@ priv fn bounded_by(new:Vec<str>,old:Vec<str>) -> bool {
 priv fn migrate_scope(profile:std.json.DocNode,legacy:std.json.DocNode,uid:u64) -> Option<str> {
     if !owner_fields(legacy,["backend","protonlite"]) || provider_string(legacy,"backend")!="protonlite" {return .None}
     let .Some(cfg)=legacy.get("protonlite") else {return .None}
-    if !owner_fields(cfg,["uid","token","services","grants","senders","folders"]) ||
+    if !owner_fields(cfg,["uid","token","services","grants","senders","folders","event_delete"]) ||
        unsigned_arg(cfg,"uid",0)!=uid || provider_string(cfg,"token").len()!=64 ||
        cfg.get("services").is_none() {return .None}
+    if cfg.get("event_delete") is .Some(flag) {
+        if !flag.is_bool() || (!provider_bool(cfg,"event_delete") && provider_bool(profile,"worker_event_delete")) {return .None}
+    }
     let services=prior_list(cfg,"services",[]) ?? {return .None}
     if !bounded_by(services,["drive","contacts","calendar"]) {return .None}
     let grants=prior_list(cfg,"grants",[]) ?? {return .None}
@@ -146,7 +149,8 @@ fn worker_handoff(a:Account,uid:u64) -> str {
         services.push("drive")
         for grant in a.drive_grants {grants.push(grant.clone())}
     }
-    let worker="{\"backend\":\"protonlite\",\"protonlite\":{\"uid\":$uid,\"token\":${quoted(nonce)},\"services\":${std.json.encode(services)},\"grants\":${std.json.encode(grants)},\"senders\":${std.json.encode(a.senders)},\"folders\":${std.json.encode(a.folders)}}}"
+    let restrict=if a.worker_event_edit && !a.worker_event_delete {",\"event_delete\":false"} else {""}
+    let worker="{\"backend\":\"protonlite\",\"protonlite\":{\"uid\":$uid,\"token\":${quoted(nonce)},\"services\":${std.json.encode(services)},\"grants\":${std.json.encode(grants)},\"senders\":${std.json.encode(a.senders)},\"folders\":${std.json.encode(a.folders)}${restrict}}}"
     worker
 }
 

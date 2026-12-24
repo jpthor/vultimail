@@ -26,6 +26,7 @@ deny --init "$work/profile"
 chmod 0600 "$work/profile"
 "$bin" --init "$work/profile" > "$work/out" 2>&1
 [[ ! -s $work/out && -f $work/new/policy.json && -f $work/new/worker.json ]]
+grep -Fq '"event_delete":false' "$work/new/worker.json"
 deny --init "$work/profile"
 if grep -Eq 'blocked|fingerprint|user_id' "$work/new/worker.json"; then exit 1; fi
 login() {

@@ -14,6 +14,7 @@ pub struct Scope {
     pub sl_delete: bool = false,
     pub sl_forwarding: bool = false,
     pub operations: Vec<str> = [],
+    pub event_delete: bool = true,
 }
 
 pub fn valid_address(value: str) -> bool {
@@ -61,7 +62,7 @@ priv fn decode_scope(raw: str) -> Scope fails { std.json.Bad } {
     doc.skip_value()?
     if !doc.at_end() { return Scope {} }
     let cfg = root.field("protonlite")?
-    if !keys_allowed(cfg, ["uid", "token", "services", "grants", "senders", "folders"])? {
+    if !keys_allowed(cfg, ["uid", "token", "services", "grants", "senders", "folders", "event_delete"])? {
         return Scope {}
     }
     let scope = Scope {}
@@ -70,6 +71,7 @@ priv fn decode_scope(raw: str) -> Scope fails { std.json.Bad } {
     if scope.uid == 0 || scope.uid >= 4294967295 || std.text.char_count(scope.token) != 64 {
         return Scope {}
     }
+    if cfg.get_field("event_delete")? is .Some(flag) {scope.event_delete=flag.as_bool()?}
     scope.services = cfg.field("services")?.decode<Vec<str>>()?
     for service in scope.services {
         if service != "calendar" && service != "contacts" && service != "drive" { return Scope {} }

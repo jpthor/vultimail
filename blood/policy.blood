@@ -15,6 +15,7 @@ fn grant_service(grant: str) -> str {
 priv fn enabled(scope: Scope, name: str) -> bool {
     let grant = tool_grant(name)
     if grant == "" || !scope.grants.contains(grant) { return false }
+    if name=="delete_event" && !scope.event_delete {return false}
     if grant == "calendar_admin" && !scope.grants.contains("event_edit") { return false }
     if grant == "acl" && !scope.grants.contains("shares") { return false }
     if grant == "tree_write" || grant == "shares" || grant == "acl" {
@@ -101,7 +102,7 @@ pub fn capabilities_json(scope: Scope, status: str) -> str {
         if grant != "" && !tool_read_only(name) {
             let service = grant_service(grant)
             writable.push(service.clone())
-            if grant == "contact_edit" || grant == "event_edit" || grant == "file_edit" {
+            if grant == "contact_edit" || name=="delete_event" || grant == "file_edit" {
                 deletable.push(service.clone())
             }
         }
@@ -207,4 +208,15 @@ test "Drive membership needs independent consent and all sharing prerequisites" 
         assert visible(scope,"list_drive_acl") == (omitted==6)
     }
     assert tool_read_only("list_drive_acl") && !tool_read_only("manage_drive_acl")
+}
+
+test "an edit grant can withhold calendar deletion from tools and invitations" {
+    let raw=r#"{"backend":"protonlite","protonlite":{"uid":1,"token":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","services":["calendar"],"grants":["event_edit","send"],"senders":["fixture@example.invalid"],"event_delete":false}}"#
+    let restricted=parse_scope(raw)
+    assert visible(restricted,"update_event") && !visible(restricted,"delete_event")
+    assert !invitation_actions(restricted).contains("delete_event")
+    assert capabilities_json(restricted,"{}").contains("\"delete\":false")
+    let legacy=parse_scope(raw.replace(",\"event_delete\":false",""))
+    assert visible(legacy,"delete_event") && invitation_actions(legacy).contains("delete_event")
+    assert !parse_scope(raw.replace("false","1")).ok
 }

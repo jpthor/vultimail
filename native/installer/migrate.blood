@@ -49,6 +49,7 @@ fn legacy_host(bot:str,uid:str) -> bool needs { std.os.Libc, std.sys.Process } f
 fn narrower(old:Scope, next:Scope) -> bool {
     if !old.ok || !next.ok || next.uid!=old.uid || next.token==old.token ||
        next.sl_token!="" || next.grants.contains("acl") { return false }
+    if !old.event_delete && next.event_delete && next.grants.contains("event_edit") {return false}
     for g in next.grants { if !old.grants.contains(g) {return false} }
     for s in next.services { if !old.services.contains(s) {return false} }
     for s in next.senders { if !old.senders.contains(s) {return false} }
@@ -60,7 +61,7 @@ fn narrower(old:Scope, next:Scope) -> bool {
 fn redacted(old:Scope) -> str {
     if !old.ok {return ""}
     let zero=std.text.repeat("0",64)
-    "{\"backend\":\"protonlite\",\"protonlite\":{\"uid\":${old.uid},\"token\":\"$zero\",\"grants\":${std.json.encode(old.grants)},\"services\":${std.json.encode(old.services)},\"folders\":${std.json.encode(old.folders)},\"senders\":${std.json.encode(old.senders)}}}"
+    "{\"backend\":\"protonlite\",\"protonlite\":{\"uid\":${old.uid},\"token\":\"$zero\",\"grants\":${std.json.encode(old.grants)},\"services\":${std.json.encode(old.services)},\"folders\":${std.json.encode(old.folders)},\"senders\":${std.json.encode(old.senders)},\"event_delete\":${old.event_delete}}}"
 }
 
 fn admin(op:str) -> bool needs { std.sys.Stdio, std.os.Libc } fails { std.os.Errno, std.sys.IoError } {
