@@ -349,7 +349,8 @@ fn scan_request(mut work:ScanWork,body:str) -> str needs {std.sys.Clock,std.os.L
     }
     let history=mounted_store(cfg,work.epoch)
     let saved=std.os.exists("${work.dir}/sync-$key.json") ?? return unavailable
-    if saved && !(restore(mut history,work.dir,parent,key) ?? false) { return unavailable }
+    let persisted=if saved {restore(mut history,work.dir,parent,key) ?? return unavailable} else {""}
+    if saved && persisted=="" {return unavailable}
     if !apply_names(mut snapshot,history,parent) { return unavailable }
     prefer_committed(mut snapshot,history,parent)
     scanned(mut work.health,snapshot,parent,std.time.wall_ns()/1000000000)
@@ -358,8 +359,10 @@ fn scan_request(mut work:ScanWork,body:str) -> str needs {std.sys.Clock,std.os.L
     let ci=find_index(history.items,parent)
     let version=history.items[ci].revision
     commit_index(mut history,mut snapshot,parent)
-    if (!saved || history.items[ci].revision!=version) &&
-        !(save_checkpoint(history,work.dir,parent,key) ?? false) { return unavailable }
+    if !saved || history.items[ci].revision!=version {
+        persisted=save_checkpoint(history,work.dir,parent,key) ?? return unavailable
+        if persisted=="" {return unavailable}
+    }
     let checked=private_config(work.dir) ?? return unavailable
     if checked!=raw {return error_reply("403 Forbidden")}
     if writing {
@@ -372,7 +375,7 @@ fn scan_request(mut work:ScanWork,body:str) -> str needs {std.sys.Clock,std.os.L
         let reply=if event_write {submit_event(conn,cfg,snapshot,req,body,work.dir,raw)}
             else {submit_contact(conn,cfg,snapshot,req,body,work.dir,raw)}
         if creating && reply.starts_with("HTTP/1.1 201 ") &&
-            !(save_checkpoint(history,work.dir,parent,key) ?? false) {
+            (save_checkpoint(history,work.dir,parent,key) ?? "")=="" {
             // Outcome uncertain. Never replay an accepted owner operation.
             return error_reply("502 Bad Gateway")
         }
@@ -382,7 +385,7 @@ fn scan_request(mut work:ScanWork,body:str) -> str needs {std.sys.Clock,std.os.L
     if query!="" && validation.issued!="" && reply.len()<=4194304 && reply.starts_with("HTTP/1.1 207 ") &&
        properties(body).operation=="A:addressbook-query" {
         work.next=ReportCache {query:move query,lease:move validation.issued,reply:reply.clone(),
-            checkpoint:digest(checkpoint(history,parent,key)),until:started+5000000000}
+            checkpoint:digest(persisted),until:started+5000000000}
     }
     reply
 }

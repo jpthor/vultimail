@@ -81,17 +81,20 @@ fn checkpoint(store:Store,parent:str,key:str) -> str {
     std.json.encode(data)
 }
 
-fn restore(mut store:Store,dir:str,parent:str,key:str) -> bool needs {std.os.Libc} fails {std.os.Errno} {
+// Return the actual persisted bytes. A fresh inventory can list identical
+// rows in a different order without advancing the collection revision.
+fn restore(mut store:Store,dir:str,parent:str,key:str) -> str needs {std.os.Libc} fails {std.os.Errno} {
     let name="sync-$key.json"
     let raw=private_file(dir,name,4194304)?
-    let data=std.json.decode<Ledger>(raw) ?? return false
-    load_ledger(mut store,data,parent,key)
+    let data=std.json.decode<Ledger>(raw) ?? return ""
+    if !load_ledger(mut store,data,parent,key) {return ""}
+    move raw
 }
 
-fn save_checkpoint(store:Store,dir:str,parent:str,key:str) -> bool needs {std.os.Libc} fails {std.os.Errno} {
+fn save_checkpoint(store:Store,dir:str,parent:str,key:str) -> str needs {std.os.Libc} fails {std.os.Errno} {
     let raw=checkpoint(store,parent,key)
-    if raw=="" || raw.len()>4194304 {return false}
-    replace_record(dir,"sync-$key",raw)?
+    if raw=="" || raw.len()>4194304 || !replace_record(dir,"sync-$key",raw)? {return ""}
+    move raw
 }
 
 fn replace_record(dir:str,name:str,raw:str) -> bool needs {std.os.Libc} fails {std.os.Errno} {

@@ -293,9 +293,19 @@ func TestPinnedGateway(t *testing.T) {
 		}
 		return got
 	}
+	ledger := filepath.Join(dir, "sync-"+digest(`["`+account+`","/vulti/contacts/",""]`)+".json")
 	first := report(query, false, complete, 207)
 	if !strings.Contains(first, "Fixture Contact") || report(query, true, confirmed, 207) != first {
 		t.Fatal("warm report differs from cold inventory")
+	}
+	// An unchanged collection can retain a valid checkpoint whose exact
+	// bytes differ from a fresh encoding (e.g. a different source order).
+	original, err := os.ReadFile(ledger)
+	must(err)
+	must(os.WriteFile(ledger, append(original, '\n'), 0600))
+	report(query, true, complete, 207)
+	if report(query, true, confirmed, 207) != first {
+		t.Fatal("valid unchanged checkpoint was rejected")
 	}
 	// Owners may withdraw the lease by returning fresh data instead of an
 	// acknowledgment. A legacy snapshot with no lease cannot be reused.
@@ -384,7 +394,6 @@ func TestPinnedGateway(t *testing.T) {
 			t.Fatal("warm response survived concurrent invalidation")
 		}
 	}
-	ledger := filepath.Join(dir, "sync-"+digest(`["`+account+`","/vulti/contacts/",""]`)+".json")
 	checkpoint, err := os.ReadFile(ledger)
 	must(err)
 	duringValidation(func() { must(os.WriteFile(ledger, []byte("{}"), 0600)) }, 503)
