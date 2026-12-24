@@ -12,7 +12,7 @@ for path in README.md ENROLLMENT.md CONNECTOR.md mcp.example.json Caddyfile \
     native/{README,COVERAGE,AUDIT}.md proton/{AUTHENTICATED,ENROLLMENT}.md \
     proton/transport/{README,CALENDAR,DRIVE,FAMILY,OUTGOING}.md proton/aliases/README.md \
     dav-blood/README.md dav-blood/deploy/example.toml \
-    systemd/user/vultimail-{auth.service,dav-blood.service,aliases.socket,aliases@.service} \
+    systemd/user/vultimail-{auth.service,auth@.service,dav-blood.service,aliases.socket,aliases@.service} \
     systemd/system/vultimail{.socket,@.service}; do
     [[ -s $path ]] || fail "$path"
 done

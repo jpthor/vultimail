@@ -16,14 +16,13 @@ export VULTIMAIL_AUTH_MOCK_BIN="$PWD/proton/build/vultimail-auth-mock"
 export VULTIMAIL_BLOOD_BIN="$PWD/dist/vultimail-blood-linux-$arch"
 tests/check_enrollment.sh
 tests/check_native_mcp.sh
-(cd proton/crypto && GOWORK=off go test -tags vmfixture -count=1 -skip '^TestCalendarOverride$' .)
 proton/transport/build.sh
 proton/aliases/build.sh --mock
 tests/check_aliases.sh
 proton/aliases/build.sh
 (cd dav-blood && blood pkg fetch && blood check && blood test && blood test --seeds 2000 && blood test --asan && blood test --release && blood build --release -o davpilot)
 VULTIDAV_BLOOD_BIN="$PWD/dav-blood/davpilot" go test -count=1 dav-blood/gateway_test.go
-VULTIDAV_BLOOD_BIN="$PWD/dav-blood/davpilot" go -C proton/crypto test -tags vmfixture -mod=readonly -count=1 -run ^TestCalendarOverride$ .
+VULTIDAV_BLOOD_BIN="$PWD/dav-blood/davpilot" GOWORK=off go -C proton/crypto test -tags vmfixture -mod=readonly -count=1 .
 stage=$(mktemp -d dist/.native.XXXXXXXX)
 trap 'rm -rf -- "$stage"' EXIT
 root="$stage/vultimail-native"
@@ -38,7 +37,7 @@ for file in "$root/install" "$root"/libexec/*; do
     readelf -d "$file" > "$stage/linked"
     if grep -qi python "$stage/linked"; then exit 1; fi
 done
-install -m644 proton/deploy/vultimail-{auth.service,aliases.socket,aliases@.service} dav-blood/deploy/vultimail-dav-blood.service "$root/systemd/user/"
+install -m644 proton/deploy/vultimail-{auth.service,auth@.service,aliases.socket,aliases@.service} dav-blood/deploy/vultimail-dav-blood.service "$root/systemd/user/"
 install -m644 native/system/* "$root/systemd/system/"
 install -m755 native/stage.sh deploy/vultimail-mcp "$root/"
 native/package-guides.sh "$root"
