@@ -221,3 +221,44 @@ func TestContactWorkflowsCompatibility(t *testing.T) {
 		t.Fatal("substituted recovery accepted")
 	}
 }
+
+func TestContactGroupReplacementStopsBeforeRemoval(t *testing.T) {
+	dir, write, call := startContactFixture(t, record{"contacts": true, "worker_contacts": true, "contact_grants": []string{"contact_details", "groups"}})
+	rows := []record{
+		{"ContactID": "one", "ID": "a", "Email": "old@example.invalid", "LabelIDs": []string{"grp"}},
+		{"ContactID": "two", "ID": "b", "Email": "new@example.invalid", "LabelIDs": []string{}},
+	}
+	write("emails.json", record{"Code": 1000, "ContactEmails": rows, "Total": len(rows)})
+	group := call("list_contact_groups", record{})["groups"].([]any)[0].(record)
+	write("contact_label.json", record{"Code": 1001, "Responses": []record{{"ID": "other", "Response": record{"Code": 1000}}}})
+	write("contact_unlabel.json", record{"Code": 1000})
+	args := record{"name": group["name"], "etag": group["etag"], "path": group["path"], "members": []string{"new@example.invalid"}}
+	if got := call("save_contact_group", args); got != nil {
+		t.Fatal("reported successful replacement after unrelated addition")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "contact_label.request")); err != nil {
+		t.Fatal("did not exercise group addition", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "contact_unlabel.request")); !os.IsNotExist(err) {
+		t.Fatal("attempted removal without confirming addition")
+	}
+}
+
+func TestContactDuplicatePagination(t *testing.T) {
+	_, write, call := startContactFixture(t, record{"contacts": true, "worker_contacts": true, "contact_grants": []string{"contact_details"}})
+	rows := []record{
+		{"ContactID": "one", "Email": "alone@example.invalid"},
+		{"ContactID": "two", "Email": "First@example.invalid"},
+		{"ContactID": "three", "Email": "first@example.invalid"},
+		{"ContactID": "four", "Email": "second@example.invalid"},
+		{"ContactID": "five", "Email": "second@example.invalid"},
+	}
+	write("emails.json", record{"Code": 1000, "ContactEmails": rows, "Total": len(rows)})
+	for offset, want := range []string{"first@example.invalid", "second@example.invalid"} {
+		page := call("find_duplicate_contacts", record{"offset": offset, "limit": 1})
+		items, ok := page["items"].([]any)
+		if !ok || len(items) != 1 || items[0].(record)["email"] != want || page["more"] != (offset == 0) {
+			t.Fatalf("unexpected page %d: %v", offset, page)
+		}
+	}
+}

@@ -94,6 +94,37 @@ fn contact_index(mut a:Account,duplicates:bool) -> Option<ContactIndex> needs { 
     .None
 }
 
+// Do not begin removals if Proton reports a partial or contradictory add.
+fn group_committed(body:str,chunk:Vec<str>) -> bool {
+    let doc=obj(body)
+    if doc.is_empty() || doc.root().get("Error").is_some() {return false}
+    let code=unsigned_arg(doc.root(),"Code",0)
+    if code!=1000 && code!=1001 {return false}
+    let .Some(rows)=doc.root().get("Responses") else {return code==1000}
+    if !rows.is_array() || rows.len()!=chunk.len() {return false}
+    let seen=Set.new<str>()
+    let it=rows.elems()
+    while it.next(rows) is .Some(row) {
+        if row.get("Error").is_some() {return false}
+        if row.get("ID").is_some() {
+            let id=provider_string(row,"ID")
+            if !chunk.contains(id) || !seen.insert(id.clone()) {return false}
+        }
+        let .Some(result)=row.get("Response") else {return false}
+        if result.get("Error").is_some() || unsigned_arg(result,"Code",0)!=1000 {return false}
+    }
+    seen.len()==0 || seen.len()==chunk.len()
+}
+
+test "group replacement checks every addition before removing old members" {
+    assert group_committed(r#"{"Code":1000}"#,["a"])
+    assert group_committed(r#"{"Code":1001,"Responses":[{"ID":"b","Response":{"Code":1000}},{"ID":"a","Response":{"Code":1000}}]}"#,["a","b"])
+    assert !group_committed(r#"{"Code":2000,"Responses":[{"Response":{"Code":1000}}]}"#,["a"])
+    assert !group_committed(r#"{"Code":1001,"Responses":[{"ID":"b","Response":{"Code":1000}}]}"#,["a"])
+    assert !group_committed(r#"{"Code":1001,"Responses":[{"ID":"a","Response":{"Code":1000}},{"ID":"a","Response":{"Code":1000}}]}"#,["a","b"])
+    assert !group_committed(r#"{"Code":1001,"Responses":[{"Response":{"Code":1000,"Error":"failed"}}]}"#,["a"])
+}
+
 fn group_mutate(a:Account,id:str,verb:str,add:Vec<str>,skip:Vec<str>) -> bool needs {ProtonCurl} {
     let pos=0u64
     while pos<add.len() {
@@ -104,18 +135,7 @@ fn group_mutate(a:Account,id:str,verb:str,add:Vec<str>,skip:Vec<str>) -> bool ne
         }
         if chunk.len()==0 {continue}
         let reply=http_write(a.uid,a.access,"PUT","/contacts/v4/contacts/emails/$verb","{\"LabelID\":${quoted(id)},\"ContactEmailIDs\":${std.json.encode(chunk)}}")
-        let doc=obj(reply.body)
-        if reply.status<200 || reply.status>299 || doc.is_empty() {return false}
-        let .Some(rows)=doc.root().get("Responses") else {
-            if unsigned_arg(doc.root(),"Code",0)!=1000 {return false}
-            continue
-        }
-        if !rows.is_array() || rows.len()!=chunk.len() {return false}
-        let it=rows.elems()
-        while it.next(rows) is .Some(row) {
-            let .Some(result)=row.get("Response") else {return false}
-            if unsigned_arg(result,"Code",0)!=1000 {return false}
-        }
+        if reply.status<200 || reply.status>299 || !group_committed(reply.body,chunk) {return false}
     }
     true
 }
@@ -178,9 +198,10 @@ fn contact_groups(mut a:Account,op:str,args:std.json.DocNode) -> str needs {Vaul
     let limit=unsigned_arg(args,"limit",50)
     if limit<1 || limit>50 || offset>100000 {return "null"}
     let more=false
-    for i in 0..index.groups.len() {
-        let group=index.groups[i]
-        if i<offset || (duplicates && group.ids.len()<2) {continue}
+    let skipped=0u64
+    for group in index.groups {
+        if duplicates && group.ids.len()<2 {continue}
+        if skipped<offset {skipped+=1;continue}
         if output.len()==limit {more=true;break}
         if duplicates {
             let handles:Vec<str> = []
