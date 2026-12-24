@@ -35,6 +35,12 @@ func outgoing(r *Request) []byte {
 	defer clear(in.Data)
 	defer clear(in.Key)
 	switch in.Action {
+	case "clock":
+		return outgoingClock(in.Text, in.Name)
+	case "now":
+		return outgoingNow()
+	case "replyTo":
+		return outgoingReplyTo(in.Text)
 	case "eml":
 		return outgoingEML(in)
 	case "encode":

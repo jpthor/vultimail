@@ -9,6 +9,37 @@ A send necessarily creates an intermediate encrypted draft. A draft grant
 alone never permits delivery. Confirm the actual recipients, sender, message
 and every file with the owner before sending.
 
+## Scheduled delivery and reply-all
+
+Both the worker and the owner must grant `send` and `schedule` for
+`schedule_email`. The owner needs current IANA time zone data from
+the host (`tzdata` on Linux). Supply a whole-second RFC 3339 `send_at`
+with an explicit offset and a matching IANA `timezone`. The owner gets
+the current time and zone offset locally. Blood verifies that the date,
+offset and time agree, and requires at least 60 seconds of lead time
+at preview, draft creation and submission.
+
+`reply_all` requires `send` and `content`. It uses the same review for
+immediate replies. Adding both time fields also requires `schedule`.
+Blood resolves the source folder and message handle and expands a single
+Reply-To header or the sender, To and Cc. It excludes duplicate and
+account addresses and never includes Bcc.
+
+The first request returns a preview without creating a draft. Follow
+[the reviewed workflow](../../WORKFLOWS.md#mail-search-reply-all-and-scheduling).
+Obtain explicit approval for the exact sender, expanded recipients, subject,
+body and delivery time before resubmitting with `confirmation`. One pending
+approval per owner covers scheduled mail and reply-all. Another preview
+replaces it, each confirmation attempt consumes it, and it expires after
+five minutes or when the owner process exits. A changed source audience
+or requested time requires a fresh approval.
+
+Blood attaches the reviewed Unix timestamp as `DeliveryTime` to the signed
+message's final submission. Proton handles the delayed delivery. A successful
+submission does not guarantee delivery. Check the scheduled message in
+Proton before considering a retry. Removing permission cannot cancel
+previous submissions.
+
 ## Message path
 
 The owner accepts one to 25 distinct bare recipient addresses. The subject

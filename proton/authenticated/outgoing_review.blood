@@ -1,0 +1,167 @@
+namespace proton
+
+// Populated only from the owner-generated preview, never worker arguments.
+struct Delivery {
+    parent: str = "",
+    cc: Vec<str> = [],
+    stamp: u64 = 0,
+    until: u64 = 0,
+}
+
+fn delivery_fresh(d: Delivery) -> bool needs { Vault } {
+    if d.until==0 { return d.stamp==0 && d.parent=="" && d.cc.is_empty() }
+    if std.perf.now_ns()>=d.until { return false }
+    if d.stamp==0 { return d.parent!="" }
+    let now = std.num.parse_u64(mail_bridge("",r#"{"Action":"now"}"#,32)) ?? 0
+    now>0 && d.stamp>=60 && d.stamp<=253402387199 && now<=(d.stamp-60)*1000
+}
+
+priv fn reply_addresses(row: std.json.DocNode, sender: str) -> str needs { Vault } {
+    if sender=="" { return "" }
+    let fallback="[${quoted(sender)}]"
+    let .Some(headers)=row.get("ParsedHeaders") else { return fallback }
+    if !headers.is_object() { return "" }
+    let result=""
+    let it=headers.fields()
+    while it.next(headers) is .Some(header) {
+        if std.text.ascii_lower_str(header.key_str())!="reply-to" { continue }
+        if result!="" || !header.value.is_str() { return "" }
+        result=mail_bridge("","{\"Action\":\"replyTo\",\"Text\":${header.value.encode()}}",65536)
+        if result=="" { return "" }
+    }
+    if result=="" { fallback } else { move result }
+}
+
+fn reviewed_send(mut a: Account, op: str, args: std.json.DocNode) -> str needs { Vault, ProtonCurl, std.sys.Random } {
+    // Consume before parsing or reading any message. Changes and stale tokens
+    // both require a fresh review, even if no request reached the provider.
+    let prior=RuleReview { token:a.mail_review.token.clone(),snapshot:a.mail_review.snapshot.clone(),until:a.mail_review.until }
+    a.mail_review=RuleReview {}
+    let reply=op=="reply_all"
+    let fields: Vec<str> = if reply {
+        ["sender","body","message_id","folder","send_at","timezone","confirmation"]
+    } else { ["sender","body","recipients","subject","send_at","timezone","confirmation"] }
+    if !owner_fields(args,fields) || !outgoing_allowed(a.grants,a.drive_grants,op) { return "null" }
+    for field in fields {
+        if field!="recipients" && args.get(field) is .Some(value) && !value.is_str() { return "null" }
+    }
+    let token=provider_string(args,"confirmation")
+    if token!="" && (std.perf.now_ns()>=prior.until || !std.crypto.ct_eq(token,prior.token)) { return "null" }
+    let sender=provider_string(args,"sender")
+    if !a.senders.contains(sender) { return "null" }
+    let instant=provider_string(args,"send_at")
+    let zone=provider_string(args,"timezone")
+    let delayed=instant!="" || zone!=""
+    let offset=0i64
+    let now=0u64
+    if delayed {
+        if !a.grants.contains("schedule") || instant=="" || zone=="" { return "null" }
+        let clock=obj(mail_bridge("","{\"Action\":\"clock\",\"Text\":${quoted(instant)},\"Name\":${quoted(zone)}}",128))
+        if clock.is_empty() { return "null" }
+        let .Some(value)=clock.root().get("Offset") else { return "null" }
+        offset=value.as_i64() ?? { return "null" }
+        now=unsigned_arg(clock.root(),"Now",0)
+    } else if !reply { return "null" }
+    let folder=provider_string(args,"folder")
+    let handle=provider_string(args,"message_id")
+    let subject=provider_string(args,"subject")
+    let body=provider_string(args,"body")
+    let own: Vec<str> = []
+    let parent=""
+    let recipients="[]"
+    let overrides="[]"
+    let to="[]"
+    let cc="[]"
+    if reply {
+        let message=obj(outgoing_source(mut a,folder,handle))
+        if message.is_empty() { return "null" }
+        let row=message.root()
+        parent=provider_string(row,"ID")
+        if !valid_message_id(parent) { return "null" }
+        subject=provider_string(row,"Subject")
+        overrides=reply_addresses(row,mail_allowed_sender(a,row,selected_label(a,folder)))
+        to=forwarded_addresses(row,"ToList")
+        cc=forwarded_addresses(row,"CCList")
+        if overrides=="" || to=="" || cc=="" { return "null" }
+        let addresses=obj(a.addresses)
+        if addresses.is_empty() || !addresses.root().is_array() { return "null" }
+        let it=addresses.root().elems()
+        while it.next(addresses.root()) is .Some(addr) { own.push(provider_string(addr,"Email")) }
+    } else {
+        let .Some(list)=args.get("recipients") else { return "null" }
+        if !list.is_array() || list.len()>25 { return "null" }
+        recipients=list.encode()
+    }
+    let input="{\"grants\":${std.json.encode(a.grants)},\"senders\":${std.json.encode(a.senders)},\"own\":${std.json.encode(own)},\"sender\":${quoted(sender)},\"subject\":${quoted(subject)},\"body\":${quoted(body)},"
+    input.push("\"folder\":${quoted(folder)},\"message_id\":${quoted(handle)},\"recipients\":$recipients,\"reply\":$overrides,\"to\":$to,\"cc\":$cc,")
+    input.push("\"send_at\":${quoted(instant)},\"timezone\":${quoted(zone)},\"zone_offset_seconds\":$offset,\"now_ms\":$now}")
+    let request=obj(input)
+    if request.is_empty() { return "null" }
+    let details=workflows_call("workflow.send_preview",request.root())
+    if details=="" { return "null" }
+    let binding: Vec<str> = [a.expected.clone(),op.clone(),parent.clone(),details.clone()]
+    let snapshot=fixture_digest(std.json.encode(binding))
+    if token=="" {
+        let nonce=owner_nonce() ?? { return "null" }
+        a.mail_review=RuleReview { token:nonce.clone(),snapshot:move snapshot,until:std.perf.now_ns()+300000000000 }
+        return "{\"requires_confirmation\":true,\"confirmation\":\"$nonce\",\"expires_in\":300,${details[1..details.len()]}"
+    }
+    if !review_valid(prior,std.perf.now_ns(),token,snapshot) { return "null" }
+    let preview=obj(details)
+    let verified=preview.root()
+    let stamp=unsigned_arg(verified,"delivery_time",std.u64.MAX)
+    if stamp==std.u64.MAX || delayed!=(stamp>0) { return "null" }
+    let .Some(targets)=verified.get("to") else { return "null" }
+    let .Some(copies)=verified.get("cc") else { return "null" }
+    let copy_to=std.json.decode<Vec<str>>(copies.encode()) ?? { return "null" }
+    let delivery=Delivery { parent:move parent,cc:move copy_to,stamp:stamp,until:prior.until }
+    let mail=obj("{\"sender\":${quoted(sender)},\"subject\":${quoted(provider_string(verified,"subject"))},\"body\":${quoted(body)},\"recipients\":${targets.encode()}}")
+    deliver_mail(mut a,mail.root(),true,delivery)
+}
+
+@derive(Copy, Eq, Hash)
+struct ScheduleState { send:bool=false, content:bool=false, schedule:bool=false }
+@derive(Copy)
+enum ScheduleAction { Send, Read, Schedule }
+struct ScheduleModel {}
+impl verify.Model<ScheduleState, ScheduleAction> for ScheduleModel {
+    fn init(_m: Self, mut out: Vec<ScheduleState>) { out.push(ScheduleState {}) }
+    fn actions(_m: Self, _s: ScheduleState, mut out: Vec<ScheduleAction>) {
+        out.push(.Send)
+        out.push(.Read)
+        out.push(.Schedule)
+    }
+    fn step(_m: Self, state: ScheduleState, action: ScheduleAction) -> Option<ScheduleState> {
+        let next=state
+        match action {
+            .Send => { next.send=!state.send }
+            .Read => { next.content=!state.content }
+            .Schedule => { next.schedule=!state.schedule }
+        }
+        .Some(next)
+    }
+    fn check(_m: Self, s: ScheduleState, mut broken: Vec<verify.FailureId>) {
+        let grants: Vec<str> = ["draft"]
+        if s.send { grants.push("send") }
+        if s.content { grants.push("content") }
+        if s.schedule { grants.push("schedule") }
+        if outgoing_allowed(grants,[],"schedule_email")!=(s.send && s.schedule) ||
+           outgoing_allowed(grants,[],"reply_all")!=(s.send && s.content) {
+            broken.push(verify.FailureId.invariant("permission",.Custom("recipient operation exceeded authorization")))
+        }
+    }
+}
+test "scheduling and reply-all respect independent mail grants" {
+    let graph=verify.spec<ScheduleModel,ScheduleState,ScheduleAction>(ScheduleModel {}).explore(verify.ExploreOptions {})
+    assert graph.is_exhausted() && graph.states_len()==8 && graph.generated_edges()==24
+}
+
+@tag("generated")
+test "delivery requires a matching zone and at least sixty seconds lead time" (seed:u64, mut tape: std.Tape) {
+    let stamp=2193195600i64
+    let delta=tape.pick(120001)
+    let now=stamp.to_u64()*1000-delta
+    let iso="2039-07-02T09:00:00+04:00"
+    assert (wf_stamp(iso,14400,now)==stamp)==(delta>=60000)
+    assert wf_stamp(iso,14401+tape.pick(86400).to_i64(),now)==-1
+}

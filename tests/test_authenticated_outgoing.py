@@ -207,3 +207,150 @@ class OutgoingTests(unittest.TestCase):
         self.assertFalse((self.root / "draft.request").exists())
         self.assertEqual(self.call("save_draft", **params), {"saved": True})
         self.assertFalse((self.root / "upload.request").exists())
+
+    def scheduled(self):
+        return dict(
+            self.email, send_at="2039-07-02T09:00:00+04:00", timezone="Asia/Dubai"
+        )
+
+    def test_schedule_needs_separate_grant(self):
+        self.start("send", "content")
+        self.assertIsNone(self.call("schedule_email", **self.scheduled()))
+        self.assertIsNone(self.call("send_email", **self.scheduled()))
+        self.assertFalse((self.root / "draft.request").exists())
+
+    def test_schedule_rejects_untrusted_clock_or_invalid_zone(self):
+        self.start("send", "schedule")
+        for change in [
+            {"timezone": "Local"},
+            {"timezone": "../Asia/Dubai"},
+            {"timezone": "UTC"},
+            {"send_at": "2039-07-02T09:00:00"},
+            {"send_at": "2039-07-02T09:00:00.5+04:00"},
+            {"send_at": "2020-07-02T09:00:00+04:00"},
+            {"send_at": "2039-02-29T09:00:00+04:00"},
+            {"send_at": "2039-03-13T02:30:00-05:00", "timezone": "America/New_York"},
+            {"send_at": "", "timezone": ""},
+            {"zone_offset_seconds": 14400},
+            {"now_ms": 1},
+            {"recipients": []},
+            {"body": ""},
+            {"confirmation": False},
+        ]:
+            with self.subTest(change=change):
+                self.assertIsNone(
+                    self.call("schedule_email", **{**self.scheduled(), **change})
+                )
+        self.assertFalse((self.root / "draft.request").exists())
+
+    def test_schedule_approval_binds_exact_content_and_time(self):
+        self.start("send", "schedule")
+        params = self.scheduled()
+        for change in [
+            {"body": "not approved"},
+            {"recipients": ["changed@example.invalid"]},
+            {"send_at": "2039-07-02T05:00:00Z", "timezone": "UTC"},
+            {"send_at": "2039-07-02T09:01:00+04:00"},
+        ]:
+            review = self.call("schedule_email", **params)
+            self.assertTrue(review["requires_confirmation"])
+            self.assertEqual(review["body"], self.email["body"])
+            self.assertEqual(review["to"], self.email["recipients"])
+            self.assertEqual(review["delivery_time"], 2193195600)
+            token = review["confirmation"]
+            self.assertIsNone(
+                self.call("schedule_email", **{**params, **change}, confirmation=token)
+            )
+            self.assertIsNone(self.call("schedule_email", **params, confirmation=token))
+        self.assertFalse((self.root / "draft.request").exists())
+        review = self.call("schedule_email", **params)
+        token = review["confirmation"]
+        self.assertEqual(
+            self.call("schedule_email", **params, confirmation=token),
+            {"scheduled": True, "sent": False, "delivery_time": 2193195600},
+        )
+        self.assertIsNone(self.call("schedule_email", **params, confirmation=token))
+        payload = json.loads((self.root / "send.request").read_bytes())
+        self.assertEqual(payload["DeliveryTime"], 2193195600)
+        self.assertNotIn(self.email["body"], str(payload))
+        self.assertTrue(payload["Packages"])
+
+    def test_scheduled_reply_rechecks_source_and_cc(self):
+        self.start("send", "schedule", "content")
+        result = self.call("mail", folder="INBOX", limit=10, unread=False)
+        file = self.root / "message.json"
+        row = json.loads(file.read_bytes())["Message"]
+        row.update(
+            ParsedHeaders={"Reply-To": "Fixture <reply@example.invalid>"},
+            CCList=[{"Address": ADDRESS}, {"Address": "extra@example.invalid"}],
+            BCCList=[{"Address": "private@example.invalid"}],
+        )
+        self.write("message", Message=row)
+        params = {
+            "sender": ADDRESS,
+            "folder": "INBOX",
+            "message_id": result["messages"][0]["message_id"],
+            "body": "Reviewed reply",
+            "send_at": "2039-07-02T05:00:00Z",
+            "timezone": "UTC",
+        }
+        review = self.call("reply_all", **params)
+        self.assertEqual(
+            review["to"], ["reply@example.invalid", "reader@example.invalid"]
+        )
+        self.assertEqual(review["cc"], ["extra@example.invalid"])
+        row["ParsedHeaders"]["Reply-To"] = "changed@example.invalid"
+        self.write("message", Message=row)
+        self.assertIsNone(
+            self.call("reply_all", **params, confirmation=review["confirmation"])
+        )
+        self.assertFalse((self.root / "draft.request").exists())
+        review = self.call("reply_all", **params)
+        done = self.call("reply_all", **params, confirmation=review["confirmation"])
+        self.assertTrue(done["scheduled"])
+        draft = json.loads((self.root / "draft.request").read_bytes())
+        self.assertEqual((draft["Action"], draft["ParentID"]), (1, "m1"))
+        self.assertEqual(
+            draft["Message"]["CCList"][0]["Address"], "extra@example.invalid"
+        )
+        self.assertFalse(draft["Message"]["BCCList"])
+        payload = json.loads((self.root / "send.request").read_bytes())
+        self.assertEqual(payload["DeliveryTime"], 2193195600)
+        self.assertIn("extra@example.invalid", payload["Packages"][0]["Addresses"])
+        self.assertNotIn("private@example.invalid", str(payload))
+
+    def test_immediate_reply_all_without_schedule_grant(self):
+        self.start("send", "content")
+        result = self.call("mail", folder="INBOX", limit=10, unread=False)
+        params = {
+            "sender": ADDRESS,
+            "folder": "INBOX",
+            "message_id": result["messages"][0]["message_id"],
+            "body": "Immediate reply",
+        }
+        self.assertIsNone(
+            self.call(
+                "reply_all", **params, send_at="2039-07-02T05:00:00Z", timezone="UTC"
+            )
+        )
+        file = self.root / "message.json"
+        row = json.loads(file.read_bytes())["Message"]
+        for headers in [
+            {"Reply-To": "a@example.invalid", "reply-to": "b@example.invalid"},
+            {"Reply-To": "a@example.invalid\r\nCc: b@example.invalid"},
+            {"Reply-To": ["a@example.invalid"]},
+        ]:
+            self.write("message", Message={**row, "ParsedHeaders": headers})
+            self.assertIsNone(self.call("reply_all", **params))
+        self.write("message", Message=row)
+        review = self.call("reply_all", **params)
+        self.assertEqual(review["to"], ["reader@example.invalid"])
+        self.assertEqual(review["delivery_time"], 0)
+        self.assertFalse((self.root / "draft.request").exists())
+        self.assertEqual(
+            self.call("reply_all", **params, confirmation=review["confirmation"]),
+            {"scheduled": False, "sent": True, "delivery_time": 0},
+        )
+        self.assertNotIn(
+            "DeliveryTime", json.loads((self.root / "send.request").read_bytes())
+        )

@@ -99,11 +99,16 @@ priv fn mail_parent(mut a: Account, args: std.json.DocNode, mut body: str) -> Op
 
 fn outgoing_call(mut a: Account, op: str, args: std.json.DocNode) -> str needs { Vault, ProtonCurl, std.sys.Random } {
     if a.failed || !a.mail || !outgoing_allowed(a.grants,a.drive_grants,op) { return "null" }
+    if op=="reply_all" || op=="schedule_email" { return reviewed_send(mut a,op,args) }
     if op!="send_email" && op!="save_draft" { return receive_attachment(mut a,op,args) }
     if !owner_fields(args,["sender","recipients","subject","body","files","folder","reply_id","forward_id","forward_as_message","invitation"]) { return "null" }
     for name in ["folder","reply_id","forward_id","invitation","body","sender","subject"] {
         if args.get(name) is .Some(v) && !v.is_str() { return "null" }
     }
+    deliver_mail(mut a,args,op=="send_email",Delivery {})
+}
+
+fn deliver_mail(mut a: Account,args: std.json.DocNode,sending: bool,delivery: Delivery) -> str needs { Vault, ProtonCurl, std.sys.Random } {
     let sender = provider_string(args,"sender")
     let subject = provider_string(args,"subject")
     let body = provider_string(args,"body")
@@ -117,9 +122,19 @@ fn outgoing_call(mut a: Account, op: str, args: std.json.DocNode) -> str needs {
         if !address_allowed(recipient) || !seen.insert(filter_fold(recipient)) { return "null" }
         to.push("{\"Address\":${quoted(recipient)},\"Name\":\"\"}")
     }
+    let cc: Vec<str> = []
+    for recipient in delivery.cc {
+        if recipients.len()>=25 || !address_allowed(recipient) || !seen.insert(filter_fold(recipient)) { return "null" }
+        cc.push("{\"Address\":${quoted(recipient)},\"Name\":\"\"}")
+        recipients.push(recipient.clone())
+    }
     let .Some((auth,display)) = signing_identity(a,sender) else { return "null" }
     let generation = fixture_digest(a.access)
     let .Some(parent) = mail_parent(mut a,args,mut body) else { return "null" }
+    if delivery.parent!="" {
+        if !valid_message_id(delivery.parent) || parent!="" { return "null" }
+        parent=",\"ParentID\":${quoted(delivery.parent)},\"Action\":1"
+    }
     if body.len()>100000 || body.contains("\x00") { return "null" }
     let .Some(files) = prepare_uploads(mut a,args,body.len(),auth) else { return "null" }
     let material = obj(mail_bridge(auth,"{\"Action\":\"body\",\"Text\":${quoted(body)}}",1048576))
@@ -128,7 +143,6 @@ fn outgoing_call(mut a: Account, op: str, args: std.json.DocNode) -> str needs {
     let key = provider_string(material.root(),"Key")
     let data = provider_string(material.root(),"Data")
     if !armored.starts_with("-----BEGIN PGP MESSAGE-----") || key=="" || data=="" { return "null" }
-    let sending = op=="send_email"
     let targets: Vec<SendTarget> = []
     if sending {
         for address in recipients {
@@ -136,8 +150,8 @@ fn outgoing_call(mut a: Account, op: str, args: std.json.DocNode) -> str needs {
             targets.push(move target)
         }
     }
-    if a.failed || fixture_digest(a.access)!=generation { return "null" }
-    let message = "{\"Subject\":${quoted(subject)},\"Sender\":{\"Address\":${quoted(sender)},\"Name\":${quoted(display)}},\"ToList\":[${std.text.join(to,",")}],\"CCList\":[],\"BCCList\":[],\"Body\":${quoted(armored)},\"MIMEType\":\"text/plain\",\"Unread\":0}"
+    if a.failed || fixture_digest(a.access)!=generation || !delivery_fresh(delivery) { return "null" }
+    let message = "{\"Subject\":${quoted(subject)},\"Sender\":{\"Address\":${quoted(sender)},\"Name\":${quoted(display)}},\"ToList\":[${std.text.join(to,",")}],\"CCList\":[${std.text.join(cc,",")}],\"BCCList\":[],\"Body\":${quoted(armored)},\"MIMEType\":\"text/plain\",\"Unread\":0}"
     let draft = "{\"Message\":$message,\"AttachmentKeyPackets\":[]$parent}"
     let response = http_write(a.uid,a.access,"POST","/mail/v4/messages",draft)
     if !successful(response) { return "null" }
@@ -153,12 +167,16 @@ fn outgoing_call(mut a: Account, op: str, args: std.json.DocNode) -> str needs {
     }
     if !sending { return r#"{"saved":true}"# }
     let packages = send_packages(targets,files,upload_ids,data,key)
-    if packages=="" { return "null" }
+    if packages=="" || !delivery_fresh(delivery) { return "null" }
+    if delivery.stamp>0 { packages="{\"DeliveryTime\":${delivery.stamp},${packages[1..packages.len()]}" }
     let submit = http_write(a.uid,a.access,"POST","/mail/v4/messages/$id",packages)
     if !successful(submit) { return "null" }
     let sent = obj(submit.body)
     for name in ["Sent","Message"] {
         if sent.root().get(name) is .Some(row) && valid_message_id(provider_string(row,"ID")) {
+            if delivery.until>0 {
+                return "{\"scheduled\":${delivery.stamp>0},\"sent\":${delivery.stamp==0},\"delivery_time\":${delivery.stamp}}"
+            }
             return r#"{"sent":true}"#
         }
     }

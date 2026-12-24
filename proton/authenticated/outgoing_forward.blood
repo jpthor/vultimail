@@ -1,6 +1,6 @@
 namespace proton
 
-priv fn forwarded_addresses(row: std.json.DocNode, name: str) -> str {
+fn forwarded_addresses(row: std.json.DocNode, name: str) -> str {
     let .Some(list) = row.get(name) else { return "[]" }
     if !list.is_array() || list.len()>1000 { return "" }
     let entries: Vec<str> = []
