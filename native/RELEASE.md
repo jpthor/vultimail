@@ -29,6 +29,26 @@ tools. No Python runtime is needed.
    a separate launch mode. The [Caddy example](Caddyfile) only permits
    read requests on loopback. It cannot proxy pairing or writes.
 
+## Beta test checklist
+
+Use a disposable host and a dedicated test account. Keep the existing
+deployment available until you have checked these workflows.
+
+1. Start with the smallest permissions. Check MCP discovery and capabilities.
+   Confirm that unapproved tools and folders stay unavailable.
+2. Use disposable messages to check drafts, attachments and delivery to a
+   second account you control. Check the receiving client for the expected
+   sender, content and attachment.
+3. Pair a test device with read access first. Check a test contact, an event
+   spanning a time zone change and an edited occurrence of a recurring event.
+   Enable writes only for the collections you intend to change.
+4. Restart the services and check that sync resumes without duplicates.
+   Revoke the test device and confirm it can no longer read the collection.
+
+When reporting a problem, include the release tag, CPU architecture, OS and
+sanitized steps to reproduce it. Omit credentials, device links, private
+configuration, message bodies and contact or calendar data.
+
 ## Before cutover
 
 Check [coverage and limitations](native/COVERAGE.md) and the

@@ -42,6 +42,7 @@ jobs:
       - name: Build from the Python-free native source distribution
         run: |
           native/export-source.sh
+          test "$(gzip -dc dist/vultimail-native-source.tar.gz | { git get-tar-commit-id; cat >/dev/null; })" = "$GITHUB_SHA"
           tar -xzf dist/vultimail-native-source.tar.gz -C "$RUNNER_TEMP"
           cd "$RUNNER_TEMP/vultimail-source"
           ./install.sh --build
@@ -65,6 +66,18 @@ jobs:
         with:
           name: suite-linux-${{ matrix.arch }}
           path: ${{ runner.temp }}/verified
+          if-no-files-found: error
+          compression-level: 0
+      - name: Collect the verified source archive
+        if: matrix.arch == 'x86_64'
+        run: |
+          cd dist
+          sha256sum vultimail-native-source.tar.gz > vultimail-native-source.tar.gz.sha256
+      - uses: actions/upload-artifact@v4
+        if: matrix.arch == 'x86_64'
+        with:
+          name: suite-source
+          path: dist/vultimail-native-source.tar.gz*
           if-no-files-found: error
           compression-level: 0
       - name: Measure synthetic workloads against the archived reference
