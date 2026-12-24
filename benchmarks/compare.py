@@ -141,6 +141,7 @@ def start_gateway(stack, path, auth_mock, encrypted):
     cfg = path.parent / "config.json"
     cfg.write_text(json.dumps(config))
     cfg.chmod(0o600)
+    return owner
 
 
 def wait_socket(proc, path):
@@ -231,6 +232,19 @@ def canonical(name, data):
     return result
 
 
+def linux_memory(proc):
+    # wait4 includes the resident Python launcher before exec on Linux.
+    # VmHWM belongs to the workload's own memory map.
+    fields = {}
+    for line in Path(f"/proc/{proc.pid}/status").read_text().splitlines():
+        if line.startswith(("VmRSS:", "VmHWM:")):
+            key, size_kib, unit = line.split()
+            if unit != "kB":
+                raise ValueError("unexpected Linux memory unit")
+            fields[key] = int(size_kib)
+    return fields["VmRSS:"], fields["VmHWM:"]
+
+
 def run(kind, native, python, seen, auth_mock, encrypted=False, batch_size=100):
     with tempfile.TemporaryDirectory(dir="/tmp") as folder, ExitStack() as stack:
         path = Path(folder) / "socket"
@@ -260,7 +274,7 @@ def run(kind, native, python, seen, auth_mock, encrypted=False, batch_size=100):
                 mock_env(folder)
                 args.append("fixture-api")
         if kind == "gateway":
-            start_gateway(stack, path, auth_mock, encrypted)
+            owner = start_gateway(stack, path, auth_mock, encrypted)
             if native:
                 env = {"VULTIDAV_CONFIG_DIR": folder}
         with subprocess.Popen(
@@ -269,7 +283,16 @@ def run(kind, native, python, seen, auth_mock, encrypted=False, batch_size=100):
             try:
                 times = {}
                 for name, call in calls(proc, kind, path, native).items():
-                    result = canonical(name, call())
+                    # Measure the first contact query separately. The process
+                    # and collection discovery are warm, but no contact body
+                    # has yet been requested from this gateway.
+                    start = time.perf_counter_ns()
+                    first = call()
+                    if name == "contact_report":
+                        times["first_contact_report"] = (
+                            time.perf_counter_ns() - start
+                        ) / 1000
+                    result = canonical(name, first)
                     if seen.setdefault(name, result) != result:
                         raise ValueError(f"parity failure: {name}")
                     for _ in range(10):
@@ -286,19 +309,13 @@ def run(kind, native, python, seen, auth_mock, encrypted=False, batch_size=100):
                             raise ValueError("unstable result")
                     times[name] = statistics.median(series)
                 if sys.platform == "linux":
-                    # wait4 includes the resident Python launcher before exec on
-                    # Linux. VmHWM belongs to the workload's own memory map.
-                    fields = {}
-                    for line in (
-                        Path(f"/proc/{proc.pid}/status").read_text().splitlines()
-                    ):
-                        if line.startswith(("VmRSS:", "VmHWM:")):
-                            key, size_kib, unit = line.split()
-                            if unit != "kB":
-                                raise ValueError("unexpected Linux memory unit")
-                            fields[key] = int(size_kib)
-                    rss = fields["VmRSS:"]
-                    peak = fields["VmHWM:"]
+                    rss, peak = linux_memory(proc)
+                    if kind == "gateway":
+                        # Report the separate owner's memory too. It performs
+                        # decryption and may retain cards across warm queries.
+                        times["owner_rss_kib"], times["owner_peak_kib"] = linux_memory(
+                            owner
+                        )
                 else:
                     rss = int(
                         subprocess.check_output(
