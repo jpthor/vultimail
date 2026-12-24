@@ -77,7 +77,7 @@ priv fn property(item: Item, key: str, req: Request) -> str {
         value = "<D:privilege><D:read/></D:privilege>"
         if req.writable && item.kind != "root" && item.kind != "principal" {
             if req.deletable { value.push("<D:privilege><D:write/></D:privilege>") }
-            else if item.kind == "contacts" { value.push("<D:privilege><D:bind/></D:privilege>") }
+            else if item.kind == "contacts" || item.kind == "calendar" { value.push("<D:privilege><D:bind/></D:privilege>") }
             else { value.push("<D:privilege><D:write-content/></D:privilege>") }
         }
     } else if item.kind == "principal" && (key == "D:principal-URL" ||
@@ -236,6 +236,25 @@ priv fn multistatus(req: Request, body: str, store: Store, target: Item) -> str 
     response("207 Multi-Status", "Content-Type: application/xml; charset=utf-8\r\n", xml, false)
 }
 
+// GET/HEAD accept validator lists. A comma inside an opaque tag is data.
+// Mutations still require the single strong validator in write_resource.
+priv fn read_validator(header:str, tag:str, weak_ok:bool) -> bool {
+    if header=="*" || header==tag {return true}
+    let quoted=false
+    let start=0u64
+    let found=false
+    for i in 0u64..(header.len()+1) {
+        if i<header.len() {
+            if header.byte(i)=='"' {quoted=!quoted}
+            if quoted || header.byte(i)!=',' {continue}
+        }
+        let part=header[start..i].trim()
+        if part==tag || (weak_ok && part=="W/$tag") {found=true}
+        start=i+1
+    }
+    found && !quoted
+}
+
 fn dispatch(mut store: Store, req: Request, body: str) -> str {
     if req.access == "" {
         return response("401 Unauthorized", "WWW-Authenticate: Basic realm=\"VultiMail fixture\"\r\n", "", false)
@@ -271,14 +290,43 @@ fn dispatch(mut store: Store, req: Request, body: str) -> str {
         }
         if req.method == "PROPFIND" || req.method == "REPORT" { return multistatus(req, body, store, item) }
         if item.body == "" { return error_reply("403 Forbidden") }
-        if req.matching != "" && req.matching != "*" && req.matching != item.etag {
+        if req.matching != "" && !read_validator(req.matching,item.etag,false) {
             return error_reply("412 Precondition Failed")
         }
         let etag = "ETag: ${item.etag}\r\n"
-        if req.etag == "*" || req.etag == item.etag { return response("304 Not Modified", etag, "", true) }
+        if read_validator(req.etag,item.etag,true) { return response("304 Not Modified", etag, "", true) }
         return response("200 OK", "${etag}Content-Type: ${item.mime}\r\n", item.body, req.method == "HEAD")
     }
     error_reply("404 Not Found")
+}
+
+test "non-delete devices see bind on collections and write-content on members" {
+    let store=initial_store(1)
+    for path in ["/vulti/contacts/","/vulti/default/"] {
+        let req=Request {method:"PROPFIND",path:path.clone(),access:"all",depth:"1",writable:true,deletable:false}
+        let xml=dispatch(mut store,req,"")
+        assert xml.contains("<D:bind/>") && xml.contains("<D:write-content/>")
+        assert !xml.contains("<D:write/>") && !xml.contains("<D:unbind/>")
+        req.writable=false
+        let ro=dispatch(mut store,req,"")
+        assert !ro.contains("<D:bind/>") && !ro.contains("<D:write-content/>")
+    }
+}
+
+test "GET and HEAD compare If-Match strongly before weak If-None-Match lists" {
+    let store=initial_store(1)
+    for method in ["GET","HEAD"] {
+        let req=Request {method:method.clone(),path:"/vulti/default/e1.ics",access:"calendar",
+            etag:"\"previous,tag\", W/\"fixture-e1-v1\""}
+        req.matching="W/\"fixture-e1-v1\""
+        assert dispatch(mut store,req,"").contains("412 Precondition Failed")
+        req.matching="\"old\", \"fixture-e1-v1\""
+        let cached=dispatch(mut store,req,"")
+        assert cached.contains("304 Not Modified") && !cached.contains("BEGIN:VCALENDAR")
+        req.etag="\"old,tag\""
+        assert dispatch(mut store,req,"").contains("200 OK")
+    }
+    assert read_validator("\"a,b\", \"c\"","\"a,b\"",false)
 }
 
 test "contacts-only and calendar-only scopes never disclose sibling collections" {
