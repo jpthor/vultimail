@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -50,7 +51,7 @@ func TestCalendarOverride(t *testing.T) {
 	const address = "fixture@example.invalid"
 	token := strings.Repeat("a", 64)
 	save("policy", record{"fingerprint": strings.Repeat("A", 40), "token": token, "user_id": "fixture-owner", "address": address,
-		"calendar_id": "fixture-calendar", "calendar_write": true, "calendar_delete": true, "contacts": true, "mail": true, "blocked_senders": []string{}})
+		"calendar_id": "fixture-calendar", "calendar_write": true, "calendar_delete": true, "worker_calendar": true, "worker_event_edit": true, "contacts": true, "mail": true, "blocked_senders": []string{}})
 	t.Setenv("VM_RECORD_FIXTURE", dir)
 	TestRecordFixture(t)
 	save("calendars", record{"Code": 1000, "Calendars": []record{{"ID": "fixture-calendar"}}})
@@ -184,6 +185,33 @@ func TestCalendarOverride(t *testing.T) {
 	if strings.Count(value, "BEGIN:VEVENT") != 2 || !strings.Contains(value, "SUMMARY:New time") || tag == "" {
 		t.Fatal("failed to join master and child")
 	}
+	// A typed master edit must not overwrite detached details, nor submit
+	// the old child a second time simply because it was part of the read.
+	bound := func(action string, fields record) record {
+		t.Helper()
+		conn := fixture[net.Conn](t)(net.DialTimeout("unix", socket, time.Second))
+		defer conn.Close()
+		conn.SetDeadline(time.Now().Add(6 * time.Second))
+		fields = record{"action": action, "identity": digest(`["calendar","fixture-owner","fixture-calendar"]`), "fields": fields}
+		if err := json.NewEncoder(conn).Encode([]any{token, "bound_calendar", fields}); err != nil {
+			t.Fatal(err)
+		}
+		var answer record
+		if err := json.NewDecoder(conn).Decode(&answer); err != nil {
+			t.Fatal(err)
+		}
+		return answer
+	}
+	page := bound("calendar", record{"calendar": "default", "start": "20261224T000000Z", "end": "20261225T000000Z", "limit": 10, "offset": 0})
+	handle := page["items"].([]any)[0].(record)["event_id"]
+	expectedChanges = 1
+	save("event_sync", record{"Code": 1001, "Responses": []record{{"Response": record{"Code": 1000, "Event": record{"ID": "e1"}}}}})
+	change := bound("update_event", record{"event_id": handle, "snapshot": digest(value), "title": "New title", "description": "master only"})
+	if change["event_id"] != handle || captured()[0]["ID"] != "e1" {
+		t.Fatal("typed master edit failed")
+	}
+	expectedChanges = 2
+	save("event_sync", record{"Code": 1001, "Responses": []record{{"Response": record{"Code": 1000, "Event": record{"ID": "e1"}}}, {"Response": record{"Code": 1000, "Event": record{"ID": "detached-one"}}}}})
 	edit := strings.Replace(value, "New time", "New title", 1)
 	request(edit, tag, 204)
 	updated := captured()
@@ -221,6 +249,11 @@ func TestCalendarOverride(t *testing.T) {
 	request(master, dayTag, 409)
 	request(strings.Replace(dayBody, "DTEND;VALUE=DATE:20261225", "DTEND;VALUE=DATE:20261226", 1), dayTag, 409)
 	noWrite()
+	page = bound("calendar", record{"calendar": "default", "start": "20261224T000000Z", "end": "20261225T000000Z", "limit": 10, "offset": 0})
+	handle = page["items"].([]any)[0].(record)["event_id"]
+	if bound("update_event", record{"event_id": handle, "snapshot": digest(dayBody), "description": "Only the details"})["event_id"] != handle || captured()[0]["ID"] != "e1" {
+		t.Fatal("typed all-day description edit failed")
+	}
 	request(strings.Replace(dayBody, "Private meeting", "New title", 1), dayTag, 204)
 	if captured()[0]["ID"] != "e1" {
 		t.Fatal("updated wrong all-day record")

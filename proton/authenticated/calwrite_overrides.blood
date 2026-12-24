@@ -113,6 +113,7 @@ fn stage_overrides(mut batch:CalendarBatch, a:Account, auth:str, uid:str, master
         let previous=""
         let color="null"
         let next=sequence
+        let unchanged=false
         for old in prior.children {
             if old.original!=at {continue}
             let doc=obj(old.raw)
@@ -133,7 +134,14 @@ fn stage_overrides(mut batch:CalendarBatch, a:Account, auth:str, uid:str, master
             }
             let packet=provider_string(event,"SharedKeyPacket")
             previous=",\"Previous\":${cards.encode()},\"Packet\":${quoted(packet)}"
+            if updates.lookup(at) is .Some(candidate) {
+                let original=old.card.replace("\r\n","\n").replace("\n ","").replace("\n\t","")
+                unchanged=original.trim()==candidate.trim()
+            }
         }
+        // A master-only update never rewrites a detached instance. Its
+        // wire digest is still checked before submitting the sync batch.
+        if unchanged {continue}
         let deleting=updates.lookup(at).is_none()
         let fields=""
         if deleting {

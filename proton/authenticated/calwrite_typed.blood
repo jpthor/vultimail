@@ -49,7 +49,21 @@ fn typed_create(fields: std.json.DocNode, uid: str) -> Option<str> needs { std.s
 }
 
 fn typed_edit(fields: std.json.DocNode, previous: str) -> Option<str> needs { std.sys.Clock } {
-    if previous.contains("\r\nRECURRENCE-ID:") {return .None}
+    // The handle denotes the master. Validate detached siblings, retain
+    // their original bytes and never apply master replacements inside them.
+    let components=split_calendar(previous) ?? return .None
+    if components.is_empty() {return .None}
+    let uid=submitted_uid(previous)
+    if uid=="" {return .None}
+    for i in 1..components.len() {
+        if detached(components[i],uid).is_none() {return .None}
+    }
+    let delimiter="\r\nEND:VEVENT\r\n"
+    let last=previous.find(delimiter) ?? return .None
+    let cut=last+delimiter.len()
+    let tail=previous[cut..previous.len()]
+    if components.len()==1 && tail.trim()!="END:VCALENDAR" {return .None}
+    if components.len()>1 && !tail.starts_with("BEGIN:VEVENT\r\n") {return .None}
     if !owner_fields(fields,["event_id","snapshot","title","start","end","location","description"]) { return .None }
     let replacements = Map.new<str,str>()
     let it = fields.fields()
@@ -68,11 +82,24 @@ fn typed_edit(fields: std.json.DocNode, previous: str) -> Option<str> needs { st
     }
     if replacements.is_empty() || replacements.lookup("DTSTART").is_some()!=replacements.lookup("DTEND").is_some() { return .None }
     let body = ""
-    let flat = previous.replace("\r\n ","").replace("\r\n\t","")
+    let flat = previous[0..cut].clone().replace("\r\n ","").replace("\r\n\t","")
+    let inside=false
+    let seen=Set.new<str>()
     for line in flat.split("\r\n") {
         if line=="" { continue }
         let key = line.split(":")[0].split(";")[0]
-        if key=="RRULE" && replacements.lookup("DTSTART").is_some() { return .None }
+        if !inside {
+            if line=="BEGIN:VEVENT" {inside=true}
+            else if line!="BEGIN:VCALENDAR" && line!="VERSION:2.0" && !line.starts_with("PRODID:") {return .None}
+            body.push("$line\r\n")
+            continue
+        }
+        if key=="BEGIN" || key=="RECURRENCE-ID" || (key=="END" && line!="END:VEVENT") {return .None}
+        if (key=="RRULE" || line.starts_with("DTSTART;VALUE=DATE:")) &&
+            replacements.lookup("DTSTART").is_some() {return .None}
+        if key!="EXDATE" && !seen.insert(key.clone()) {return .None}
+        if replacements.lookup(key).is_some() && line.starts_with("$key;") &&
+            !line.starts_with("DTSTART;TZID=") && !line.starts_with("DTEND;TZID=") {return .None}
         if replacements.lookup(key).is_some() { continue }
         if line=="END:VEVENT" {
             for name in ["DTSTART","DTEND","SUMMARY","LOCATION","DESCRIPTION"] {
@@ -86,5 +113,39 @@ fn typed_edit(fields: std.json.DocNode, previous: str) -> Option<str> needs { st
         else { body.push(sdk_fold(line)) }
         body.push("\r\n")
     }
+    if !inside {return .None}
+    body.push(tail)
     .Some(move body)
+}
+
+test "typed master edits preserve detached bytes and reject nested alarms" {
+    provide {std.sys.Clock.Live} {
+        let master="BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:e1\r\nDTSTAMP:20261224T090000Z\r\nDTSTART:20261224T100000Z\r\nDTEND:20261224T110000Z\r\nRRULE:FREQ=DAILY;COUNT=2\r\nSUMMARY:Master\r\nEND:VEVENT\r\n"
+        let child="BEGIN:VEVENT\r\nUID:e1\r\nRECURRENCE-ID:20261225T100000Z\r\nDTSTAMP:20261224T090000Z\r\nDTSTART:20261225T120000Z\r\nDTEND:20261225T130000Z\r\nSUMMARY:Child\r\nDESCRIPTION:Original\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        let edit=obj(r#"{"title":"Revised","description":"Only the master"}"#)
+        let updated=typed_edit(edit.root(),"$master$child") ?? {assert false;return}
+        assert updated.ends_with(child) && updated.contains("SUMMARY:Revised\r\n")
+        assert typed_edit(edit.root(),"$master$child".replace("RECURRENCE-ID:","RECURRENCE-ID;RANGE=THISANDFUTURE:")).is_none()
+        let alarm=master.replace("END:VEVENT","BEGIN:VALARM\r\nDESCRIPTION:Do not overwrite\r\nEND:VALARM\r\nEND:VEVENT")
+        assert typed_edit(edit.root(),"$alarm$child").is_none()
+    }
+}
+
+test "typed description changes retain all-day and local-zone timing" {
+    provide {std.sys.Clock.Live,std.os.Libc} {
+        let event="BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:local\r\nDTSTAMP:20261224T090000Z\r\nDTSTART;TZID=Asia/Kathmandu:20261224T100000\r\nDTEND;TZID=Asia/Kathmandu:20261224T110000\r\nSUMMARY:Meeting\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        let edit=obj(r#"{"description":"New details"}"#)
+        let updated=typed_edit(edit.root(),event) ?? {assert false;return}
+        let parts=master_parts(updated,"local","a@example.invalid",false,0) ?? {assert false;return}
+        assert parts.window.start=="20261224T041500Z" && parts.window.end=="20261224T051500Z"
+        assert parts.timing.contains("DTSTART;TZID=Asia/Kathmandu:20261224T100000") && parts.details.contains("New details")
+        let day=event.replace("TZID=Asia/Kathmandu:20261224T100000","VALUE=DATE:20261224")
+            .replace("TZID=Asia/Kathmandu:20261224T110000","VALUE=DATE:20261225")
+        let text=typed_edit(edit.root(),day) ?? {assert false;return}
+        assert text.contains("DTSTART;VALUE=DATE:20261224") && text.contains("DESCRIPTION:New details")
+        let times=obj(r#"{"start":"20261224T120000Z","end":"20261224T130000Z"}"#)
+        assert typed_edit(times.root(),day).is_none()
+        let moved=typed_edit(times.root(),event) ?? {assert false;return}
+        assert !moved.contains("TZID=") && moved.contains("DTSTART:20261224T120000Z")
+    }
 }
