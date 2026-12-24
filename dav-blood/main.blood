@@ -1,0 +1,201 @@
+namespace davpilot
+
+// Two disjoint launch modes. Public fixture credentials must never access
+// the configured owner. Both modes listen on IPv4 loopback only.
+pub fn main() -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Stdio } {
+    let setting = std.sys.Env.var("VULTIDAV_PORT")
+    if std.sys.Env.var("VULTIDAV_CONFIG_DIR") is .Some(dir) {
+        if std.sys.Env.var("VULTIDAV_SYNTHETIC").is_some() || std.sys.Env.var("VULTIDAV_OWNER_FIXTURE_DIR").is_some() { return 2 }
+        let port = 0u16
+        if setting is .Some(text) {
+            let .Some(valid) = configured_port(text) else { return 2 }
+            port = valid
+        }
+        let raw = private_config(dir) ?? return 3
+        let .Some(cfg) = parse_config(raw) else { return 3 }
+        let index = empty_store(std.perf.now_ns())
+        index.config_dir = move dir
+        index.binding_id = binding(cfg)
+        return run(mut index, port) ?? 1
+    }
+    if setting.is_some() || (std.sys.Env.var("VULTIDAV_SYNTHETIC") ?? "") != "1" { return 2 }
+    let store = initial_store(std.perf.now_ns())
+    if std.sys.Env.var("VULTIDAV_OWNER_FIXTURE_DIR") is .Some(dir) {
+        if !(owner_snapshot(dir, mut store) ?? false) { return 3 }
+        store.read_only = true
+    }
+    run(mut store, 0) ?? 1
+}
+
+priv fn configured_port(text: str) -> Option<u16> {
+    if text.is_empty() || text.len() > 5 || text.starts_with("0") { return .None }
+    for c in std.bytes.of_str(text) {
+        if !std.text.is_ascii_digit(c) { return .None }
+    }
+    let n = std.num.parse_u16(text) ?? return .None
+    .Some(n)
+}
+
+test "configured port must be canonical nonzero decimal in the TCP range" {
+    for invalid in ["", "0", "05", "-1", "+5232", "5232 ", " 5232", "1.0", "５２３２", "65536", "700000"] {
+        assert configured_port(invalid).is_none()
+    }
+    assert configured_port("1") == .Some(1)
+    assert configured_port("5232") == .Some(5232)
+    assert configured_port("65535") == .Some(65535)
+}
+
+priv fn run(mut store: Store, selected: u16) -> u8 needs { std.os.Libc, std.sys.Stdio } fails { std.os.Errno, std.sys.IoError } {
+    let server = std.os.tcp_listen(0x7f000001, selected, 16)?
+    defer std.os.close(move server)?
+    let port = std.os.port_of(server)?
+    std.sys.Stdio.write_out("$port\n")?
+    let count = 0u64
+    while store.config_dir != "" || count < 1024 {
+        count += 1
+        let client = std.os.accept(server)?
+        let _ = serve(move client, mut store) ?? false
+    }
+    0
+}
+
+fn ready(client: std.os.Fd, events: i16, deadline: u64) -> bool needs { std.os.Libc } {
+    let now = std.perf.now_ns()
+    if now >= deadline { return false }
+    let ms = (deadline - now + 999999) / 1000000
+    std.os.term_poll(client.borrow().raw_fd(), events, ms.to_i32()) > 0
+}
+
+priv fn serve(move client: std.os.Fd, mut store: Store) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+    defer std.os.close(move client)?
+    std.os.set_nonblocking(client)?
+    let deadline = std.perf.now_ns() + 5000000000
+    let reply = read_request(client, deadline, mut store)?
+    let output_deadline = std.perf.now_ns() + 5000000000
+    let bytes = std.bytes.of_str(reply)
+    let pos = 0u64
+    while pos < bytes.len() {
+        if !ready(client, 4, output_deadline) { return false }
+        let count = std.os.send(client, bytes.view_of()[pos..bytes.len()])?
+        if count == 0 { return false }
+        pos += count
+    }
+    true
+}
+
+priv fn read_request(client: std.os.Fd, deadline: u64, mut store: Store) -> str needs { std.os.Libc } fails { std.os.Errno } {
+    let data = std.bytes.Bytes.new()
+    let sep = std.bytes.of_str("\r\n\r\n")
+    let start = 0u64
+    loop {
+        if !ready(client, 1, deadline) { return "" }
+        let n = data.read_from_fd_upto(client, 4096)?
+        if n == 0 { return "" }
+        let end = std.bytes.find(data, start, data.len(), sep)
+        if end < data.len() {
+            if end > 16384 { return error_reply("431 Request Header Fields Too Large") }
+            let headers = data.to_str_range(0, end) ?? ""
+            let req = parse_request(headers)
+            if req.error != "" { return error_reply(req.error) }
+            let total = end + 4 + req.length
+            if data.len() > total { return error_reply("400 Bad Request") }
+            while data.len() < total {
+                if !ready(client, 1, deadline) { return "" }
+                let got = data.read_from_fd_upto(client, total - data.len())?
+                if got == 0 { return error_reply("400 Bad Request") }
+            }
+            let body = data.to_str_range(end + 4, total) ?? "\x00"
+            if body.contains("\x00") { return error_reply("400 Bad Request") }
+            if store.config_dir != "" { return gateway(mut store, req, body) }
+            if store.read_only { req.writable = false }
+            return dispatch(mut store, req, body)
+        }
+        if data.len() > 16387 { return error_reply("431 Request Header Fields Too Large") }
+        if data.len() > 3 { start = data.len() - 3 }
+    }
+}
+
+struct Request {
+    method: str = "",
+    path: str = "",
+    access: str = "",
+    authorization: str = "",
+    depth: str = "0",
+    etag: str = "",
+    matching: str = "",
+    content_type: str = "",
+    writable: bool = false,
+    length: u64 = 0,
+    error: str = "",
+}
+
+fn parse_request(headers: str) -> Request {
+    let bad = Request { error: "400 Bad Request" }
+    let lines = headers.split("\r\n")
+    if lines.len() == 0 || lines.len() > 80 { return bad }
+    let first = lines[0].split(" ")
+    if first.len() != 3 || !first[1].starts_with("/") ||
+        (first[2] != "HTTP/1.1" && first[2] != "HTTP/1.0") { return bad }
+    let req = Request { method: first[0].clone(), path: first[1].clone() }
+    let seen = Set.new<str>()
+    for i in 1..lines.len() {
+        let pair = std.text.splitn(lines[i], ":", 2)
+        if pair.len() != 2 || pair[0] == "" { return bad }
+        let key = std.text.ascii_lower_str(pair[0])
+        for b in std.bytes.of_str(key) {
+            if !std.text.is_ascii_alnum(b) && b != '-' { return bad }
+        }
+        let value = pair[1].trim()
+        if !seen.insert(key.clone()) || value.contains("\r") || value.contains("\n") { return bad }
+        if key == "authorization" {
+            req.authorization = value.clone()
+            req.writable = value == "Basic dnVsdGk6Zml4dHVyZS13cml0ZQ==" ||
+                value == "Basic dnVsdGk6Zml4dHVyZS13cml0ZS1jb250YWN0cw==" ||
+                value == "Basic dnVsdGk6Zml4dHVyZS13cml0ZS1jYWxlbmRhcg=="
+            req.access = match value {
+                "Basic dnVsdGk6Zml4dHVyZS13cml0ZQ==" => "all",
+                "Basic dnVsdGk6Zml4dHVyZS13cml0ZS1jb250YWN0cw==" => "contacts",
+                "Basic dnVsdGk6Zml4dHVyZS13cml0ZS1jYWxlbmRhcg==" => "calendar",
+                "Basic dnVsdGk6Zml4dHVyZS1hbGw=" => "all",
+                "Basic dnVsdGk6Zml4dHVyZS1jb250YWN0cw==" => "contacts",
+                "Basic dnVsdGk6Zml4dHVyZS1jYWxlbmRhcg==" => "calendar",
+                _ => "",
+            }
+        } else if key == "depth" {
+            req.depth = value.clone()
+        } else if key == "if-none-match" {
+            if value == "" { return bad }
+            req.etag = value.clone()
+        } else if key == "if-match" {
+            if value == "" { return bad }
+            req.matching = value.clone()
+        } else if key == "content-type" {
+            req.content_type = std.text.ascii_lower_str(value.split(";")[0].trim())
+        } else if key == "content-length" {
+            for b in std.bytes.of_str(value) {
+                if b < 48 || b > 57 { return bad }
+            }
+            req.length = std.num.parse_u64(value) ?? 65537
+            if req.length > 65536 { return Request { error: "413 Content Too Large" } }
+        } else if key == "transfer-encoding" || key == "expect" { return bad }
+    }
+    req
+}
+
+fn response(status: str, headers: str, body: str, head: bool) -> str {
+    let data = "HTTP/1.1 $status\r\nConnection: close\r\nCache-Control: no-store\r\n$headers"
+    if !status.starts_with("304") && !status.starts_with("204") { data.push("Content-Length: ${body.len()}\r\n") }
+    data.push("\r\n")
+    if !head { data.push(body) }
+    data
+}
+
+fn error_reply(status: str) -> str { response(status, "", "", false) }
+
+test "ambiguous HTTP framing fails before dispatch" {
+    let base = "PROPFIND / HTTP/1.1\r\n"
+    for header in ["Content-Length: 7\r\ncontent-length: 7", "Transfer-Encoding: chunked",
+        "Content-Length: -1", "Content-Length: 65537", " Authorization: foo"] {
+        assert parse_request("$base$header").error != ""
+    }
+}

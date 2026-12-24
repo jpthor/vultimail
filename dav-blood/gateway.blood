@@ -1,0 +1,159 @@
+namespace davpilot
+
+// Read only the requested collection. Nothing from a DAV path, XML body
+// or query string becomes an owner operation, endpoint or set of fields.
+priv fn pinned(conn: Connection, cfg: Config, card: bool) -> bool needs { std.os.Libc } {
+    let raw = if card {
+        call(conn, "check_contact_account", "{\"address\":${std.json.encode(cfg.address)}}")
+    } else { call(conn, "list_calendars", r#"{"supports_pins":true}"#) }
+    let doc = std.json.Doc.parse(raw) ?? return false
+    if doc.is_empty() || field(doc.root(), "account_identity") != cfg.account_identity { return false }
+    if card {
+        let .Some(match_field) = doc.root().get("matches") else { return false }
+        return match_field.as_bool() ?? false
+    }
+    let .Some(ids) = doc.root().get("identities") else { return false }
+    field(ids, "default") == cfg.calendar_identity
+}
+
+priv fn read_record(conn: Connection, cfg: Config, card: bool, handle: str) -> Option<Item> needs { std.os.Libc } {
+    let args = "{\"path\":${std.json.encode(handle)}}"
+    let raw = if card { call(conn, "read_contact", args) }
+        else { bound(conn, cfg.calendar_identity, "read_event", args) }
+    let doc = std.json.Doc.parse(raw) ?? return .None
+    if doc.is_empty() || field(doc.root(), "path") != handle || !pin(field(doc.root(), "etag")) {
+        return .None
+    }
+    let body = field(doc.root(), "content")
+    let .Some(meta) = resource(body, card) else { return .None }
+    let parent = if card { "/vulti/contacts/" } else { "/vulti/default/" }
+    let suffix = if card { "vcf" } else { "ics" }
+    let href = "$parent${digest(meta.uid)}.$suffix"
+    .Some(Item {
+        href: move href, parent: move parent, kind: if card { "card" } else { "event" },
+        mime: if card { "text/vcard; charset=utf-8" } else { "text/calendar; charset=utf-8" },
+        uid: meta.uid.clone(), window: meta.window.clone(), title: meta.title.clone(),
+        etag: "\"${digest(body)}\"", body: move body,
+    })
+}
+
+priv fn inventory(conn: Connection, cfg: Config, card: bool, mut snapshot: Store) -> bool needs { std.os.Libc } {
+    if !pinned(conn, cfg, card) { return false }
+    let handles: Vec<str> = []
+    let key = if card { "contact_id" } else { "event_id" }
+    loop {
+        let offset = handles.len()
+        let raw = if card { call(conn, "contacts", r#"{"records":true,"page":0}"#) }
+            else {
+                bound(conn, cfg.calendar_identity, "calendar",
+                    "{\"calendar\":\"default\",\"start\":\"${cfg.start}\",\"end\":\"${cfg.end}\",\"limit\":50,\"offset\":$offset}")
+            }
+        let doc = std.json.Doc.parse(raw) ?? return false
+        if doc.is_empty() { return false }
+        let .Some(more) = doc.root().get("more") else { return false }
+        let again = more.as_bool() ?? return false
+        let .Some(rows) = doc.root().get("items") else { return false }
+        if !rows.is_array() || offset + rows.len() > 128 || (again && rows.len() == 0) { return false }
+        if card {
+            let .Some(total) = doc.root().get("total") else { return false }
+            if again || (total.as_u64() ?? 129) != rows.len() { return false }
+        } else if rows.len() > 50 { return false }
+        let it = rows.elems()
+        while it.next(rows) is .Some(row) {
+            let id = field(row, key)
+            if id.is_empty() || id.len() > 512 || handles.contains(id) { return false }
+            handles.push(move id)
+        }
+        if !again { break }
+    }
+    let size = 0u64
+    let names = Set.new<str>()
+    for handle in handles {
+        let .Some(item) = read_record(conn, cfg, card, handle) else { return false }
+        size += item.body.len()
+        if size > 1048576 || !names.insert(item.href.clone()) { return false }
+        snapshot.items.push(move item)
+    }
+    pinned(conn, cfg, card)
+}
+
+// Retain only hashed names, representation hashes and a bounded delta log
+// between requests. A failed scan cannot replace the previously committed
+// index, and old bodies are never served on error.
+priv fn notice(mut index: Store, parent: str, collection: u64, href: str, prior: str) {
+    let version = index.items[collection].revision + 1
+    index.items[collection].revision = version
+    if version > 32 {
+        index.journal.retain(|delta| !delta.href.starts_with(parent) || delta.revision > version - 32)
+    }
+    index.journal.push(Change { href: href.clone(), prior: prior.clone(), revision: version })
+}
+
+fn commit_index(mut index: Store, mut snapshot: Store, parent: str) {
+    let ci = find_index(index.items, parent)
+    let si = find_index(snapshot.items, parent)
+    // Gather deletions separately to avoid mutating a borrowed vector.
+    let removed_items: Vec<Change> = []
+    for old in index.items {
+        if old.parent == parent && find_index(snapshot.items, old.href) == snapshot.items.len() {
+            removed_items.push(Change { href: old.href.clone(), prior: old.etag.clone(), revision: 0 })
+        }
+    }
+    for old in removed_items { notice(mut index, parent, ci, old.href, old.prior) }
+    for item in snapshot.items {
+        if item.parent != parent { continue }
+        let existing = find_index(index.items, item.href)
+        let prior = if existing == index.items.len() { "" } else { index.items[existing].etag.clone() }
+        if item.etag != prior { notice(mut index, parent, ci, item.href, prior) }
+    }
+    index.items.retain(|item| item.parent != parent)
+    for item in snapshot.items {
+        if item.parent == parent {
+            index.items.push(Item { href: item.href.clone(), parent: parent.clone(), kind: item.kind.clone(),
+                title: "", etag: item.etag.clone() })
+        }
+    }
+    let version = index.items[ci].revision
+    snapshot.items[si].revision = version
+    snapshot.items[si].token = sync_token(index.epoch, index.items[ci].kind, version)
+    snapshot.journal = index.journal.clone()
+}
+
+fn can_read(scope: str, path: str, method: str, same_binding: bool) -> bool {
+    same_binding && scope != "" && permitted(scope, path) &&
+        (method == "OPTIONS" || method == "PROPFIND" || method == "REPORT" || method == "HEAD" || method == "GET")
+}
+
+priv fn challenge() -> str {
+    response("401 Unauthorized", "WWW-Authenticate: Basic realm=\"VultiMail\"\r\n", "", false)
+}
+
+fn gateway(mut index: Store, request: Request, body: str) -> str needs { std.os.Libc } {
+    let unavailable = error_reply("503 Service Unavailable")
+    let raw = private_config(index.config_dir) ?? return unavailable
+    let .Some(cfg) = parse_config(raw) else { return unavailable }
+    let req = request
+    req.access = authorized(cfg.devices, req.authorization)
+    req.writable = false
+    if req.access == "" { return challenge() }
+    if !can_read(req.access, req.path, req.method, binding(cfg) == index.binding_id) {
+        return error_reply("403 Forbidden")
+    }
+    let snapshot = empty_store(index.epoch)
+    let card = req.path.starts_with("/vulti/contacts/")
+    if card || req.path.starts_with("/vulti/default/") {
+        let deadline = std.perf.now_ns() + 30000000000
+        let conn = Connection { path: cfg.socket.clone(), uid: cfg.uid, key: cfg.token.clone(), deadline }
+        if !inventory(conn, cfg, card, mut snapshot) { return unavailable }
+        // Fail closed if the owner revoked the device or replaced the
+        // configuration during a multi-call inventory.
+        let current = private_config(index.config_dir) ?? return unavailable
+        if current != raw { return error_reply("403 Forbidden") }
+        let parent = if card { "/vulti/contacts/" } else { "/vulti/default/" }
+        commit_index(mut index, mut snapshot, parent)
+    } else {
+        // Discovery must not assert a stale sync token for an unscanned collection.
+        for item in mut snapshot.items { item.token = "" }
+    }
+    dispatch(mut snapshot, req, body)
+}

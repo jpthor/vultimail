@@ -1,0 +1,79 @@
+namespace davpilot
+
+struct Metadata {
+    uid: str = "",
+    title: str = "",
+    window: Window = Window {},
+}
+
+// Inspect only the envelope and identity. Keep the original octets for
+// GET and ETag comparisons, including all TEL values, folding and escapes.
+fn resource(body: str, card: bool) -> Option<Metadata> {
+    if body.is_empty() || body.len() > 65536 { return .None }
+    for c in body.chars() {
+        if (c < 32 && c != 9 && c != 10 && c != 13) || c == 65534 || c == 65535 { return .None }
+    }
+    let lines: Vec<str> = []
+    for line in body.replace("\r\n", "\n").split("\n") {
+        if line.contains("\r") { return .None }
+        if line.starts_with(" ") || line.starts_with("\t") {
+            if lines.is_empty() { return .None }
+            let last = lines.len() - 1
+            lines[last].push(line[1..line.len()])
+        } else {
+            lines.push(line.clone())
+        }
+    }
+    let result = Metadata {}
+    let outer = if card { "VCARD" } else { "VCALENDAR" }
+    let open = false
+    let version = false
+    let closed = false
+    let event = false
+    let ended = false
+    for line in lines {
+        if closed && line == "" { continue }
+        if closed || line == "" { return .None }
+        let fields = std.text.splitn(line, ":", 2)
+        if fields.len() != 2 || fields[0].is_empty() { return .None }
+        let key = std.text.upper(fields[0].split(";")[0])
+        let value = fields[1]
+        if !open {
+            if key != "BEGIN" || value != outer { return .None }
+            open = true
+        } else if key == "BEGIN" {
+            if card || event || ended || value != "VEVENT" { return .None }
+            event = true
+        } else if key == "END" {
+            if event && value == "VEVENT" {
+                event = false
+                ended = true
+            } else if !event && value == outer {
+                closed = true
+            } else { return .None }
+        } else if key == "VERSION" {
+            if version || event || (card && value != "3.0" && value != "4.0") || (!card && value != "2.0") { return .None }
+            version = true
+        } else if key == "UID" {
+            if (!card && !event) || value.trim().is_empty() || value.len() > 512 || !result.uid.is_empty() { return .None }
+            result.uid = value.clone()
+        } else if (card && key == "FN") || (event && key == "SUMMARY") {
+            if result.title.is_empty() { result.title = value.clone() }
+        } else if event && key == "DTSTART" {
+            if result.window.start != "" || !utc_stamp(value) || fields[0].contains(";") { return .None }
+            result.window.start = value.clone()
+        } else if event && key == "DTEND" {
+            if result.window.end != "" || !utc_stamp(value) || fields[0].contains(";") { return .None }
+            result.window.end = value.clone()
+        } else if event && (key == "RRULE" || key == "RDATE" || key == "DURATION" || key == "RECURRENCE-ID") {
+            return .None
+        } else if !card && (key == "METHOD" || key == "ATTENDEE" || key == "ORGANIZER") {
+            // Scheduling is not implemented by this isolated store.
+            return .None
+        }
+    }
+    if !closed || !version || result.uid.is_empty() || (card && result.title.trim().is_empty()) ||
+        (!card && (!ended || result.window.start == "" ||
+            (result.window.end != "" && result.window.end <= result.window.start))) { return .None }
+    .Some(move result)
+}

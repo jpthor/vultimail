@@ -1,0 +1,134 @@
+namespace davpilot
+
+// Fixture-only startup snapshot. Every operation and argument except
+// validated handles and the synthetic calendar pin is fixed here. No client
+// request can select a socket, supply credentials or reach an owner method.
+fn fixture_dir(dir: str) -> bool {
+    if !dir.starts_with("/tmp/vultidav-") || dir.len() < 20 || dir.len() > 90 { return false }
+    for c in std.bytes.of_str(dir[14..dir.len()]) {
+        if !std.text.is_ascii_alnum(c) && c != '-' && c != '_' { return false }
+    }
+    true
+}
+
+priv fn frame(path: str, uid: u32, request: str, deadline: u64) -> str needs { std.os.Libc } fails { std.os.Errno } {
+    if std.perf.now_ns() >= deadline { return "" }
+    let fd = std.os.unix_connect_nonblocking(path)?
+    defer std.os.close(move fd)?
+    if !ready(fd, 4, deadline) || std.os.unix_peer(fd)?.uid() != uid { return "" }
+    let tx = std.bytes.of_str(request)
+    let pos = 0u64
+    while pos < tx.len() {
+        if !ready(fd, 4, deadline) { return "" }
+        let sent = std.os.send(fd, tx.view_of()[pos..tx.len()])?
+        if sent == 0 { return "" }
+        pos += sent
+    }
+    let rx = std.bytes.Bytes.new()
+    while rx.len() < 524288 {
+        if !ready(fd, 1, deadline) { return "" }
+        let start = rx.len()
+        if rx.read_from_fd_upto(fd, std.num.min(65536, 524288 - start))? == 0 { return "" }
+        let end = std.bytes.find_byte(rx, start, rx.len(), '\n')
+        if end == rx.len() { continue }
+        if end + 1 != rx.len() { return "" }
+        return rx.to_str_range(0, end) ?? ""
+    }
+    ""
+}
+
+struct Connection { path: str, uid: u32, key: str, deadline: u64 }
+
+fn call(conn: Connection, op: str, args: str) -> str needs { std.os.Libc } {
+    let key = std.json.encode(conn.key)
+    let line = "[$key,\"$op\",$args]\n"
+    frame(conn.path, conn.uid, line, conn.deadline) ?? ""
+}
+
+fn field(obj: std.json.DocNode, key: str) -> str {
+    let .Some(v) = obj.get(key) else { return "" }
+    v.as_str() ?? ""
+}
+
+fn pin(value: str) -> bool {
+    if value.len() != 64 { return false }
+    for c in std.bytes.of_str(value) {
+        if !(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'f') { return false }
+    }
+    true
+}
+
+priv fn handle(doc: std.json.Doc, key: str) -> str {
+    if doc.is_empty() { return "" }
+    let .Some(more) = doc.root().get("more") else { return "" }
+    if more.as_bool() ?? true { return "" }
+    let .Some(items) = doc.root().get("items") else { return "" }
+    if !items.is_array() || items.len() != 1 { return "" }
+    let .Some(row) = items.at(0) else { return "" }
+    let id = field(row, key)
+    if !pin(id) { return "" }
+    std.json.encode(id)
+}
+
+fn bound(conn: Connection, identity: str, action: str, fields: str) -> str needs { std.os.Libc } {
+    call(conn, "bound_calendar", "{\"action\":\"$action\",\"identity\":\"$identity\",\"fields\":$fields}")
+}
+
+priv fn load_body(mut item: Item, record: std.json.Doc, id: str) -> bool {
+    if record.is_empty() || std.json.encode(field(record.root(), "path")) != id { return false }
+    let body = field(record.root(), "content")
+    let tag = field(record.root(), "etag")
+    // The public loopback credentials must never expose non-fixture data.
+    if tag != std.enc.hex_32(std.crypto.sha256(body)) || body != item.body { return false }
+    item.body = move body
+    item.etag = "\"$tag\""
+    true
+}
+
+fn owner_snapshot(dir: str, mut store: Store) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+    if !fixture_dir(dir) { return false }
+    let .Some(uid) = std.os.current_euid() else { return false }
+    let st = std.os.lstat(dir)?
+    if std.sys.stat_uid(st) != uid || std.sys.stat_mode(st) & 0o170777 != 0o040700 { return false }
+    let path = "$dir/socket"
+    let socket = std.os.lstat(path)?
+    if std.sys.stat_uid(socket) != uid || std.sys.stat_mode(socket) & 0o170777 != 0o140600 { return false }
+    let conn = Connection { path: move path, uid, key: std.text.repeat("a", 64), deadline: std.perf.now_ns() + 3000000000 }
+    let check_raw = call(conn, "check_contact_account", r#"{"address":"fixture@example.invalid"}"#)
+    let check = std.json.Doc.parse(check_raw) ?? return false
+    if check.is_empty() { return false }
+    let .Some(matched) = check.root().get("matches") else { return false }
+    if !(matched.as_bool() ?? false) { return false }
+    let account = field(check.root(), "account_identity")
+    let calendars_raw = call(conn, "list_calendars", r#"{"supports_pins":true}"#)
+    let calendars = std.json.Doc.parse(calendars_raw) ?? return false
+    if account != std.enc.hex_32(std.crypto.sha256(r#"["account","fixture-owner"]"#)) ||
+        calendars.is_empty() || field(calendars.root(), "account_identity") != account { return false }
+    let .Some(ids) = calendars.root().get("identities") else { return false }
+    let identity = field(ids, "default")
+    if identity != std.enc.hex_32(std.crypto.sha256(r#"["calendar","fixture-owner","fixture-calendar"]"#)) { return false }
+    let cards_raw = call(conn, "contacts", r#"{"records":true,"page":0}"#)
+    let cards = std.json.Doc.parse(cards_raw) ?? return false
+    let contact = handle(cards, "contact_id")
+    let events_raw = bound(conn, identity, "calendar", r#"{"calendar":"default","start":"20261224T000000Z","end":"20261225T000000Z","limit":50}"#)
+    let events = std.json.Doc.parse(events_raw) ?? return false
+    let event = handle(events, "event_id")
+    if contact == "" || event == "" { return false }
+    let vcard_raw = call(conn, "read_contact", "{\"path\":$contact}")
+    let vcard = std.json.Doc.parse(vcard_raw) ?? return false
+    let ical_raw = bound(conn, identity, "read_event", "{\"path\":$event}")
+    let ical = std.json.Doc.parse(ical_raw) ?? return false
+    let loaded = 0u64
+    for i in 0..store.items.len() {
+        if store.items[i].kind == "card" && load_body(mut store.items[i], vcard, contact) { loaded += 1 }
+        if store.items[i].kind == "event" && load_body(mut store.items[i], ical, event) { loaded += 1 }
+    }
+    loaded == 2
+}
+
+test "owner fixture boundary does not accept general socket paths" {
+    assert fixture_dir("/tmp/vultidav-a0b1c2")
+    for dir in ["/tmp/other-abcdef", "/tmp/vultidav-abcdef/../x", "/run/vultimail", "/tmp/vultidav-aaaaaa/", "/tmp/vultidav-"] {
+        assert !fixture_dir(dir)
+    }
+}

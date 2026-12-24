@@ -1,0 +1,19 @@
+[Unit]
+Description=VultiMail Blood read-only DAV gateway on loopback
+ConditionPathExists=%h/.config/vultimail-dav-blood/config.json
+
+[Service]
+Type=simple
+ExecStart=%h/.local/libexec/vultimail-dav-blood
+Environment=VULTIDAV_CONFIG_DIR=%h/.config/vultimail-dav-blood
+Environment=VULTIDAV_PORT=15232
+UnsetEnvironment=VULTIDAV_SYNTHETIC VULTIDAV_OWNER_FIXTURE_DIR
+UMask=0077
+NoNewPrivileges=true
+LimitCORE=0
+Restart=on-failure
+RestartPreventExitStatus=2 3
+RestartSec=5
+
+[Install]
+WantedBy=default.target

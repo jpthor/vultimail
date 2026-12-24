@@ -1,0 +1,137 @@
+namespace davpilot
+
+// A separate revision stream per collection. Only href and the previous
+// representation tag are retained. Deleted resource bodies are never logged.
+struct Change {
+    href: str,
+    prior: str,
+    revision: u64,
+}
+
+struct Store {
+    items: Vec<Item>,
+    epoch: u64,
+    read_only: bool = false,
+    config_dir: str = "",
+    binding_id: str = "",
+    journal: Vec<Change> = [],
+}
+
+fn permitted(access: str, path: str) -> bool {
+    if path.starts_with("/vulti/default/") { return access == "all" || access == "calendar" }
+    if path.starts_with("/vulti/contacts/") { return access == "all" || access == "contacts" }
+    access == "all" || access == "calendar" || access == "contacts"
+}
+
+fn sync_token(epoch: u64, kind: str, revision: u64) -> str {
+    "https://vultimail.invalid/sync/$epoch/$kind/$revision"
+}
+
+fn sync_since(store: Store, target: Item, token: str) -> Option<u64> {
+    if token.is_empty() { return .Some(0) }
+    let first = if target.revision > 32 { target.revision - 32 } else { 1u64 }
+    for n in first..(target.revision + 1) {
+        if token == sync_token(store.epoch, target.kind, n) { return .Some(n) }
+    }
+    .None
+}
+
+fn changed(store: Store, href: str, since: u64, etag: str) -> bool {
+    // First entry after the token gives the value seen by that client.
+    for delta in store.journal {
+        if delta.revision > since && delta.href == href { return delta.prior != etag }
+    }
+    false
+}
+
+fn find_index(items: Vec<Item>, href: str) -> u64 {
+    for i in 0..items.len() {
+        if items[i].href == href { return i }
+    }
+    items.len()
+}
+
+fn removed(store: Store, parent: str, since: u64) -> Vec<str> {
+    let missing: Vec<str> = []
+    let seen = Set.new<str>()
+    for delta in store.journal {
+        if delta.revision <= since || !delta.href.starts_with(parent) || !seen.insert(delta.href.clone()) { continue }
+        if delta.prior != "" && find_index(store.items, delta.href) == store.items.len() {
+            missing.push(delta.href.clone())
+        }
+    }
+    missing
+}
+
+// Writes require a unique strong tag for replacement or deletion, or the
+// exclusive creation guard. In particular, If-Match: * cannot overwrite.
+@derive(Copy)
+struct Intent {
+    writable: bool,
+    deleting: bool,
+}
+
+fn precondition(intent: Intent, prior: str, matching: str, excluding: str) -> str {
+    if !intent.writable { return "403 Forbidden" }
+    if matching.is_empty() && excluding.is_empty() { return "428 Precondition Required" }
+    if !matching.is_empty() && !excluding.is_empty() { return "400 Bad Request" }
+    if prior.is_empty() {
+        if !intent.deleting && excluding == "*" { return "" }
+    } else if matching == prior { return "" }
+    "412 Precondition Failed"
+}
+
+fn write_resource(mut store: Store, req: Request, body: str) -> str {
+    if store.read_only || !req.writable || !permitted(req.access, req.path) { return error_reply("403 Forbidden") }
+    let card = child_path("/vulti/contacts/", req.path) && req.path.ends_with(".vcf")
+    let event = child_path("/vulti/default/", req.path) && req.path.ends_with(".ics")
+    if !card && !event { return error_reply("403 Forbidden") }
+    let parent = if card { "/vulti/contacts/" } else { "/vulti/default/" }
+    let collection = find_index(store.items, parent)
+    if collection == store.items.len() { return error_reply("404 Not Found") }
+    let index = find_index(store.items, req.path)
+    let creating = index == store.items.len()
+    let deleting = req.method == "DELETE"
+    let prior = if creating { "" } else { store.items[index].etag.clone() }
+    let denied = precondition(Intent { writable: req.writable, deleting }, prior, req.matching, req.etag)
+    if denied != "" { return error_reply(denied) }
+    let revision = store.items[collection].revision + 1
+    let kind = store.items[collection].kind.clone()
+    let etag = "\"dav-${store.epoch}-$kind-$revision\""
+    let reply = ""
+    if deleting {
+        if body != "" { return error_reply("400 Bad Request") }
+        let _ = store.items.try_remove(index)
+        reply = response("204 No Content", "", "", false)
+    } else {
+        let mime = if card { "text/vcard" } else { "text/calendar" }
+        if req.content_type != "" && req.content_type != mime { return error_reply("415 Unsupported Media Type") }
+        let .Some(record) = resource(body, card) else { return error_reply("400 Bad Request") }
+        if !creating && store.items[index].uid != record.uid { return error_reply("409 Conflict") }
+        let size = body.len()
+        for item in store.items {
+            if item.parent != parent || item.href == req.path { continue }
+            if item.uid == record.uid { return error_reply("409 Conflict") }
+            size += item.body.len()
+        }
+        if (creating && store.items.len() >= 132) || size > 1048576 { return error_reply("507 Insufficient Storage") }
+        if !creating && store.items[index].body == body {
+            return response("204 No Content", "ETag: $prior\r\n", "", false)
+        }
+        let next = Item {
+            href: req.path.clone(), parent: parent.clone(), kind: if card { "card" } else { "event" },
+            window: record.window.clone(), title: record.title.clone(), uid: record.uid.clone(), etag: etag.clone(),
+            body: body.clone(), mime: "$mime; charset=utf-8",
+        }
+        if creating { store.items.push(move next) } else { store.items[index] = move next }
+        let status = if creating { "201 Created" } else { "204 No Content" }
+        reply = response(status, "ETag: $etag\r\n", "", false)
+    }
+    store.items[collection].revision = revision
+    store.items[collection].token = sync_token(store.epoch, kind, revision)
+    if revision > 32 {
+        store.journal.retain(|entry| !entry.href.starts_with(parent) || entry.revision > revision - 32)
+    }
+    store.journal.push(Change { href: req.path.clone(), prior: move prior, revision })
+    reply
+}

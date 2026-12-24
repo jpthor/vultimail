@@ -1,0 +1,253 @@
+namespace davpilot
+
+struct Item {
+    href: str,
+    parent: str,
+    title: str,
+    kind: str,
+    mime: str = "",
+    etag: str = "",
+    body: str = "",
+    uid: str = "",
+    token: str = "",
+    revision: u64 = 0,
+    window: Window = Window {},
+}
+
+fn empty_store(epoch: u64) -> Store {
+    let items: Vec<Item> = [
+        Item { href: "/", parent: "", title: "VultiMail", kind: "root" },
+        Item { href: "/vulti/", parent: "/", title: "vulti", kind: "principal" },
+    ]
+    items.push(Item { href: "/vulti/contacts/", parent: "/vulti/", title: "Proton Contacts", kind: "contacts", revision: 1, token: sync_token(epoch, "contacts", 1) })
+    items.push(Item { href: "/vulti/default/", parent: "/vulti/", title: "Proton default", kind: "calendar", revision: 1, token: sync_token(epoch, "calendar", 1) })
+    Store { items: move items, epoch, read_only: true }
+}
+
+fn initial_store(epoch: u64) -> Store {
+    let store = empty_store(epoch)
+    store.read_only = false
+    store.items.push(Item {
+        href: "/vulti/contacts/c1.vcf", parent: "/vulti/contacts/", title: "Zoë & Mei",
+        kind: "card", uid: "c1", mime: "text/vcard; charset=utf-8", etag: "\"fixture-c1-v1\"",
+        body: "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:c1\r\nFN:Zoë & Mei\r\nEMAIL:demo@example.invalid\r\nEND:VCARD\r\n",
+    })
+    store.items.push(Item {
+        href: "/vulti/default/e1.ics", parent: "/vulti/default/", title: "Fixture meeting",
+        window: Window { start: "20261224T100000Z", end: "20261224T110000Z" },
+        kind: "event", uid: "e1", mime: "text/calendar; charset=utf-8", etag: "\"fixture-e1-v1\"",
+        body: "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//VultiMail//DAV Fixture//EN\r\nBEGIN:VEVENT\r\nUID:e1\r\nDTSTAMP:20261224T080000Z\r\nDTSTART:20261224T100000Z\r\nDTEND:20261224T110000Z\r\nSUMMARY:Fixture meeting\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+    })
+    store
+}
+
+priv fn escape_xml(s: str) -> str {
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+}
+
+priv fn property_name(name: str) -> str {
+    if name.contains("|") {
+        let parts = name.split("|")
+        return "<X:${parts[1]} xmlns:X=\"${escape_xml(parts[0])}\"/>"
+    }
+    "<$name/>"
+}
+
+priv fn property(item: Item, key: str, req: Request) -> str {
+    let value = ""
+    if key == "D:resourcetype" {
+        value = match item.kind {
+            "root" => "<D:collection/>",
+            "principal" => "<D:collection/><D:principal/>",
+            "contacts" => "<D:collection/><A:addressbook/>",
+            "calendar" => "<D:collection/><C:calendar/>",
+            _ => "",
+        }
+    } else if key == "D:displayname" {
+        value = escape_xml(item.title)
+    } else if key == "D:current-user-principal" || key == "D:owner" {
+        value = "<D:href>/vulti/</D:href>"
+    } else if key == "D:current-user-privilege-set" {
+        value = "<D:privilege><D:read/></D:privilege>"
+        if req.writable && item.kind != "root" && item.kind != "principal" {
+            value.push("<D:privilege><D:write/></D:privilege>")
+        }
+    } else if item.kind == "principal" && (key == "D:principal-URL" ||
+        (key == "C:calendar-home-set" && req.access != "contacts") ||
+        (key == "A:addressbook-home-set" && req.access != "calendar")) {
+        value = "<D:href>/vulti/</D:href>"
+    } else if key == "C:supported-calendar-component-set" && item.kind == "calendar" {
+        value = "<C:comp name=\"VEVENT\"/>"
+    } else if key == "D:supported-report-set" && (item.kind == "contacts" || item.kind == "calendar") {
+        let name = if item.kind == "contacts" { "A:addressbook" } else { "C:calendar" }
+        for suffix in ["query", "multiget"] {
+            value.push("<D:supported-report><D:report><$name-$suffix/></D:report></D:supported-report>")
+        }
+        value.push("<D:supported-report><D:report><D:sync-collection/></D:report></D:supported-report>")
+    } else if key == "D:sync-token" && item.token != "" {
+        value = item.token.clone()
+    } else if key == "D:getetag" && item.body != "" {
+        value = item.etag.clone()
+    } else if key == "D:getcontenttype" && item.body != "" {
+        value = item.mime.clone()
+    } else if key == "D:getcontentlength" && item.body != "" {
+        value = "${item.body.len()}"
+    } else { return "" }
+    "<$key>$value</$key>"
+}
+
+priv fn multistatus_row(item: Item, props: Selection, req: Request) -> str {
+    let selected: Vec<str> = if props.mode == "D:prop" { props.names.clone() } else {
+        ["D:resourcetype", "D:displayname", "D:current-user-principal", "D:owner",
+         "D:current-user-privilege-set", "D:principal-URL", "C:calendar-home-set",
+         "A:addressbook-home-set", "C:supported-calendar-component-set",
+         "D:getetag", "D:getcontenttype", "D:getcontentlength", "D:sync-token"]
+    }
+    let found = ""
+    let missing = ""
+    for key in selected {
+        let value = if props.operation != "D:propfind" && ((key == "A:address-data" && item.kind == "card") ||
+                (key == "C:calendar-data" && item.kind == "event")) {
+            "<$key>${escape_xml(item.body)}</$key>"
+        } else { property(item, key, req) }
+        if value == "" {
+            if props.mode == "D:prop" { missing.push(property_name(key)) }
+        } else if props.mode == "D:propname" {
+            found.push(property_name(key))
+        } else {
+            found.push(value)
+        }
+    }
+    let row = "<D:response><D:href>${item.href}</D:href>"
+    if found != "" || missing == "" {
+        row.push("<D:propstat><D:prop>$found</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat>")
+    }
+    if missing != "" {
+        row.push("<D:propstat><D:prop>$missing</D:prop><D:status>HTTP/1.1 404 Not Found</D:status></D:propstat>")
+    }
+    row.push("</D:response>")
+    row
+}
+
+// A multiget href must name one direct child of the requested collection.
+// Accept only plain ASCII basenames to avoid ambiguous decoding and traversal.
+fn child_path(parent: str, href: str) -> bool {
+    if !href.starts_with(parent) || href.len() <= parent.len() || href.len() > parent.len() + 255 { return false }
+    let name = href[parent.len()..href.len()].clone()
+    if name.starts_with(".") { return false }
+    for c in std.bytes.of_str(name) {
+        if !(std.text.is_ascii_alnum(c) || c == '.' || c == '_' || c == '-') { return false }
+    }
+    true
+}
+
+priv fn multistatus(req: Request, body: str, store: Store, target: Item) -> str {
+    if req.depth != "0" && req.depth != "1" { return error_reply("403 Forbidden") }
+    let props = properties(body)
+    if props.mode == "" { return error_reply("400 Bad Request") }
+    if req.method == "REPORT" {
+        let expected = if target.kind == "calendar" { "C:calendar-" } else { "A:addressbook-" }
+        if props.operation != "D:sync-collection" && !props.operation.starts_with(expected) { return error_reply("403 Forbidden") }
+        for href in props.hrefs {
+            if !child_path(req.path, href) { return error_reply("403 Forbidden") }
+        }
+    } else if props.operation != "D:propfind" { return error_reply("400 Bad Request") }
+    let xml = r#"<?xml version="1.0" encoding="UTF-8"?><D:multistatus xmlns:D="DAV:" xmlns:A="urn:ietf:params:xml:ns:carddav" xmlns:C="urn:ietf:params:xml:ns:caldav">"#
+    if props.operation == "D:sync-collection" {
+        let .Some(since) = sync_since(store, target, props.token) else {
+            return response("403 Forbidden", "Content-Type: application/xml; charset=utf-8\r\n",
+                r#"<D:error xmlns:D="DAV:"><D:valid-sync-token/></D:error>"#, false)
+        }
+        for item in store.items {
+            if item.parent != req.path { continue }
+            if since == 0 || changed(store, item.href, since, item.etag) {
+                xml.push(multistatus_row(item, props, req))
+            }
+        }
+        if since != 0 {
+            for href in removed(store, req.path, since) {
+                xml.push("<D:response><D:href>$href</D:href><D:status>HTTP/1.1 404 Not Found</D:status></D:response>")
+            }
+        }
+        xml.push("<D:sync-token>${target.token}</D:sync-token>")
+    } else if props.operation.ends_with("-multiget") {
+        for href in props.hrefs {
+            let found = for item in store.items {
+                if item.parent == req.path && item.href == href {
+                    xml.push(multistatus_row(item, props, req))
+                    break true
+                }
+            } else { false }
+            if !found {
+                xml.push("<D:response><D:href>${escape_xml(href)}</D:href><D:status>HTTP/1.1 404 Not Found</D:status></D:response>")
+            }
+        }
+    } else {
+        for item in store.items {
+            if !permitted(req.access, item.href) { continue }
+            if props.ranged && !overlaps(props.window, item.window) { continue }
+            if (req.method == "PROPFIND" && item.href == req.path) ||
+                ((req.depth == "1" || req.method == "REPORT") && item.parent == req.path) {
+                xml.push(multistatus_row(item, props, req))
+            }
+        }
+    }
+    xml.push("</D:multistatus>")
+    response("207 Multi-Status", "Content-Type: application/xml; charset=utf-8\r\n", xml, false)
+}
+
+fn dispatch(mut store: Store, req: Request, body: str) -> str {
+    if req.access == "" {
+        return response("401 Unauthorized", "WWW-Authenticate: Basic realm=\"VultiMail fixture\"\r\n", "", false)
+    }
+    if !permitted(req.access, req.path) { return error_reply("403 Forbidden") }
+    if req.method == "PUT" || req.method == "DELETE" { return write_resource(mut store, req, body) }
+    if req.method != "OPTIONS" && req.method != "PROPFIND" && req.method != "REPORT" && req.method != "GET" && req.method != "HEAD" {
+        return error_reply("403 Forbidden")
+    }
+    if req.path == "/.well-known/carddav" || req.path == "/.well-known/caldav" {
+        return response("308 Permanent Redirect", "Location: /\r\n", "", false)
+    }
+    for item in store.items {
+        if item.href != req.path { continue }
+        if req.method == "OPTIONS" {
+            let writes = if req.writable && item.kind != "root" && item.kind != "principal" { ", PUT, DELETE" } else { "" }
+            return response("200 OK", "Allow: OPTIONS, PROPFIND, REPORT, GET, HEAD$writes\r\nDAV: 1, sync-collection\r\n", "", false)
+        }
+        if req.method == "REPORT" && item.kind != "calendar" && item.kind != "contacts" {
+            return error_reply("403 Forbidden")
+        }
+        if req.method == "PROPFIND" || req.method == "REPORT" { return multistatus(req, body, store, item) }
+        if item.body == "" { return error_reply("403 Forbidden") }
+        if req.matching != "" && req.matching != "*" && req.matching != item.etag {
+            return error_reply("412 Precondition Failed")
+        }
+        let etag = "ETag: ${item.etag}\r\n"
+        if req.etag == "*" || req.etag == item.etag { return response("304 Not Modified", etag, "", true) }
+        return response("200 OK", "${etag}Content-Type: ${item.mime}\r\n", item.body, req.method == "HEAD")
+    }
+    error_reply("404 Not Found")
+}
+
+test "contacts-only and calendar-only scopes never disclose sibling collections" {
+    for grant in ["contacts", "calendar"] {
+        let req = Request { method: "PROPFIND", path: "/vulti/", depth: "1", access: grant.clone() }
+        let store = initial_store(1)
+        let xml = dispatch(mut store, req, "")
+        assert xml.contains("/vulti/contacts/") == (grant == "contacts")
+        assert xml.contains("/vulti/default/") == (grant == "calendar")
+    }
+}
+
+test "generated multiget paths must stay within one collection" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let id = t.pick(1000000)
+    let collection = if t.pick(2) == 0 { "/vulti/contacts/" } else { "/vulti/default/" }
+    let leaf = "fixture-$id.ics"
+    assert child_path(collection, "$collection$leaf")
+    for part in ["../", "%2e%2e/", "%2f", "/", "child/", "..\\", "x?", "x#", "x;"] {
+        assert !child_path(collection, "$collection$part$leaf")
+    }
+    assert !child_path(collection, "/other/$leaf")
+    assert !child_path(collection, "$collection${std.text.repeat("a", 256)}")
+}

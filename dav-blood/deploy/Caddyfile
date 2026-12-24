@@ -1,0 +1,24 @@
+# Isolated staging site. Use a dedicated Caddy instance with disposable
+# local certificates. No access logs or request tracing.
+{
+    auto_https disable_redirects
+    skip_install_trust
+}
+
+https://dav.example.invalid:18443 {
+    bind 127.0.0.1
+    tls internal
+    @read method GET HEAD OPTIONS PROPFIND REPORT
+    handle @read {
+        reverse_proxy 127.0.0.1:15232 {
+            transport http {
+                dial_timeout 2s
+                response_header_timeout 35s
+                keepalive off
+            }
+        }
+    }
+    handle {
+        respond 403
+    }
+}

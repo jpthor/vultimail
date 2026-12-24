@@ -1,0 +1,157 @@
+namespace davpilot
+
+// One resource and one client. Every successful mutation invalidates the
+// observed tag, including delete followed by recreation at the same href.
+@derive(Copy, Eq, Hash)
+struct Client {
+    writable: bool = false,
+    exists: bool = false,
+    current: bool = false,
+    violation: bool = false,
+}
+
+@derive(Copy)
+enum Action { Grant, Revoke, Observe, Create, Update, Delete, BlindDelete }
+@derive(Copy)
+struct GuardModel { ignore_tag: bool = false }
+
+impl verify.Model<Client, Action> for GuardModel {
+    fn init(_m: Self, mut out: Vec<Client>) { out.push(Client {}) }
+    fn actions(_m: Self, _s: Client, mut out: Vec<Action>) {
+        out.push(.Grant)
+        out.push(.Revoke)
+        out.push(.Observe)
+        out.push(.Create)
+        out.push(.Update)
+        out.push(.Delete)
+        out.push(.BlindDelete)
+    }
+    fn step(m: Self, s: Client, action: Action) -> Option<Client> {
+        let n = s
+        if action is .Grant { n.writable = true; return .Some(n) }
+        if action is .Revoke { n.writable = false; return .Some(n) }
+        if action is .Observe { n.current = n.exists; return .Some(n) }
+        let creating = action is .Create
+        let deleting = action is .Delete || action is .BlindDelete
+        let old = if s.exists { "\"tag\"" } else { "" }
+        let matching = if creating || action is .BlindDelete { "" }
+            else if s.current || m.ignore_tag { "\"tag\"" } else { "\"stale\"" }
+        let excluding = if creating { "*" } else { "" }
+        let allowed = precondition(Intent { writable: s.writable, deleting }, old, matching, excluding) == ""
+        let expected = s.writable && ((creating && !s.exists) ||
+            ((action is .Delete || action is .Update) && s.current && s.exists))
+        n.violation = allowed != expected
+        if allowed {
+            n.exists = !deleting
+            n.current = false
+        }
+        .Some(n)
+    }
+    fn check(_m: Self, s: Client, mut broken: Vec<verify.FailureId>) {
+        if s.violation || (!s.exists && s.current) {
+            broken.push(verify.FailureId.invariant("write", .Custom("stale, blind or ungranted write")))
+        }
+    }
+}
+
+test "all write guard transitions respect revocation and stale tags" {
+    let spec = verify.spec<GuardModel, Client, Action>(GuardModel {})
+    let graph = spec.explore(verify.ExploreOptions {})
+    assert graph.is_exhausted()
+    assert graph.states_len() == 6
+    assert graph.generated_edges() == 42
+}
+
+test "negative control detects an update with a stale tag" {
+    let mutant = verify.spec<GuardModel, Client, Action>(GuardModel { ignore_tag: true })
+    let result = mutant.try_explore(verify.ExploreOptions {})
+    assert result.verdict is .Violated { .. }
+}
+
+test "a stale contact tag never revives after delete and recreate" (seed: u64) {
+    let tape = std.tape.fresh(seed)
+    let store = initial_store(tape.pick(1000000))
+    let id = tape.pick(10000000)
+    let path = "/vulti/contacts/new-$id.vcf"
+    let raw = "BEGIN:VCARD\r\nVERSION:4.0\r\nUID:new-$id\r\nFN:X\r\nEND:VCARD\r\n"
+    let req = Request { method: "PUT", path: path.clone(), writable: true, access: "contacts", etag: "*" }
+    assert dispatch(mut store, req, raw).starts_with("HTTP/1.1 201 ")
+    let last = store.items.len() - 1
+    let stale = store.items[last].etag.clone()
+    let del = Request { method: "DELETE", path: path.clone(), writable: true, access: "contacts", matching: stale.clone() }
+    assert dispatch(mut store, del, "").starts_with("HTTP/1.1 204 ")
+    assert dispatch(mut store, req, raw).starts_with("HTTP/1.1 201 ")
+    assert dispatch(mut store, del, "").starts_with("HTTP/1.1 412 ")
+    assert store.items[last].etag != stale && store.items[last].body == raw
+}
+
+// Exercise the same decision used between HTTP parsing and owner IPC.
+@derive(Copy, Eq, Hash)
+struct Reader {
+    granted: bool = false,
+    matches: bool = false,
+    pinned: bool = true,
+    allowed_path: bool = false,
+    write: bool = false,
+}
+
+@derive(Copy)
+enum Switch { Enrollment, Credential, Owner, Collection, Method }
+@derive(Copy)
+struct ReadModel {}
+impl verify.Model<Reader, Switch> for ReadModel {
+    fn init(_m: Self, mut out: Vec<Reader>) { out.push(Reader {}) }
+    fn actions(_m: Self, _s: Reader, mut out: Vec<Switch>) {
+        out.push(.Enrollment)
+        out.push(.Credential)
+        out.push(.Owner)
+        out.push(.Collection)
+        out.push(.Method)
+    }
+    fn step(_m: Self, s: Reader, action: Switch) -> Option<Reader> {
+        let next = s
+        match action {
+            .Enrollment => { next.granted = !s.granted }
+            .Credential => { next.matches = !s.matches }
+            .Owner => { next.pinned = !s.pinned }
+            .Collection => { next.allowed_path = !s.allowed_path }
+            .Method => { next.write = !s.write }
+        }
+        .Some(next)
+    }
+    fn check(_m: Self, s: Reader, mut failures: Vec<verify.FailureId>) {
+        let known = "Basic ${std.text.repeat("a", 68)}"
+        let devices: Vec<Device> = []
+        if s.granted { devices.push(Device { authorization_sha256: digest(known), scope: "contacts" }) }
+        let scope = authorized(devices, if s.matches { known } else { "Basic ${std.text.repeat("b", 68)}" })
+        let path = if s.allowed_path { "/vulti/contacts/" } else { "/vulti/default/" }
+        let method = if s.write { "PUT" } else { "GET" }
+        let expected = s.granted && s.matches && s.pinned && s.allowed_path && !s.write
+        if can_read(scope, path, method, s.pinned) != expected {
+            failures.push(verify.FailureId.invariant("device", .Custom("ungranted owner access")))
+        }
+    }
+}
+
+test "configured reads require current device, owner pin, collection and read method" {
+    let graph = verify.spec<ReadModel, Reader, Switch>(ReadModel {}).explore(verify.ExploreOptions {})
+    assert graph.is_exhausted()
+    assert graph.states_len() == 32
+    assert graph.generated_edges() == 160
+}
+
+test "configured refresh keeps only hashed href and tag with bounded deltas" {
+    let index = empty_store(123)
+    let current = initial_store(123)
+    let parent = "/vulti/contacts/"
+    commit_index(mut index, mut current, parent)
+    let i = find_index(index.items, "/vulti/contacts/c1.vcf")
+    assert i < index.items.len() && index.items[i].body == "" && index.items[i].title == "" && index.items[i].uid == ""
+    let token = current.items[2].token.clone()
+    commit_index(mut index, mut current, parent)
+    assert current.items[2].token == token
+    let empty = empty_store(123)
+    commit_index(mut index, mut empty, parent)
+    let .Some(since) = sync_since(empty, empty.items[2], token) else { assert false; return }
+    assert removed(empty, parent, since).len() == 1
+}

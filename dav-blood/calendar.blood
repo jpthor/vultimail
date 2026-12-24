@@ -1,0 +1,40 @@
+namespace davpilot
+
+// YYYYMMDDThhmmssZ timestamps sort chronologically once validated. Check
+// the ASCII shape before slicing so invalid UTF-8 boundaries cannot trap.
+fn utc_stamp(value: str) -> bool {
+    if value.len() != 16 || value.byte(8) != 'T' || value.byte(15) != 'Z' { return false }
+    for i in 0u64..16 {
+        if i == 8 || i == 15 { continue }
+        if value.byte(i) < '0' || value.byte(i) > '9' { return false }
+    }
+    let date = "${value[0..4]}-${value[4..6]}-${value[6..8]}"
+    let _ = std.time.parse_date(date) ?? return false
+    value[9..11] < "24" && value[11..13] < "60" && value[13..15] < "60"
+}
+
+struct Window {
+    start: str = "",
+    end: str = "",
+}
+
+fn overlaps(range: Window, event: Window) -> bool {
+    if range.end != "" && event.start >= range.end { return false }
+    if range.start == "" { return true }
+    if event.end == "" { return event.start >= range.start }
+    event.end > range.start
+}
+
+test "calendar filters use half-open UTC windows" {
+    assert utc_stamp("20240229T120000Z")
+    for bad in ["20250229T120000Z", "20240229T240000Z", "20240229T120060Z", "20240229T126000Z", "20240229T12000é"] {
+        assert !utc_stamp(bad)
+    }
+    let start = "20240229T100000Z"
+    let end = "20240229T110000Z"
+    let span = Window { start: start.clone(), end: end.clone() }
+    assert overlaps(span, span)
+    assert overlaps(span, Window { start: move start })
+    assert !overlaps(span, Window { start: move end })
+    assert !overlaps(Window { start: span.end.clone() }, span)
+}

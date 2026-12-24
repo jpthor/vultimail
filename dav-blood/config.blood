@@ -1,0 +1,98 @@
+namespace davpilot
+
+// A trusted launcher points to a private directory. Open the final components
+// without following links and inspect the descriptors actually used to read.
+fn private_config(dir: str) -> str needs { std.os.Libc } fails { std.os.Errno } {
+    if !dir.starts_with("/") || dir.ends_with("/") { return "" }
+    let .Some(uid) = std.os.current_euid() else { return "" }
+    let flags = std.os.O_RDONLY | std.os.O_CLOEXEC | std.os.o_nofollow() | std.os.O_NONBLOCK
+    let base = std.os.open(dir, flags | std.os.o_directory(), 0)?
+    defer std.os.close(move base)?
+    let owner = base.fstat()?
+    if std.sys.stat_uid(owner) != uid || std.sys.stat_mode(owner) != 0o040700 { return "" }
+    let fd = std.os.openat(base, "config.json", flags, 0)?
+    defer std.os.close(move fd)?
+    let st = fd.fstat()?
+    let mode = std.sys.stat_mode(st)
+    if std.sys.stat_uid(st) != uid || (mode != 0o100600 && mode != 0o100400) ||
+        std.sys.stat_nlink(st) != 1 || std.sys.stat_size(st) <= 0 || std.sys.stat_size(st) > 65536 { return "" }
+    let buf = std.bytes.Bytes.new()
+    while buf.len() <= 65536 {
+        if buf.read_from_fd_upto(fd, 65537 - buf.len())? == 0 { break }
+    }
+    if buf.len() != std.sys.stat_size(st).to_u64() { return "" }
+    buf.to_str() ?? ""
+}
+
+@derive(std.Json)
+struct Device { authorization_sha256: str, scope: str }
+@derive(std.Json)
+struct Config {
+    socket: str,
+    uid: u32,
+    token: str,
+    account_identity: str,
+    calendar_identity: str,
+    address: str,
+    start: str,
+    end: str,
+    devices: Vec<Device>,
+}
+
+fn digest(data: str) -> str { std.enc.hex_32(std.crypto.sha256(data)) }
+
+priv fn unique_keys(node: std.json.DocNode, count: u64) -> bool {
+    if !node.is_object() || node.len() != count { return false }
+    let names = Set.new<str>()
+    let fields = node.fields()
+    while fields.next(node) is .Some(pair) {
+        if !names.insert(pair.key_str()) { return false }
+    }
+    true
+}
+
+priv fn seconds(stamp: str) -> Option<i64> {
+    if !utc_stamp(stamp) { return .None }
+    let text = "${stamp[0..4]}-${stamp[4..6]}-${stamp[6..11]}:${stamp[11..13]}:${stamp[13..16]}"
+    let ts = std.time.parse_rfc3339(text) ?? return .None
+    .Some(ts.ns / 1000000000)
+}
+
+fn parse_config(raw: str) -> Option<Config> {
+    let doc = std.json.Doc.parse(raw) ?? return .None
+    if doc.is_empty() || !unique_keys(doc.root(), 9) { return .None }
+    let .Some(devices) = doc.root().get("devices") else { return .None }
+    if !devices.is_array() || devices.len() > 128 { return .None }
+    let it = devices.elems()
+    while it.next(devices) is .Some(entry) { if !unique_keys(entry, 2) { return .None } }
+    let cfg = std.json.decode<Config>(raw) ?? return .None
+    if cfg.uid == 0 || cfg.uid == 4294967295 || cfg.token.len() != 64 || !cfg.socket.starts_with("/") ||
+        cfg.socket.len() > 100 || cfg.socket.contains("\x00") || !pin(cfg.account_identity) ||
+        !pin(cfg.calendar_identity) || cfg.account_identity == cfg.calendar_identity ||
+        !cfg.address.contains("@") || cfg.address.len() > 254 || cfg.start >= cfg.end { return .None }
+    let .Some(start) = seconds(cfg.start) else { return .None }
+    let .Some(end) = seconds(cfg.end) else { return .None }
+    if end <= start || end - start > 2678400 { return .None }
+    let names = Set.new<str>()
+    for d in cfg.devices {
+        if !pin(d.authorization_sha256) || !names.insert(d.authorization_sha256.clone()) ||
+            (d.scope != "contacts" && d.scope != "calendar" && d.scope != "all") { return .None }
+    }
+    .Some(move cfg)
+}
+
+fn binding(cfg: Config) -> str {
+    let bytes: Vec<str> = [cfg.socket.clone(), "${cfg.uid}", cfg.token.clone(), cfg.account_identity.clone(),
+        cfg.calendar_identity.clone(), cfg.address.clone(), cfg.start.clone(), cfg.end.clone()]
+    digest(std.json.encode(bytes))
+}
+
+fn authorized(devices: Vec<Device>, header: str) -> str {
+    if !header.starts_with("Basic ") || header.len() < 62 || header.len() > 512 { return "" }
+    let hash = digest(header)
+    let scope = ""
+    for d in devices {
+        if std.crypto.ct_eq(hash, d.authorization_sha256) { scope = d.scope.clone() }
+    }
+    scope
+}

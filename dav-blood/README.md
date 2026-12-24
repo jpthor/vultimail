@@ -1,0 +1,191 @@
+# Blood DAV candidate
+
+The native server runs without Python on IPv4 loopback. Its two launch modes
+are mutually exclusive. Configured mode reads records through an authenticated
+owner socket. Synthetic mode serves in-memory fixtures. Only synthetic records
+have been tested. The installed gateway still uses Python, Radicale, Waitress
+and the MCP bridge.
+
+## Build and run the synthetic mode
+
+With Blood 0.0.22 on PATH, from the repository root run
+
+```sh
+(cd dav-blood && blood check && blood test --release && blood test --asan && blood test --seeds 2000 && blood build --release -o davpilot)
+VULTIDAV_SYNTHETIC=1 dav-blood/davpilot
+```
+
+The first stdout line is the chosen TCP port. Connect to 127.0.0.1 over HTTP.
+Basic authentication uses the public username `vulti` and a public fixture
+password from this table. Never use real credentials or personal data.
+The principal is `/vulti/`. Stop with Ctrl-C. The server also exits after
+1,024 connections and discards its in-memory store.
+
+| Collection | Read fixture | Writable fixture |
+| --- | --- | --- |
+| /vulti/contacts/ | fixture-contacts | fixture-write-contacts |
+| /vulti/default/ | fixture-calendar | fixture-write-calendar |
+| Both | fixture-all | fixture-write |
+
+## Synthetic owner snapshot
+
+The optional startup snapshot reads the same synthetic records from the
+Blood owner socket. Set `VULTIDAV_OWNER_FIXTURE_DIR` on the DAV process to
+the fixture owner's `VULTIMAIL_OWNER_FIXTURE_DIR`. Use a fresh
+`/tmp/vultidav-XXXXXX` directory with mode 0700. The owner must run in
+`VULTIMAIL_OWNER_FIXTURE_SCOPE=full` mode. The server checks directory
+and socket type, owner UID, permissions and Unix peer identity. It verifies
+the fixed account and calendar pins, resolves the two opaque resource handles
+through the fixture protocol and checks each body and digest against the
+known synthetic records. Any discrepancy aborts startup before listening.
+All scopes are read-only in this mode. No HTTP input reaches the socket.
+
+## Configured read-only gateway
+
+A private launcher sets `VULTIDAV_CONFIG_DIR` to an absolute directory
+owned by the DAV process user with mode 0700. Keep all parent directories
+trusted. The server opens `config.json` relative to that directory, rejects
+symlinks and checks that the file is regular, owner-only (0400 or 0600), has
+one link and contains at most 64 KiB. No secrets belong on command lines.
+The directory and file must be supplied by the owner. The gateway neither
+performs login nor opens account session files. It runs until stopped and
+announces its loopback port on stdout. A supervised TLS endpoint with
+authentication rate limits is needed before allowing outside clients.
+
+The configuration has exactly these nine fields.
+
+| JSON field | Owner-supplied value |
+| --- | --- |
+| `socket` | Absolute path to the trusted owner socket |
+| `uid` | Nonzero numeric UID expected from the Unix peer |
+| `token` | 64-character private owner IPC token |
+| `address` | Account address for contact account checks |
+| `account_identity` | Pinned account fingerprint, 64 lowercase hexadecimal digits |
+| `calendar_identity` | Pinned default calendar fingerprint in the same format |
+| `start`, `end` | Increasing UTC timestamps in YYYYMMDDThhmmssZ form within the owner's supported calendar window, at most 31 days |
+| `devices` | Up to 128 unique records containing `authorization_sha256` and `scope` |
+
+Each device entry holds the lowercase hexadecimal SHA-256 of the exact
+HTTP Authorization value, including the `Basic ` prefix. Use a unique
+high-entropy device secret (32 random bytes encoded as base64url or longer).
+No public fixture credentials are accepted in this mode. Valid scopes are
+`contacts`, `calendar` and `all`. Atomically replace the file to update or
+revoke devices. An empty list disables all access. Changing owner or window
+settings requires a restart. See the synthetic configuration in
+[the HTTP tests](../tests/test_dav_blood.py) for a complete example.
+
+Each authorized collection request refreshes only its own collection.
+The gateway checks the peer UID before sending a token, validates owner
+pins before and after reading and checks the device configuration again
+before returning records. It bounds the complete scan to 30 seconds, 128
+records and 1 MiB of bodies per collection. Unsupported or incomplete scans
+fail with 503. Failed scans never serve old data. Device-visible names
+derive from UID hashes. Sync keeps hashed names and representation tags in
+memory with 32 recent changes per collection. Bodies are request-local.
+Restarting requires a fresh sync. Configured mode denies all writes.
+
+## Optional Linux staging templates
+
+Configured mode accepts `VULTIDAV_PORT` as an optional nonzero decimal TCP
+port from 1 through 65535. Omit it for a kernel-assigned port. Whitespace,
+leading zeros, signs, hostnames and out-of-range numbers stop startup.
+Binding is always limited to 127.0.0.1. An occupied port fails startup.
+Synthetic mode rejects this variable.
+
+The [systemd user service](deploy/vultimail-dav-blood.service) expects a
+staged binary at `~/.local/libexec/vultimail-dav-blood` and the private
+configuration directory `~/.config/vultimail-dav-blood`. It uses loopback
+port 15232. Have the account owner supervise the matching authenticated
+owner service separately. The gateway requires its socket for collection
+requests. The unit does not perform login or set up accounts.
+
+The optional [Caddy staging site](deploy/Caddyfile) listens only on
+127.0.0.1 port 18443 for `dav.example.invalid`. It uses an internal TLS
+certificate, disables automatic trust installation, and proxies only read
+methods to port 15232. The file is a standalone example with global
+settings. Validate it in an isolated Caddy instance. Both the owner token
+and device secrets must stay out of proxy configuration. Protect proxy
+logs and omit access logging, request dumps, caching and tracing.
+
+These examples are separate from the installer. They do not supply
+public DNS, public certificates, device provisioning, abuse controls or
+remote writes. The underlying HTTP hop is plaintext on loopback. Do not
+expose a configured gateway on an untrusted host or to outside clients.
+
+## Offline comparison
+
+The optional Python harness uses dependencies from requirements-dav.txt.
+After building both servers with the command above and `proton/native.sh`,
+run
+
+```sh
+VULTIMAIL_OWNER_BIN="$PWD/proton/build/vultimail-owner" \
+VULTIDAV_BLOOD_BIN="$PWD/dav-blood/davpilot" \
+  .venv/bin/python -m unittest discover -s tests -p test_dav_blood.py -v
+```
+
+The 23 tests include a private Unix socket between both Blood processes
+and comparisons with Radicale through an in-memory database and mock MCP
+calls. Optional comparisons skip when their dependencies are missing.
+The Blood verification model covers all six combinations of client grant,
+resource existence and current tag reachable through 42 transitions. A
+negative control must detect a stale update. Another model covers all 32
+combinations of device grant, presented credential, account binding, scope
+and request method through 160 transitions. Two generated tests exercise
+multiget path isolation and stale deletes after resource recreation.
+
+## Before and after
+
+| Path | Installed Python gateway | Native Blood candidate |
+| --- | --- | --- |
+| HTTP | Waitress and Radicale | Loopback TCP, one request per connection |
+| Identity | Enrolled devices and per-device grants | Reloadable device grants or six synthetic scopes |
+| Discovery | DAV principal and collections | OPTIONS, redirects, PROPFIND at depth 0 and 1 |
+| Read | Proton-backed records | GET, HEAD and conditional GET via authenticated owner or synthetic store |
+| Reports | Calendar and address book reports | Scoped queries, UTC event ranges and multiget for both collections |
+| Sync | Snapshot history | Per-collection tokens and a journal of the last 32 revisions |
+| Writes | Reviewed remote updates and optional deletion | Memory-only PUT and DELETE with UID and ETag guards |
+
+In the writable synthetic store only, create a new href with `If-None-Match: *`. Replace or delete using the exact
+strong `If-Match` tag. Changing a UID, duplicating a UID within a collection
+or sending a stale tag fails. GET preserves original resource bytes. An
+empty sync token returns all resources. A subsequent level-1 sync returns
+changes since that token, including 404 rows for deleted resources.
+Old, foreign or invalid tokens require an initial sync.
+
+## Limits
+
+The server handles requests serially with five-second HTTP read and write deadlines, a
+16 KiB header limit and a 64 KiB body limit. The synthetic store accepts up to
+128 resources across both collections and 1 MiB per collection. The
+parser accepts a subset of HTTP, XML, vCard and iCalendar. It rejects
+chunked requests, DTDs, XML entities, scheduling and nested calendar
+components. Calendar writes require one nonrecurring UTC event. REPORT
+supports explicit property lists, unfiltered address book queries,
+calendar queries for the full calendar or VEVENT with an optional UTC
+range, and up to 64 direct-child multiget hrefs. Unsupported predicates
+and cross-collection hrefs fail. OPTIONS omits full calendar-access
+and addressbook capability claims.
+
+Production work remains for device provisioning, TLS, concurrency,
+throttling, durable sync indexes, remote write-through, full DAV semantics,
+time zones, recurrence, broader filtering and phone interoperability. Live
+account validation is outstanding. Keep the server on loopback and out of
+production packaging until these gaps are addressed.
+
+## Authenticated backend regression suite
+
+With a separately built `vultimail-auth-mock` binary, the following command
+exercises the configured gateway with a mock-linked account service. The
+test generates synthetic inputs in a temporary directory. The real transport
+must never be used for this comparison.
+
+```sh
+VULTIMAIL_AUTH_MOCK_BIN="$PWD/proton/build/vultimail-auth-mock" \
+VULTIDAV_BLOOD_BIN="$PWD/dav-blood/davpilot" \
+  .venv/bin/python -m unittest discover -s tests -p test_authenticated_dav.py -v
+```
+
+These tests cover a refreshed account, contact and event discovery,
+identity mismatch, remote updates and removal, and invalidation after
+failed credential refresh. They do not validate real Proton connectivity.

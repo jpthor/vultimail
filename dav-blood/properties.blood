@@ -1,0 +1,211 @@
+namespace davpilot
+
+// A deliberately small XML grammar for PROPFIND and REPORT. It accepts a document
+// declaration, namespaced elements and namespace declarations. Only href, sync and component selectors are supported. Other
+// attributes, mixed content, DTDs, entity references and nested values fail.
+priv fn xml_name(s: str) -> bool {
+    if s.len() == 0 || s.len() > 128 { return false }
+    let index = 0u64
+    for b in std.bytes.of_str(s) {
+        if !std.text.is_ascii_alpha(b) && b != '_' &&
+            (index == 0 || !(b == '-' || b == '.' || (b >= 48 && b <= 57))) { return false }
+        index += 1
+    }
+    true
+}
+
+struct Selection {
+    operation: str = "",
+    mode: str = "",
+    hrefs: Vec<str> = [],
+    filter: bool = false,
+    whole: bool = false,
+    events: bool = false,
+    names: Vec<str> = [],
+    token: str = "",
+    has_token: bool = false,
+    has_level: bool = false,
+    level: str = "",
+    ranged: bool = false,
+    window: Window = Window {},
+}
+
+priv fn qualified(name: str, ns: Map<str, str>) -> str {
+    let parts = name.split(":")
+    if parts.len() > 2 { return "" }
+    let prefix = if parts.len() == 2 { parts[0].clone() } else { "" }
+    if parts.len() == 2 && !xml_name(prefix) { return "" }
+    let local = parts[parts.len() - 1]
+    if !xml_name(local) { return "" }
+    let uri = ns.get(prefix) ?? ""
+    if uri == "" { return "" }
+    match uri {
+        "DAV:" => "D:$local",
+        "urn:ietf:params:xml:ns:caldav" => "C:$local",
+        "urn:ietf:params:xml:ns:carddav" => "A:$local",
+        _ => "$uri|$local",
+    }
+}
+
+// Namespace URIs may be echoed only in an escaped xmlns attribute.
+priv fn namespace_attr(mut ns: Map<str, str>, attr: str) -> bool {
+    let parts = std.text.splitn(attr, "=", 2)
+    if parts.len() != 2 || parts[1].len() < 3 || parts[1].len() > 256 { return false }
+    let prefix = if parts[0] == "xmlns" { "" }
+        else if parts[0].starts_with("xmlns:") { parts[0][6..parts[0].len()].clone() }
+        else { return false }
+    if parts[0] != "xmlns" && !xml_name(prefix) { return false }
+    let end = parts[1].len() - 1
+    let q = parts[1].byte(0)
+    if (q != 34 && q != 39) || parts[1].byte(end) != q { return false }
+    let uri = parts[1][1..end].clone()
+    if uri.contains("|") || uri.contains("\"") || uri.contains("'") { return false }
+    ns.insert(move prefix, move uri)
+    true
+}
+
+struct Element {
+    raw: str,
+    name: str,
+    ns: Map<str, str>,
+}
+
+priv fn accept_element(mut result: Selection, depth: u64, parent: str, name: str, component: str) -> bool {
+    if component != "" && (name != "C:comp-filter" || parent == "D:prop") { return false }
+    if depth == 0 {
+        let roots: Vec<str> = ["D:propfind", "D:sync-collection", "C:calendar-query", "C:calendar-multiget",
+            "A:addressbook-query", "A:addressbook-multiget"]
+        if !roots.contains(name) { return false }
+        result.operation = name.clone()
+        return true
+    }
+    if depth == 1 {
+        if name == "D:prop" || name == "D:allprop" || name == "D:propname" {
+            if result.mode != "" { return false }
+            result.mode = name.clone()
+            return true
+        }
+        if result.operation == "D:sync-collection" {
+            if name == "D:sync-token" && !result.has_token {
+                result.has_token = true
+                return true
+            }
+            if name == "D:sync-level" && !result.has_level {
+                result.has_level = true
+                return true
+            }
+            return false
+        }
+        if name == "D:href" { return result.operation.ends_with("-multiget") }
+        if !result.filter && ((name == "A:filter" && result.operation == "A:addressbook-query")
+            || (name == "C:filter" && result.operation == "C:calendar-query")) {
+            result.filter = true
+            return true
+        }
+        return false
+    }
+    if depth == 2 && parent == "D:prop" {
+        if result.names.contains(name) || result.names.len() >= 64 { return false }
+        result.names.push(name.clone())
+        return true
+    }
+    // Unsupported predicates must never widen a query.
+    if name == "C:comp-filter" && depth == 2 && parent == "C:filter" &&
+        component == "VCALENDAR" && !result.whole {
+        result.whole = true
+        return true
+    }
+    if name == "C:comp-filter" && depth == 3 && parent == "C:comp-filter" &&
+        component == "VEVENT" && !result.events {
+        result.events = true
+        return true
+    }
+    false
+}
+
+fn properties(raw: str) -> Selection {
+    if raw.trim() == "" { return Selection { operation: "D:propfind", mode: "D:allprop" } }
+    if raw.contains("&") || raw.contains("<!") { return Selection {} }
+    let text = raw.replace("\r", " ").replace("\n", " ").replace("\t", " ").trim()
+    let stack: Vec<Element> = []
+    let result = Selection {}
+    let done = false
+    let start = 0u64
+    while start < text.len() {
+        let left = text.find_from("<", start) ?? text.len()
+        if left == text.len() || done { return Selection {} }
+        let value = text[start..left].trim()
+        let end = text.find_from(">", left) ?? text.len()
+        if end == text.len() { return Selection {} }
+        let tag = text[left + 1..end].trim()
+        start = end + 1
+        if left == 0 && tag.starts_with("?xml ") && tag.ends_with("?") { continue }
+        if tag.starts_with("/") {
+            let open = stack.pop() ?? Element { raw: "", name: "", ns: Map.new<str, str>() }
+            if open.raw == "" || tag != "/${open.raw}" { return Selection {} }
+            if open.name == "D:href" && stack.len() == 1 {
+                if value == "" || result.hrefs.len() >= 64 { return Selection {} }
+                result.hrefs.push(value.clone())
+            } else if open.name == "D:sync-token" && stack.len() == 1 {
+                result.token = value.clone()
+            } else if open.name == "D:sync-level" && stack.len() == 1 {
+                result.level = value.clone()
+            } else if value != "" { return Selection {} }
+            if stack.is_empty() { done = true }
+            continue
+        }
+        if value != "" { return Selection {} }
+        let single = tag.ends_with("/")
+        let inner = if single { tag[0..tag.len() - 1].trim() } else { tag.clone() }
+        let words = inner.split(" ")
+        if words.len() == 0 || words.len() > 32 { return Selection {} }
+        let depth = stack.len()
+        let local = if depth == 0 { Map.new<str, str>() } else { stack[depth - 1].ns.clone() }
+        let parent = if depth == 0 { "" } else { stack[depth - 1].name.clone() }
+        let component = ""
+        let range = Window {}
+        let declared = Set.new<str>()
+        for i in 1..words.len() {
+            if words[i] == "" { continue }
+            let attr = std.text.splitn(words[i], "=", 2)
+            if attr.len() != 2 || !declared.insert(attr[0].clone()) { return Selection {} }
+            if attr[0] == "name" {
+                if attr[1] == "\"VCALENDAR\"" || attr[1] == "'VCALENDAR'" { component = "VCALENDAR" }
+                else if attr[1] == "\"VEVENT\"" || attr[1] == "'VEVENT'" { component = "VEVENT" }
+                else { return Selection {} }
+            } else if attr[0] == "start" || attr[0] == "end" {
+                if attr[1].len() != 18 { return Selection {} }
+                let quote = attr[1].byte(0)
+                if (quote != 34 && quote != 39) || attr[1].byte(17) != quote { return Selection {} }
+                let stamp = attr[1][1..17].clone()
+                if !utc_stamp(stamp) { return Selection {} }
+                if attr[0] == "start" { range.start = move stamp } else { range.end = move stamp }
+            } else if !namespace_attr(mut local, words[i]) { return Selection {} }
+        }
+        let name = qualified(words[0], local)
+        if range.start != "" || range.end != "" {
+            if component != "" || depth != 4 || parent != "C:comp-filter" || name != "C:time-range" ||
+                !result.events || result.ranged ||
+                (range.start != "" && range.end != "" && range.start >= range.end) { return Selection {} }
+            result.ranged = true
+            result.window = move range
+        } else if name == "" || (single && (depth == 0 || (depth == 1 && name == "D:href"))) ||
+            !accept_element(mut result, depth, parent, name, component) { return Selection {} }
+        if !single { stack.push(Element { raw: words[0].clone(), name: move name, ns: move local }) }
+    }
+    if !done || !stack.is_empty() || (result.operation.ends_with("-multiget") && result.hrefs.is_empty()) ||
+        (result.operation == "C:calendar-query" && result.filter && !result.whole) { return Selection {} }
+    if result.operation == "D:sync-collection" &&
+        (!result.has_token || result.level != "1" || result.mode != "D:prop") { return Selection {} }
+    result
+}
+
+test "explicit DAV properties honor namespaces and leaf overrides" {
+    let selection = properties(r#"<propfind xmlns="DAV:"><prop><getetag/><a:addressbook-home-set xmlns:a="urn:ietf:params:xml:ns:carddav"/><displayname></displayname></prop></propfind>"#)
+    assert selection.mode == "D:prop"
+    assert selection.names.len() == 3
+    assert selection.names[1] == "A:addressbook-home-set"
+    assert properties(r#"<propfind xmlns="DAV:"><prop/></bad>"#).mode == ""
+    assert properties("<!DOCTYPE anything>").mode == ""
+    assert properties("<propfind/>").mode == ""
+}
