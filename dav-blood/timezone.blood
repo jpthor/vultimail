@@ -6,6 +6,7 @@ struct ZoneRules {
     shifts:Vec<i64> = [],
     offsets:Vec<i64> = [],
     limited:bool = false,
+    tail:Option<ZoneTail> = .None,
 }
 
 fn zone_name(value:str) -> bool {
@@ -90,13 +91,24 @@ priv fn decode_zone(name:str,raw:[u8]) -> Option<ZoneRules> {
         if raw[i]==',' {zone.limited=true}
     }
     if width==4 && zone.offsets.len()>1 {zone.limited=true}
+    if zone.limited && width==8 {
+        if zone_tail(raw[tail..raw.len()]) is .Some(rule) {
+            for shift in [rule.standard,rule.summer] {
+                if !zone.offsets.contains(shift) {zone.offsets.push(shift)}
+            }
+            zone.tail=.Some(rule.clone())
+        }
+    }
     .Some(move zone)
 }
 
 priv fn active_shift(zone:ZoneRules,at:i64) -> Option<i64> {
     if at<0 || at>9223372036 || zone.shifts.len()!=zone.instants.len()+1 {return .None}
     let hi=zone.instants.len()
-    if zone.limited && (hi==0 || at>=zone.instants[hi-1]) {return .None}
+    if zone.limited && (hi==0 || at>zone.instants[hi-1]) {
+        let .Some(tail)=zone.tail else {return .None}
+        return .Some(future_shift(tail,at))
+    }
     let lo=0u64
     while lo<hi {
         let mid=(lo+hi)/2
@@ -190,4 +202,111 @@ fn local_times(text:str) -> Option<CivilEvent> needs {std.os.Libc} {
 
 fn civil_time(card:str) -> bool {
     card.contains("DTSTART;") && card.replace("\r\n ","").replace("\r\n\t","").contains("DTSTART;TZID=")
+}
+
+// Modern TZif files supply a POSIX rule after their final explicit change.
+// Parse month/week/weekday rules, signed offsets and out-of-day transition
+// times without interpreting arbitrary strings as paths or process settings.
+struct ZoneChange {month:i64,week:i64,weekday:i64,at:i64}
+struct ZoneTail {standard:i64,summer:i64,begin:ZoneChange,end:ZoneChange}
+
+priv fn signed_clock(raw:str) -> Option<i64> {
+    if raw.is_empty() {return .None}
+    let neg=raw.starts_with("-")
+    let pos=if neg || raw.starts_with("+") {1u64} else {0u64}
+    let hms=raw[pos..raw.len()].clone().split(":")
+    if hms.is_empty() || hms.len()>3 {return .None}
+    let result=0i64
+    for i in 0..hms.len() {
+        let v=std.num.parse_u64(hms[i]) ?? return .None
+        if v>167 || (i>0 && v>59) {return .None}
+        result+=v.to_i64()*(if i==0 {3600i64} else if i==1 {60i64} else {1i64})
+    }
+    .Some(if neg {-result} else {result})
+}
+
+priv fn zone_change(raw:str) -> Option<ZoneChange> {
+    if !raw.starts_with("M") {return .None}
+    let pieces=raw[1..raw.len()].clone().split("/")
+    if pieces.len()>2 {return .None}
+    let at=if pieces.len()==2 {signed_clock(pieces[1]) ?? return .None} else {7200i64}
+    let date=pieces[0].split(".")
+    if date.len()!=3 {return .None}
+    let month=std.num.parse_u64(date[0]) ?? return .None
+    let week=std.num.parse_u64(date[1]) ?? return .None
+    let day=std.num.parse_u64(date[2]) ?? return .None
+    if month==0 || month>12 || week==0 || week>5 || day>6 {return .None}
+    .Some(ZoneChange {month:month.to_i64(),week:week.to_i64(),weekday:day.to_i64(),at})
+}
+
+priv fn abbreviation_end(text:str,pos:u64) -> Option<u64> {
+    let i=pos
+    if i>=text.len() {return .None}
+    if text.byte(i)=='<' {
+        while i<text.len() && text.byte(i)!='>' {i+=1}
+        if i==text.len() {return .None}
+        return .Some(i+1)
+    }
+    while i<text.len() && std.text.is_ascii_alpha(text.byte(i)) {i+=1}
+    if i<pos+3 {return .None}
+    .Some(i)
+}
+
+priv fn zone_tail(raw:[u8]) -> Option<ZoneTail> {
+    let text=""
+    for b in raw {
+        if b==10 {continue}
+        if b<32 || b>126 {return .None}
+        std.text.push_char(mut text,std.text.Char(b.to_u32()))
+    }
+    let parts=text.split(",")
+    if parts.len()!=3 {return .None}
+    let names=parts[0]
+    let pos=abbreviation_end(names,0) ?? return .None
+    let i=pos
+    while i<names.len() {
+        let c=names.byte(i)
+        if c=='<' || std.text.is_ascii_alpha(c) {break}
+        i+=1
+    }
+    let standard=-(signed_clock(names[pos..i]) ?? return .None)
+    let next=abbreviation_end(names,i) ?? return .None
+    let summer=if next==names.len() {standard+3600} else {-(signed_clock(names[next..names.len()]) ?? return .None)}
+    if standard < -86400 || standard>86400 || summer < -86400 || summer>86400 {return .None}
+    let begin=zone_change(parts[1]) ?? return .None
+    let end=zone_change(parts[2]) ?? return .None
+    .Some(ZoneTail {standard,summer,begin,end})
+}
+
+test "future zone transitions include northern and southern hemisphere rules" {
+    provide {std.os.Libc} {
+        let .Some(ny)=zone_rules("America/New_York") else {assert false;return}
+        let .Some(sydney)=zone_rules("Australia/Sydney") else {assert false;return}
+        let .Some(summer)=seconds("20500701T120000Z") else {assert false;return}
+        let .Some(winter)=seconds("20500101T120000Z") else {assert false;return}
+        assert zone_instant(ny,summer)==seconds("20500701T160000Z")
+        assert zone_instant(ny,winter)==seconds("20500101T170000Z")
+        assert zone_instant(sydney,summer)==seconds("20500701T020000Z")
+        assert zone_instant(sydney,winter)==seconds("20500101T010000Z")
+    }
+}
+
+priv fn transition_at(year:i64,when:ZoneChange,shift:i64) -> i64 {
+    let y=year-1
+    let days=365*(year-1970)+y/4-y/100+y/400-477
+    let leap=year%4==0 && (year%100!=0 || year%400==0)
+    let lengths:Vec<i64>=[31,if leap {29i64} else {28i64},31,30,31,30,31,31,30,31,30,31]
+    let index=(when.month-1).to_u64()
+    for i in 0..index {days+=lengths[i]}
+    let delta=(when.weekday+7-(days+4)%7)%7+7*(when.week-1)
+    if delta>=lengths[index] {delta-=7}
+    (days+delta)*86400+when.at-shift
+}
+
+priv fn future_shift(tail:ZoneTail,at:i64) -> i64 {
+    let year=std.time.utc(std.time.Timestamp {ns:at*1000000000}).date.year.to_i64()
+    let first=transition_at(year,tail.begin,tail.standard)
+    let last=transition_at(year,tail.end,tail.summer)
+    let summer=if first<last {at>=first && at<last} else {at>=first || at<last}
+    if summer {tail.summer} else {tail.standard}
 }

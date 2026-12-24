@@ -146,6 +146,23 @@ priv fn occurs(event:Window, start:i64, end:i64, lo:i64, hi:i64) -> bool {
 }
 
 fn series_between(event: Window, first: i64, finish: i64, lo: i64, hi: i64) -> bool {
+    !collect_occurrences(event,first,finish,lo,hi,1).is_empty()
+}
+
+// Local civil starts, with EXDATEs and replaced starts omitted. Detached
+// instances have their own time windows and are included separately.
+fn occurrences(event:Window,lo:i64,hi:i64,limit:u64) -> Option<Vec<i64>> {
+    if hi<=lo || limit>4096 || lo < -9223372036 || hi>9223372036 {return .None}
+    let first=seconds(event.start) ?? return .None
+    let finish=if event.end!="" {seconds(event.end) ?? return .None}
+        else if event.all_day {first+86400} else {first+1}
+    let starts=collect_occurrences(event,first,finish,lo,hi,limit+1)
+    if starts.len()>limit {return .None}
+    .Some(move starts)
+}
+
+priv fn collect_occurrences(event:Window,first:i64,finish:i64,lo:i64,hi:i64,limit:u64) -> Vec<i64> {
+    let starts:Vec<i64> = []
     let margin=if event.zone.is_some() {86400i64} else {0i64}
     if event.months > 0 {
         // An invalid day (31 February or a non-leap 29 February) must
@@ -155,32 +172,40 @@ fn series_between(event: Window, first: i64, finish: i64, lo: i64, hi: i64) -> b
         let ordinal = 0u64
         // All i64 nanosecond timestamps fit in fewer than 7100 months.
         for i in 0i64..7100 {
-            let .Some(date) = std.time.add_months_checked(anchor,i*event.months) else { return false }
-            if date.year > 2262 { return false }
+            let .Some(date) = std.time.add_months_checked(anchor,i*event.months) else { break }
+            if date.year > 2262 { break }
             if date.day != anchor.day { continue }
             let delta = (std.time.days_from_civil(date)-base)*86400
-            if (event.count>0 && ordinal>=event.count) || first+delta-margin>=hi || first+delta-margin>event.until { return false }
-            if occurs(event,first+delta,finish+delta,lo,hi) { return true }
+            if (event.count>0 && ordinal>=event.count) || first+delta-margin>=hi || first+delta-margin>event.until { break }
+            if finish+delta+margin>lo && occurs(event,first+delta,finish+delta,lo,hi) {
+                starts.push(first+delta)
+                if starts.len()>=limit {break}
+            }
             ordinal += 1
         }
-        return false
+        return move starts
     }
-    if event.step == 0 { return occurs(event,first,finish,lo,hi) }
+    if event.step == 0 {
+        if occurs(event,first,finish,lo,hi) {starts.push(first)}
+        return move starts
+    }
     let cycle = if finish+margin > lo { 0i64 } else { (lo - finish - margin) / event.step }
     let size = event.offsets.len()
-    // At most one partial cycle, one check per excluded occurrence and
-    // one final candidate. No expansion from an arbitrarily old date.
-    for _ in 0..(event.except.len() + 5) {
+    // Jump to the query, allowing for exclusions and clock changes.
+    for _ in 0..(event.except.len() + limit*2 + 4) {
         for i in 0..size {
-            if event.count > 0 && cycle.to_u64()*size+i >= event.count { return false }
+            if event.count > 0 && cycle.to_u64()*size+i >= event.count { return move starts }
             let delta = cycle * event.step + event.offsets[i]
             let instant = first + delta
-            if instant-margin >= hi || instant-margin > event.until { return false }
-            if occurs(event,instant,finish+delta,lo,hi) { return true }
+            if instant-margin >= hi || instant-margin > event.until { return move starts }
+            if occurs(event,instant,finish+delta,lo,hi) {
+                starts.push(instant)
+                if starts.len()>=limit {return move starts}
+            }
         }
         cycle += 1
     }
-    false
+    move starts
 }
 
 test "month end and leap day gaps do not consume COUNT" {
@@ -297,4 +322,22 @@ test "a moved instance replaces exactly one original interval" (seed:u64) {
     assert add_override(mut master,item) && !add_override(mut master,item)
     assert !overlaps(old,master) && overlaps(moved,master)
     assert !overlaps(Window {start:moved.end.clone(),end:"${day}T120001Z"},master)
+}
+
+@tag("generated")
+test "bounded expansion agrees with UTC interval membership" (seed:u64) {
+    let tape=std.tape.fresh(seed)
+    let n=tape.pick(40)+1
+    let gap=tape.pick(n)
+    let event=Window {start:"20261201T100000Z",end:"20261201T110000Z"}
+    assert recurrence(mut event,"FREQ=DAILY;COUNT=$n",false)
+    let start=seconds(event.start) ?? {assert false;return}
+    let end=start+n.to_i64()*86400
+    event.except.push(start+gap.to_i64()*86400)
+    let list=occurrences(event,start,end,n) ?? {assert false;return}
+    assert list.len()==n-1
+    for at in list {
+        assert series_between(event,start,start+3600,at,at+1)
+    }
+    if n>1 {assert occurrences(event,start,end,n-2).is_none()}
 }
