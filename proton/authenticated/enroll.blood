@@ -1,0 +1,182 @@
+namespace proton
+
+extern service PrivateOwner {
+    fn read(path:[u8], mut out:[u8]) -> u64 = "vm_auth_profile_read";
+    fn publish(policy:[u8], worker:[u8]) -> i32 = "vm_auth_profile_save";
+    fn private_process() -> i32 = "vm_auth_enrollment_private";
+    fn line(field:u64, mut out:[u8]) -> u64 = "vm_auth_secret_line";
+    fn fixture() -> i32 = "vm_auth_fixture_input";
+    fn prior(fp:[u8]) -> i32 = "vm_auth_prior_record";
+}
+
+fn private_profile(path:str) -> str needs { PrivateOwner } {
+    let data=std.bytes.Bytes.zeroed(65536)
+    let n=PrivateOwner.read(path,mut data.slice_mut(0,65536))
+    if n==0 || n>=65536 { return "" }
+    data.to_str_range(0,n) ?? ""
+}
+
+priv fn private_secret(field:u64) -> Option<str> needs { PrivateOwner } {
+    let data=std.bytes.Bytes.zeroed(2049)
+    let n=PrivateOwner.line(field,mut data.slice_mut(0,2049))
+    if n==0 || n>2049 { return .None }
+    .Some(data.to_str_range(0,n-1) ?? {return .None})
+}
+
+fn private_login(address:str) -> str needs { PrivateOwner } {
+    let password=private_secret(0) ?? {return ""}
+    if password=="" {return ""}
+    let mailbox=private_secret(1) ?? {return ""}
+    let code=private_secret(2) ?? {return ""}
+    "{\"username\":${quoted(address)},\"password\":${quoted(password)},\"mailbox_password\":${quoted(mailbox)},\"totp\":${quoted(code)}}\n"
+}
+
+struct OwnerFiles { policy:str, worker:str }
+
+priv fn prior_list(config:std.json.DocNode, key:str, defaults:Vec<str>) -> Option<Vec<str>> {
+    let .Some(raw)=config.get(key) else {return .Some(defaults.clone())}
+    let items=std.json.decode<Vec<str>>(raw.encode()) ?? {return .None}
+    let seen=Set.new<str>()
+    for item in items { if !seen.insert(item.clone()) {return .None} }
+    .Some(move items)
+}
+
+priv fn bounded_by(new:Vec<str>,old:Vec<str>) -> bool {
+    for item in new {if !old.contains(item) {return false}}
+    true
+}
+
+// Import the worker's non-secret scope as an upper bound. The owner supplies
+// service pins, sender blocks and any narrower permissions in a reviewed profile.
+priv fn migrate_scope(profile:std.json.DocNode,legacy:std.json.DocNode,uid:u64) -> Option<str> {
+    if !owner_fields(legacy,["backend","protonlite"]) || provider_string(legacy,"backend")!="protonlite" {return .None}
+    let .Some(cfg)=legacy.get("protonlite") else {return .None}
+    if !owner_fields(cfg,["uid","token","services","grants","senders","folders"]) ||
+       unsigned_arg(cfg,"uid",0)!=uid || provider_string(cfg,"token").len()!=64 ||
+       cfg.get("services").is_none() {return .None}
+    let services=prior_list(cfg,"services",[]) ?? {return .None}
+    if !bounded_by(services,["drive","contacts","calendar"]) {return .None}
+    let grants=prior_list(cfg,"grants",[]) ?? {return .None}
+    let senders=prior_list(cfg,"senders",[]) ?? {return .None}
+    let folders=prior_list(cfg,"folders",["INBOX"]) ?? {return .None}
+    if !folders.contains("INBOX") {return .None}
+    let mail:Vec<str>=[]
+    for name in grants {
+        if name=="send" || name=="draft" || name=="schedule" || name=="content" ||
+           name=="organize" || name=="attachments" || name=="filters" || name=="folders" { mail.push(name.clone()) }
+    }
+    let selected=prior_list(profile,"grants",mail) ?? {return .None}
+    let selected_senders=prior_list(profile,"senders",senders) ?? {return .None}
+    let selected_folders=prior_list(profile,"folders",folders) ?? {return .None}
+    let drive=prior_list(profile,"drive_grants",[]) ?? {return .None}
+    if !bounded_by(selected,mail) || !bounded_by(selected_senders,senders) || !bounded_by(selected_folders,folders) ||
+       !bounded_by(drive,grants) || drive.contains("acl") {return .None}
+    if (!services.contains("contacts") && provider_bool(profile,"contacts")) ||
+       (!services.contains("calendar") && provider_string(profile,"calendar_id")!="") ||
+       (!services.contains("drive") && provider_string(profile,"drive_root")!="") ||
+       (!grants.contains("event_create") && provider_bool(profile,"worker_event_create")) ||
+       (!grants.contains("event_edit") && (provider_bool(profile,"worker_event_edit") || provider_bool(profile,"worker_event_delete"))) { return .None }
+    // A worker export never implies permission to modify DAV collections.
+    for key in ["contact_write","contact_delete","calendar_write","calendar_delete"] {
+        if provider_bool(profile,key) { return .None }
+    }
+    let extra=""
+    if profile.get("grants").is_none() {extra.push(",\"grants\":${std.json.encode(selected)}")}
+    if profile.get("senders").is_none() {extra.push(",\"senders\":${std.json.encode(selected_senders)}")}
+    if profile.get("folders").is_none() {extra.push(",\"folders\":${std.json.encode(selected_folders)}")}
+    .Some(move extra)
+}
+
+fn enrollment_files(raw:str,old:str,uid:u64,nonce:str) -> Option<OwnerFiles> {
+    let input=obj(raw)
+    if input.is_empty() || uid==0 || uid>=4294967295 || nonce.len()!=64 { return .None }
+    let p=input.root()
+    if !p.is_object() || p.get("token").is_some() { return .None }
+    let fp=provider_string(p,"fingerprint")
+    if fp.len()!=40 && fp.len()!=64 {return .None}
+    for b in std.bytes.of_str(fp) {
+        if !std.text.is_ascii_digit(b) && !(b>=65 && b<=70) && !(b>=97 && b<=102) {return .None}
+    }
+    for key in ["mail","contacts","worker_contacts","worker_calendar","worker_event_create","worker_event_edit","worker_event_delete","contact_write","contact_delete","calendar_write","calendar_delete"] {
+        if p.get(key) is .Some(v) && !v.is_bool() {return .None}
+    }
+    for key in ["calendar_id","drive_root"] {
+        if p.get(key) is .Some(v) && !v.is_str() {return .None}
+    }
+    let extra=""
+    if old!="" {
+        let legacy=obj(old)
+        if legacy.is_empty() {return .None}
+        extra=migrate_scope(p,legacy.root(),uid) ?? {return .None}
+    }
+    let base=p.encode()
+    let policy="${base[0..base.len()-1]},\"token\":${quoted(nonce)}$extra}"
+    let .Some(a)=account_config(policy) else {return .None}
+    if a.worker_uid==0 || a.worker_uid==uid || !a.mail || !a.folders.contains("INBOX") ||
+       (a.worker_event_delete && !a.worker_event_edit) ||
+       ((a.worker_event_create || a.worker_event_edit) && !a.worker_calendar) ||
+       ((a.calendar_write || a.calendar_delete || a.worker_calendar) && a.calendar=="") ||
+       ((a.worker_contacts || a.contact_write || a.contact_delete) && !a.contact_access) {return .None}
+    let services:Vec<str>=[]
+    let grants=a.grants.clone()
+    if a.worker_contacts {services.push("contacts")}
+    if a.worker_calendar {services.push("calendar")}
+    if a.worker_event_create {grants.push("event_create")}
+    if a.worker_event_edit {grants.push("event_edit")}
+    if a.drive_root!="" {
+        services.push("drive")
+        for grant in a.drive_grants {grants.push(grant.clone())}
+    }
+    let worker="{\"backend\":\"protonlite\",\"protonlite\":{\"uid\":$uid,\"token\":${quoted(nonce)},\"services\":${std.json.encode(services)},\"grants\":${std.json.encode(grants)},\"senders\":${std.json.encode(a.senders)},\"folders\":${std.json.encode(a.folders)}}}"
+    .Some(OwnerFiles {policy:move policy,worker:move worker})
+}
+
+fn prepare_owner(args:Vec<str>,dir:str) -> bool needs { std.os.Libc, std.sys.Random, PrivateOwner } {
+    if !dir.starts_with("/") || dir.ends_with("/") || dir.contains("//") {return false}
+    for part in dir.split("/") { if part=="." || part==".." { return false } }
+    let uid=std.os.current_euid() ?? {return false}
+    let nonce=owner_nonce() ?? {return false}
+    let old=""
+    if args.len()==3 && args[0]=="--migrate" {
+        old=private_profile(args[2])
+        if old=="" {return false}
+    } else if args.len()!=2 || args[0]!="--init" {return false}
+    let .Some(files)=enrollment_files(private_profile(args[1]),old,uid.to_u64(),nonce) else {return false}
+    PrivateOwner.publish(files.policy,files.worker)==1
+}
+
+test "migration rotates IPC binding, preserves senders, rejects elevation and secrets" {
+    let old=r#"{"backend":"protonlite","protonlite":{"uid":123,"token":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","services":["contacts"],"grants":["draft"],"folders":["INBOX","Archive"],"senders":["fixture@example.invalid"]}}"#
+    let p=r#"{"user_id":"fixture","fingerprint":"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF","address":"fixture@example.invalid","worker_uid":124,"mail":true,"contacts":true,"worker_contacts":true,"blocked_senders":["@blocked.invalid"]}"#
+    let nonce=std.text.repeat("c",64)
+    let result=enrollment_files(p,old,123,nonce)
+    assert result.is_some()
+    if result is .Some(files) {
+        assert files.worker.contains(nonce) && files.policy.contains(nonce)
+        assert !files.worker.contains("aaaaaaaaa") && !files.policy.contains("aaaaaaaaa")
+        assert files.policy.contains("blocked.invalid") && !files.worker.contains("blocked.invalid")
+        assert files.worker.contains("draft") && files.worker.contains("Archive") && files.worker.contains("fixture@example.invalid")
+    }
+    assert enrollment_files(p,old,124,nonce).is_none()
+    for field in [r#""grants":["send"]"#, r#""drive_root":"/""#, r#""folders":["INBOX","Spam"]"#,
+                  r#""senders":["other@example.invalid"]"#, r#""password":"secret""#,r#""contact_write":true"#,r#""mail":false"#] {
+        let unsafe="{${field},${p[1..p.len()]}"
+        assert enrollment_files(unsafe,old,123,nonce).is_none()
+    }
+}
+
+@tag("generated")
+test "migration ceiling rejects any new worker permission" (seed:u64,mut tape:std.Tape) {
+    let old:Vec<str>=[]
+    let proposed:Vec<str>=[]
+    let permitted=true
+    for key in ["content","send","schedule","acl","shares","event_create","tree_write","folders","draft"] {
+        let has=tape.pick(2)==1
+        if has {old.push(key.clone())}
+        if tape.pick(2)==1 {
+            proposed.push(key.clone())
+            if !has {permitted=false}
+        }
+    }
+    assert bounded_by(proposed,old)==permitted
+}

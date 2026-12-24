@@ -94,7 +94,7 @@ priv fn login_factor(a: Account, auth: std.json.DocNode, totp: str) -> bool need
 }
 
 priv fn login_finish(mut a: Account, auth: std.json.DocNode, fields: std.json.DocNode,
-                     checks: EnrollmentChecks) -> bool needs { Vault, ProtonCurl } {
+                     checks: EnrollmentChecks, renew: bool) -> bool needs { Vault, ProtonCurl } {
     let passed = checks
     if !passed.server || a.refresh.is_empty() { return false }
     passed.second = login_factor(a, auth, provider_string(fields, "totp"))
@@ -104,13 +104,19 @@ priv fn login_finish(mut a: Account, auth: std.json.DocNode, fields: std.json.Do
     let mode = if auth.get("PasswordMode").is_some() { unsigned_arg(auth, "PasswordMode", 0) } else { 1 }
     let field = match mode { 1 => "password", 2 => "mailbox_password", _ => return false }
     passed.key = login_unlock(mut a, provider_string(fields, field))
-    enrollment_complete(passed) && session_save(a, "enroll")
+    enrollment_complete(passed) && session_save(a, if renew { "persist" } else { "enroll" })
 }
 
-fn enroll(mut a: Account) -> bool needs { Vault, ProtonCurl, std.sys.Stdio } {
-    if ProtonCurl.private_pipe() != 1 || !a.uid.is_empty() { return false }
-    let input = std.sys.Stdio.read_all_bytes(16384) ?? { return false }
-    let raw = input.to_str() ?? { return false }
+fn enroll(mut a: Account, interactive: bool, renew: bool) -> bool needs { Vault, ProtonCurl, PrivateOwner, std.sys.Stdio } {
+    if !a.uid.is_empty() || (renew && !interactive) { return false }
+    let raw=""
+    if interactive && PrivateOwner.fixture()!=1 {
+        raw=private_login(a.address)
+    } else {
+        if ProtonCurl.private_pipe()!=1 {return false}
+        let input=std.sys.Stdio.read_all_bytes(16384) ?? {return false}
+        raw=(input.to_str() ?? {return false}).clone()
+    }
     if !login_fields(raw) { return false }
     let doc = obj(raw)
     let fields = doc.root()
@@ -147,7 +153,7 @@ fn enroll(mut a: Account) -> bool needs { Vault, ProtonCurl, std.sys.Stdio } {
     a.access = provider_string(auth,"AccessToken")
     a.refresh = provider_string(auth,"RefreshToken")
     a.username = move user
-    if login_finish(mut a, auth, fields, checks) { return true }
+    if login_finish(mut a, auth, fields, checks, renew) { return true }
     revoke_partial(a.uid, a.access)
     a.failed = true
     a.uid = ""
