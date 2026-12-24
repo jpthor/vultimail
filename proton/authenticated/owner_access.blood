@@ -1,0 +1,140 @@
+namespace proton
+
+// Compute exactly one reviewed append. Re-encode the existing private
+// fields to retain service pins, folder restrictions and hidden settings.
+priv fn access_policy(a:Account,raw:str,op:str,request:str) -> Option<str> {
+    let doc=obj(request)
+    let previous=obj(raw)
+    if doc.is_empty() || previous.is_empty() || a.worker_uid==0 || !a.mail {return .None}
+    let fields=doc.root()
+    if provider_string(fields,"user_id")!=a.expected {return .None}
+    let prior=fields.get("previous") ?? return .None
+    let list=std.json.decode<Vec<str>>(prior.encode()) ?? return .None
+    let key=""
+    if op=="--refresh-senders" {
+        if !owner_fields(fields,["user_id","previous","address"]) ||
+           std.json.encode(list)!=std.json.encode(a.senders) {return .None}
+        let sender=provider_string(fields,"address")
+        if !address_allowed(sender) {return .None}
+        for existing in list {if filter_fold(existing)==filter_fold(sender) {return .None}}
+        list.push(move sender)
+        key="senders"
+    } else if op=="--enable-filters" {
+        if !owner_fields(fields,["user_id","previous","enable"]) || !provider_bool(fields,"enable") ||
+           std.json.encode(list)!=std.json.encode(a.grants) || list.contains("filters") {return .None}
+        list.push("filters")
+        key="grants"
+    } else {return .None}
+    let properties:Vec<str>=[]
+    let it=previous.root().fields()
+    while it.next(previous.root()) is .Some(pair) {
+        if !pair.key_eq(key) {properties.push("${quoted(pair.key_str())}:${pair.value.encode()}")}
+    }
+    properties.push("${quoted(key)}:${std.json.encode(list)}")
+    let result="{${std.text.join(properties,",")}}"
+    if result.len()>=65536 {return .None}
+    .Some(move result)
+}
+
+priv fn write_access_file(dir:str,name:str,before:str,data:str) -> bool
+        needs {std.os.Libc,PrivateOwner,std.sys.Random} fails {std.os.Errno} {
+    if data.len()>=65536 {return false}
+    let nonce=owner_nonce()?
+    let temp="$dir/.access-$nonce"
+    let fd=std.os.open(temp,std.os.O_CREAT | std.os.O_WRONLY | std.os.O_EXCL | std.os.O_CLOEXEC,0o600)?
+    defer std.os.unlink_quiet(temp)
+    defer std.os.close(move fd)?
+    let bytes=std.bytes.of_str(data)
+    std.os.write_all(fd,bytes)?
+    std.os.sync(fd)?
+    let path="$dir/$name"
+    if before=="" {
+        std.os.link(temp,path)?
+        std.os.unlink(temp)?
+    } else {
+        if !std.crypto.ct_eq(private_profile(path),before) {return false}
+        std.os.rename(temp,path)?
+    }
+    std.os.sync_dir(dir)?
+    true
+}
+
+// Journal first. An interruption between file replacements can leave an
+// old or proposed copy of either file. Never overwrite a third version.
+priv fn recover_access(dir:str,uid:u64,journal:str,rollback:bool) -> bool
+        needs {std.os.Libc,PrivateOwner,std.sys.Random} fails {std.os.Errno} {
+    let doc=obj(journal)
+    if doc.is_empty() || !owner_fields(doc.root(),["old","proposed","handoff"]) {return false}
+    let old=provider_string(doc.root(),"old")
+    let a=account_config(old) ?? return false
+    if a.worker_uid==0 || a.worker_uid==uid {return false}
+    let worker=worker_handoff(a,uid)
+    let current=private_profile("$dir/policy.json")
+    let live=private_profile("$dir/worker.json")
+    if !std.crypto.ct_eq(journal,private_profile("$dir/access.pending")) {return false}
+    let policy_ok=std.crypto.ct_eq(fixture_digest(current),provider_string(doc.root(),"proposed"))
+    let worker_ok=std.crypto.ct_eq(fixture_digest(live),provider_string(doc.root(),"handoff"))
+    if !(policy_ok && worker_ok) && (!rollback || (!policy_ok && current!=old) || (!worker_ok && live!=worker)) {return false}
+    if rollback {
+        if policy_ok && !write_access_file(dir,"policy.json",current,old)? {return false}
+        if worker_ok && !write_access_file(dir,"worker.json",live,worker)? {return false}
+    }
+    std.os.unlink("$dir/access.pending")?
+    std.os.sync_dir(dir)?
+    true
+}
+
+priv fn apply_access(dir:str,old:str,policy:str,worker:str,next:str) -> bool
+        needs {std.os.Libc,PrivateOwner,std.sys.Random} fails {std.os.Errno} {
+    if !write_access_file(dir,"worker.json",worker,next)? ||
+       !write_access_file(dir,"policy.json",old,policy)? {return false}
+    std.crypto.ct_eq(policy,private_profile("$dir/policy.json")) && std.crypto.ct_eq(next,private_profile("$dir/worker.json"))
+}
+
+fn owner_access(mut a:Account,dir:str,raw:str,args:Vec<str>) -> u8
+        needs {std.os.Libc,PrivateOwner,std.sys.Random,Vault,ProtonCurl} fails {std.os.Errno} {
+    let uid=(std.os.current_euid() ?? return 2).to_u64()
+    let op=args[0]
+    let pending="$dir/access.pending"
+    let journal=private_profile(pending)
+    if op=="--rollback-access" {return if recover_access(dir,uid,journal,true)? {0} else {3}}
+    if a.worker_uid==0 || uid==a.worker_uid {return 2}
+    let worker=worker_handoff(a,uid)
+    if !std.crypto.ct_eq(private_profile("$dir/worker.json"),worker) {return 2}
+    if op=="--check-access" || op=="--commit-access" {
+        if journal=="" && (op=="--commit-access" || std.os.exists(pending)?) {return 2}
+        if !bind_session(mut a) || !approved_inventory(a) {
+            if journal!="" {let _=recover_access(dir,uid,journal,true)?}
+            return 3
+        }
+        if op=="--commit-access" && !recover_access(dir,uid,journal,false)? {return 3}
+        return 0
+    }
+    if journal!="" || std.os.exists(pending)? {return 2}
+    let policy=access_policy(a,raw,op,private_profile(args[1])) ?? return 2
+    let proposed=account_config(policy) ?? return 2
+    let next=worker_handoff(proposed,uid)
+    if !bind_session(mut proposed) || !approved_inventory(proposed) {return 3}
+    let saved="{\"old\":${quoted(raw)},\"proposed\":\"${fixture_digest(policy)}\",\"handoff\":\"${fixture_digest(next)}\"}"
+    if !write_access_file(dir,"access.pending","",saved)? {return 3}
+    if !(apply_access(dir,raw,policy,worker,next) ?? false) {
+        let _=recover_access(dir,uid,saved,true)?
+        return 3
+    }
+    0
+}
+
+test "owner changes require exact prior settings, a single sender or an explicit filter grant" {
+    let raw=r#"{"user_id":"user","address":"owner@example.invalid","token":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","worker_uid":33,"mail":true,"blocked_senders":["@blocked.invalid"],"senders":["owner@example.invalid"],"grants":["content","send"]}"#
+    let a=account_config(raw) ?? {assert false;return}
+    let request=r#"{"user_id":"user","previous":["owner@example.invalid"],"address":"new@example.invalid"}"#
+    let next=access_policy(a,raw,"--refresh-senders",request) ?? {assert false;return}
+    assert next.contains("@blocked.invalid") && next.contains(r#""senders":["owner@example.invalid","new@example.invalid"]"#)
+    for bad in [request.replace("owner","other"),request.replace("new","OWNER"),request.replace("\"user\"","\"alien\""),request.replace("address","other")] {
+        assert access_policy(a,raw,"--refresh-senders",bad).is_none()
+    }
+    let filters=r#"{"user_id":"user","previous":["content","send"],"enable":true}"#
+    assert access_policy(a,raw,"--enable-filters",filters).is_some()
+    assert access_policy(a,raw,"--enable-filters",filters.replace("true","false")).is_none()
+    assert access_policy(a,raw,"--enable-filters",filters.replace("send","draft")).is_none()
+}

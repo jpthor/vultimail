@@ -165,6 +165,55 @@ pins while preserving other settings and the worker token. Run
 and device pins before resuming sync. No device gains a new grant from
 this command.
 
+## Change one sender approval or enable filters
+
+This is a **human owner** operation. Stop the worker and owner services
+and pause DAV. Use the original private directory and the same owner UID.
+Keep all request files private with mode 0600. These commands consume the
+existing authenticated session. They never create a Proton address.
+
+To append one active sender, inspect `"$owner" --identity`, verify the
+account, domain and exact requested address privately and obtain explicit
+owner approval. Use a file containing the account ID, the exact current
+approved sender list in order and the one new address. For example,
+
+```json
+{"user_id":"VERIFIED_USER_ID","previous":["owner@example.invalid"],"address":"other@example.invalid"}
+```
+
+Run `"$owner" --refresh-senders "$HOME/sender-change.json"`. The operation
+preserves every existing sender and leaves draft and send grants unchanged.
+
+To enable filters, obtain explicit approval separately. Put the complete
+ordered list of current **mail** grants in `previous`. For example,
+
+```json
+{"user_id":"VERIFIED_USER_ID","previous":["content","folders"],"enable":true}
+```
+
+Run `"$owner" --enable-filters "$HOME/filter-change.json"`. Only the
+`filters` grant is added. Backfills still require separate permissions and
+confirmation.
+
+For either change, follow this sequence before restarting services.
+
+1. Run `"$owner" --check-access`. Keep `access.pending` private and in
+   place. It contains the old owner policy for recovery.
+2. Deliver only the updated private `worker.json` to the administrator
+   for the matching installer operation. If the administrator rejects
+   the change, run `"$owner" --rollback-access` to restore both owner files.
+3. After the admin stages the matching change, run
+   `"$owner" --commit-access`. If this succeeds, the administrator can
+   commit the worker change too. Verify approved scope via MCP after restart.
+
+The owner rechecks the bound account and approved inventory before writing
+and again on check or commit. A failed inventory check attempts automatic
+rollback of the matching pending owner files. The administrator must
+separately undo any staged worker change. Stop on failure. If an interrupted
+operation leaves `access.pending`, use `--rollback-access` offline as the
+owner. Recovery refuses to overwrite unexpectedly changed files. Never
+delete the journal or broaden permissions to resolve a mismatch.
+
 ## Prepare a DAV device
 
 Stop the owner before this one-shot operation. The server uses the same

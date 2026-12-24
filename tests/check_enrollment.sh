@@ -70,7 +70,57 @@ printf '%s\n' '{"user_id":"fixture-owner","previous":{"default":"team"},"selecte
 "$bin" --select-calendars "$work/pins"
 grep -Fq '"calendar-3":"original"' "$work/new/policy.json"
 "$bin" --check-access
+# Owner updates check both sides of the handoff and never issue a new token.
+for name in policy worker; do cp "$work/new/$name.json" "$work/$name.before"; done
+printf '%s\n' '{"user_id":"fixture-owner","previous":[],"address":"extra@example.invalid"}' > "$work/sender"
+printf '%s\n' '{"user_id":"fixture-owner","previous":[],"enable":true}' > "$work/filters"
+deny --refresh-senders "$work/sender"
+cp "$work/addresses.json" "$work/primary"
+printf '%s\n' '{"Code":1000,"Addresses":[{"Email":"fixture@example.invalid","Status":1,"Send":1,"Keys":[{}]},{"Email":"extra@example.invalid","Status":1,"Send":1,"Keys":[{}]}]}' > "$work/addresses.json"
+cp "$work/addresses.json" "$work/all"
+silent() {
+    "$bin" "$@" > "$work/out" 2>&1
+    [[ ! -s $work/out ]]
+}
+silent --refresh-senders "$work/sender"
+deny --refresh-senders "$work/sender"
+deny --enable-filters "$work/filters"
+deny --select-calendars "$work/pins"
+silent --check-access
+for name in policy worker; do grep -q 'extra@example.invalid' "$work/new/$name.json"; done
+# Address is disabled during review. The second check must restore both files.
+cp "$work/primary" "$work/addresses.json"
+deny --check-access
+for name in policy worker; do cmp "$work/new/$name.json" "$work/$name.before"; done
+[[ ! -e $work/new/access.pending ]]
+cp "$work/all" "$work/addresses.json"
+silent --refresh-senders "$work/sender"
+silent --commit-access
+deny --commit-access
+deny --refresh-senders "$work/sender"
+cp "$work/new/worker.json" "$work/worker.after"
+silent --enable-filters "$work/filters"
+silent --rollback-access
+if grep -q filters "$work/new/worker.json"; then exit 1; fi
+silent --enable-filters "$work/filters"
+# Simulate an interrupted two-file update and recover it without a service call.
+cp "$work/worker.before" "$work/new/worker.json"
+deny --commit-access
+deny --rollback-access
+cp "$work/worker.after" "$work/new/worker.json"
+silent --rollback-access
+silent --enable-filters "$work/filters"
+silent --commit-access
+silent --check-access
+grep -Fq '"event_delete":false' "$work/new/worker.json"
+grep -Fq '"calendar-3":"original"' "$work/new/policy.json"
+grep -Fq '@blocked.invalid' "$work/new/policy.json"
+for name in policy worker; do
+    grep -q 'extra@example.invalid' "$work/new/$name.json"
+    grep -q filters "$work/new/$name.json"
+done
 printf '%s\n' '{}' > "$work/new/worker.json"
+deny --enable-filters "$work/filters"
 deny --check-access
 deny --calendar-inventory extra
 export VULTIMAIL_AUTH_DIR="$work/imported"
@@ -85,4 +135,20 @@ for file in "$work/imported/"{worker,policy}.json; do
     grep -q content "$file"
     if grep -q '00000000000000000000000000000000' "$file"; then exit 1; fi
 done
-echo 'Native enrollment, renewal and migration fixture checks passed.'
+# A dedicated owner enrolls through the same mock SRP peer without a
+# shared worker handoff. A plan for a vanished calendar cannot be exported.
+export VULTIMAIL_AUTH_DIR="$work/family" VM_ENROLL_FIXTURE=1
+mkdir "$work/family" "$work/dav"
+printf '{"user_id":"fixture-owner","fingerprint":"%s","address":"fixture@example.invalid","contacts":true,"calendar_id":"original","blocked_senders":[]}\n' "$fp" > "$work/family-profile"
+silent --init-dav "$work/family-profile"
+[[ -f $work/family/policy.json && ! -e $work/family/worker.json ]]
+login 123456 --login
+unset VM_ENROLL_FIXTURE
+printf '%s\n' '{"user_id":"fixture-owner","address":"fixture@example.invalid","start":"20261201T000000Z","end":"20261231T000000Z","calendars":[{"alias":"default","id":"original","title":"Mine","color":"FF0011"}]}' > "$work/mounts"
+mv "$work/calendars.json" "$work/missing"
+deny --dav-candidate "$work/dav" "$work/mounts"
+[[ ! -e $work/dav/candidate.json ]]
+mv "$work/missing" "$work/calendars.json"
+silent --dav-candidate "$work/dav" "$work/mounts"
+[[ -s $work/dav/candidate.json ]]
+echo 'Native enrollment, renewal, access review, DAV and migration fixtures passed.'
