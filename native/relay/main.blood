@@ -1,0 +1,81 @@
+namespace relay
+
+// One stream in each direction. Never parse, log or retry a request.
+struct Buffer {
+    data:std.bytes.Bytes,
+    pos:u64=0,
+    end:u64=0,
+}
+
+fn fill(mut b:Buffer,fd:i32) -> bool needs {std.os.Libc} fails {std.os.Errno} {
+    let n=try {std.os.Libc.read(fd,mut b.data.slice_mut(0,b.data.len()))?}
+        catch {err=>if err.code==std.os.EAGAIN || err.code==std.os.EINTR {return true} else {fail err}}
+    b.pos=0
+    b.end=n.to_u64()
+    n!=0
+}
+
+fn transfer(socket:std.os.Fd) -> bool needs {std.os.Libc} fails {std.os.Errno} {
+    let raw=socket.borrow().raw_fd()
+    if raw<3 {return false}
+    let input=Buffer {data:std.bytes.Bytes.zeroed(16384)}
+    let output=Buffer {data:std.bytes.Bytes.zeroed(16384)}
+    let open=true
+    loop {
+        let receive=output.pos==output.end
+        let send=input.pos<input.end
+        let events:i16=if receive {std.os.POLLIN} else {0}
+        if send {events=events | std.os.POLLOUT}
+        let fds=std.os.poll_batch(if events==0 {-1} else {raw},events)
+        fds.items[1]=std.os.PollFd {fd:if open && !send {0} else {-1},events:std.os.POLLIN,revents:0}
+        fds.items[2]=std.os.PollFd {fd:if receive {-1} else {1},events:std.os.POLLOUT,revents:0}
+        let _=try {std.os.Libc.poll(mut fds,std.ffi.CNfds.from_u64(3),-1)?} catch {err=>if err.code==std.os.EINTR {continue} else {fail err}}
+        if fds.items[2].revents!=0 {
+            // POSIX guarantees at least PIPE_BUF (512) after writable readiness.
+            let limit=std.num.min(output.end,output.pos+512)
+            let n=try {std.os.Libc.write(1,output.data.view_range(output.pos,limit))?}
+                catch {err=>if err.code==std.os.EAGAIN || err.code==std.os.EINTR {continue} else {fail err}}
+            if n<=0 {return false}
+            output.pos+=n.to_u64()
+        }
+        let ready=fds.items[0].revents
+        if receive && ready & (std.os.POLLIN | std.os.POLLHUP | std.os.POLLERR)!=0 {
+            if !fill(mut output,raw)? {return !send}
+        }
+        if send && ready & std.os.POLLOUT!=0 {
+            let n=try {std.os.send(socket,input.data.view_range(input.pos,input.end))?}
+                catch {err=>if err.code==std.os.EAGAIN || err.code==std.os.EINTR {continue} else {fail err}}
+            if n==0 {return false}
+            input.pos+=n
+        }
+        if fds.items[1].revents!=0 && !fill(mut input,0)? {
+            open=false
+            std.os.shutdown_write(socket)?
+        }
+    }
+}
+
+fn run(path:str) -> bool needs {std.os.Libc} fails {std.os.Errno} {
+    let socket=std.os.unix_connect_nonblocking(path)?
+    defer std.os.close(move socket)?
+    transfer(socket)?
+}
+
+pub fn main() -> u8 needs {std.os.Libc,std.sys.Env} {
+    if !std.os.args().is_empty() {return 2}
+    if run("/run/vultimail.sock") ?? false {0} else {1}
+}
+
+test "drain the last bytes before observing peer EOF" {
+    provide {std.os.Libc} {
+        let (client,server)=std.os.unix_pair_nonblocking()?
+        defer std.os.close(move client)?
+        defer std.os.close(move server)?
+        let b=Buffer {data:std.bytes.Bytes.zeroed(64)}
+        assert fill(mut b,client.borrow().raw_fd())? && b.end==0
+        assert std.os.send(server,std.bytes.of_str("reply\n"))?==6
+        std.os.shutdown_write(server)?
+        assert fill(mut b,client.borrow().raw_fd())? && b.end==6
+        assert !fill(mut b,client.borrow().raw_fd())?
+    }
+}

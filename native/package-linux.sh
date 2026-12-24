@@ -38,14 +38,15 @@ install -m755 proton/build/vultimail-{auth,aliases} "$root/libexec/"
 native/build-tools.sh "$PWD/$root/libexec/vultimail-tools"
 if grep -aq VULTIMAIL_TOOLS_RELAY "$root/libexec/vultimail-tools"; then exit 1; fi
 install -m755 dav-blood/davpilot "$root/libexec/vultimail-dav-blood"
-for file in "$root/install" "$root"/libexec/*; do
+native/build-relay.sh "$PWD/$root/vultimail-mcp"
+for file in "$root/install" "$root/vultimail-mcp" "$root"/libexec/*; do
     [[ $(od -An -tx1 -j18 -N2 "$file" | tr -d ' \n') == "$machine" ]]
     readelf -d "$file" > "$stage/linked"
     if grep -qi python "$stage/linked"; then exit 1; fi
 done
 install -m644 proton/deploy/vultimail-{auth.service,auth@.service,aliases.socket,aliases@.service} dav-blood/deploy/vultimail-dav-blood.service "$root/systemd/user/"
 install -m644 native/system/* "$root/systemd/system/"
-install -m755 native/stage.sh deploy/vultimail-mcp "$root/"
+install -m755 native/stage.sh "$root/"
 native/package-guides.sh "$root"
 install -m644 proton/LICENSE proton/crypto/GO-SRP-LICENSE.txt deploy/PROTONLITE-NOTICES.md "$root/licenses/"
 (cd proton/crypto && GOWORK=off go list -mod=readonly -deps -f '{{with .Module}}{{if not .Main}}{{.Path}} {{.Version}} {{.Dir}}{{end}}{{end}}' . | sort -u) > "$stage/modules"

@@ -43,7 +43,12 @@ fn legacy_host(bot:str,uid:str) -> bool needs { std.os.Libc, std.sys.Process } f
     for unit in ["vultimail.socket","vultimail@.service"] {
         if !std.os.exists("/etc/systemd/system/$unit")? { return false }
     }
-    output(["/usr/bin/cmp","-s","vultimail-mcp","/usr/local/bin/vultimail-mcp"]).is_some()
+    // Migration keeps the current relay until an administrator cuts over.
+    let relay="/usr/local/bin/vultimail-mcp"
+    if !release_file(relay,"755")? {return false}
+    if output(["/usr/bin/cmp","-s","vultimail-mcp",relay.clone()]).is_some() {return true}
+    let digest=output(["/usr/bin/sha256sum",relay.clone()]) ?? return false
+    digest.starts_with("841da5787d389f3f951c38fa1e4acd545473d8ba3c7868b63fea48dd60904b56  ")
 }
 
 fn narrower(old:Scope, next:Scope) -> bool {

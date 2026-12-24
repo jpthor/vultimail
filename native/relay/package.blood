@@ -1,0 +1,6 @@
+Package {
+    name: "relay"
+    version: "0.1.0"
+    entry: "relay.main"
+    ffi: .Some { value: Ffi { symbols: [] } }
+}
