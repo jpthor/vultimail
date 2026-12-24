@@ -13,7 +13,7 @@ priv fn transport_route(parts: Vec<str>, pattern: str) -> bool {
     true
 }
 
-// The Python session verifies the fixed HTTPS origin before calling us.
+// The native transport uses a fixed HTTPS origin.
 // Only a route and coarse request flags are required, never the body.
 priv fn transport_allowed(args: std.json.DocNode) -> bool {
     let method = provider_string(args, "method")

@@ -22,6 +22,7 @@ proton/aliases/build.sh --mock
 tests/check_aliases.sh
 proton/aliases/build.sh
 (cd dav-blood && blood pkg fetch && blood check && blood test && blood test --seeds 2000 && blood test --asan && blood test --release && blood build --release -o davpilot)
+VULTIDAV_BLOOD_BIN="$PWD/dav-blood/davpilot" go -C proton/crypto test -tags vmfixture -mod=readonly -count=1 -run ^TestCalendarOverride$ .
 stage=$(mktemp -d dist/.native.XXXXXXXX)
 trap 'rm -rf -- "$stage"' EXIT
 root="$stage/vultimail-native"
@@ -39,7 +40,7 @@ done
 install -m644 proton/deploy/vultimail-{auth.service,aliases.socket,aliases@.service} dav-blood/deploy/vultimail-dav-blood.service "$root/systemd/user/"
 install -m644 native/system/* "$root/systemd/system/"
 install -m755 native/stage.sh deploy/vultimail-mcp "$root/"
-install -m644 dav-blood/deploy/Caddyfile native/README.md "$root/"
+install -m644 dav-blood/deploy/Caddyfile native/README.md proton/ENROLLMENT.md "$root/"
 install -m644 proton/LICENSE proton/crypto/GO-SRP-LICENSE.txt deploy/PROTONLITE-NOTICES.md "$root/licenses/"
 (cd proton/crypto && GOWORK=off go list -mod=readonly -deps -f '{{with .Module}}{{if not .Main}}{{.Path}} {{.Version}} {{.Dir}}{{end}}{{end}}' . | sort -u) > "$stage/modules"
 while read -r module version directory; do
@@ -51,7 +52,7 @@ while read -r module version directory; do
     done
 done < "$stage/modules"
 install -m644 "$(go env GOROOT)/LICENSE" "$root/licenses/Go-LICENSE"
-(cd "$root" && sha256sum install stage.sh vultimail-mcp libexec/* systemd/system/* systemd/user/* licenses/* README.md Caddyfile > SHA256SUMS && sha256sum --check SHA256SUMS)
+(cd "$root" && sha256sum install stage.sh vultimail-mcp libexec/* systemd/system/* systemd/user/* licenses/* README.md ENROLLMENT.md Caddyfile > SHA256SUMS && sha256sum --check SHA256SUMS)
 dest="$PWD/$stage/check"
 (cd "$root" && ./install --stage "$dest" fixture)
 [[ -x $stage/check/home/fixture/.local/libexec/vultimail-auth ]]

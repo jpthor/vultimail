@@ -8,4 +8,5 @@ export VULTIMAIL_BLOOD_BIN="${VULTIMAIL_BLOOD_BIN:-$PWD/blood/vultimail}"
 tests/check_enrollment.sh
 tests/check_native_mcp.sh
 (cd proton/crypto && GOWORK=off go test -tags vmfixture -count=1 -run ^TestDriveACL$ .)
+VULTIDAV_BLOOD_BIN="$PWD/dav-blood/davpilot" go -C proton/crypto test -tags vmfixture -mod=readonly -count=1 -run ^TestCalendarOverride$ .
 proton/transport/build.sh

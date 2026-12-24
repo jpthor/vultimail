@@ -1,9 +1,8 @@
 # Native Linux installation
 
-Use a fresh Ubuntu or Debian systemd host on ARM64 or x86-64. This
+Use an Ubuntu or Debian systemd host on ARM64 or x86-64. This
 installer deploys the programs and units. Enrollment, private policy and
-activation are separate. It will refuse an existing VultiMail installation.
-It does not translate existing credentials, settings or approvals.
+activation are separate. Use the migration option for an existing systemd connector.
 
 ## Build from a trusted checkout
 
@@ -18,8 +17,7 @@ Run as a regular user from the repository root.
 
 The archive contains a Blood installer, four native service programs,
 systemd units, licenses, shell launchers and a sample TLS proxy configuration.
-Python is absent from the build, archive and runtime. The source checkout
-retains the reference implementation and its test harness.
+Python is absent from the build, archive and runtime.
 
 ## Install on a fresh host
 
@@ -42,13 +40,55 @@ Restart the bot login to pick up group membership. On error inspect any
 partially installed files and accounts before retrying. There is no
 automatic rollback.
 
-The services remain disabled. Before enabling any units, the owner must
-prepare private settings, including a protected Proton session, a matching
-worker_uid and root-owned /etc/vultimail/config.json for the worker.
-Consult proton/AUTHENTICATED.md, proton/aliases/README.md, dav-blood/README.md
-and native/COVERAGE.md in the source tree. Never give the worker the owner's
-credentials. External DAV also needs a TLS proxy. Live interoperability
-and automated native enrollment are pending.
+The services remain disabled. The human owner follows the private
+[enrollment instructions](../proton/ENROLLMENT.md) using the printed
+worker UID. An extracted archive includes ENROLLMENT.md. Never give the
+worker the owner credentials. External DAV needs a TLS proxy.
+Live interoperability still needs validation.
+
+## Migrate an existing systemd connector
+
+Append `--migrate` to the install command. The checked deployment requires
+the same owner UID, bot membership in vultimail-clients, the existing relay,
+standard units, a private root-owned configuration and owner-controlled
+adapter directory. The installer creates a second pair of system units,
+vultimail-native.socket and vultimail-native@.service, and a new
+/etc/vultimail-native directory. It leaves the existing installation intact.
+An existing /opt/vultimail-native directory blocks installation. This is
+a migration from the legacy systemd layout, not an in-place binary upgrade.
+
+The administrator exports only the existing worker scope with
+`/opt/vultimail-native/install --export-policy`. Redirect stdout into a
+private file with umask 077. Deliver the redacted export to the intended
+login owner with mode 0600. It contains the owner UID, permitted services,
+folders, grants and approved senders. The old IPC token is replaced by a
+placeholder. Consult ENROLLMENT.md for profile preparation, reauthentication
+and restrictions. The old session remains untouched.
+
+## Provision and switch
+
+The administrator reviews the scope and runs the following as root with
+a protected copy of the new worker file. Only the worker file is needed.
+
+```sh
+/opt/vultimail-native/install --configure < /private/path/worker.json
+```
+
+The command validates the owner UID and worker schema. Migration also
+checks the new scope against the original configuration and rejects
+reused tokens and broader permissions. The installer writes config.json
+once, in /etc/vultimail for a fresh installation or /etc/vultimail-native
+for migration. Resolve any failure before proceeding.
+
+Plan a maintenance window. Stop old clients, the old socket, the previous
+owner and any services using the same ports or sockets. Confirm the old
+adapter has stopped and released its socket. The owner can then reload
+their systemd user manager and start vultimail-auth.service. After verifying
+the owner is healthy the administrator can enable the selected socket.
+Use vultimail.socket on a fresh system or vultimail-native.socket for a
+migration. Both use /run/vultimail.sock and must never run concurrently.
+The old configuration remains available for rollback. Stop the new socket,
+workers and owner before reverting. No cutover is automatic.
 
 ## Inspect without installing
 
