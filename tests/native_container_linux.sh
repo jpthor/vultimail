@@ -56,7 +56,11 @@ deny() {
 }
 await_socket() {
     for _ in {1..250}; do
-        if [[ -S $1 ]]; then return; fi
+        if [[ -S $1 ]]; then
+            # Wait for publication after the root-only bind.
+            if [[ $1 == "$socket" && $(stat -c '%a:%U:%G' "$1") == 660:root:vultimail-clients ]]; then return; fi
+            if [[ $1 == "$alias_socket" && $(stat -c '%a:%U' "$1") == 666:fixtureowner ]]; then return; fi
+        fi
         kill -0 "$2"
         sleep .02
     done
@@ -122,6 +126,8 @@ done
 stop_legacy
 deny "$admin" --switch-container
 "$admin" --commit-access
+deny "$server" --worker
+[[ ! -e $socket ]]
 staged=/opt/vultimail-native/relays/native
 cp -p "$staged" "$d/native"
 printf 'X' | dd of="$staged" bs=1 count=1 conv=notrunc status=none
@@ -155,6 +161,7 @@ await_socket "$socket" "$pid"
 [[ $(stat -c '%a:%U:%G' "$socket") == 660:root:vultimail-clients ]]
 deny "$server" --worker
 deny "$admin" --restore-container
+deny flock -n -x /etc/vultimail-native true
 deny runuser -u fixtureowner -- "$relay" </dev/null
 timeout 15 runuser -u fixturebot -- "$relay" >"$d/rpc" <<'RPC'
 {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}
@@ -188,6 +195,8 @@ wait "$pid"
 printf 'X' | dd of="$staged" bs=1 count=1 conv=notrunc status=none
 "$admin" --restore-container
 sha256sum --quiet -c "$d/before"
+deny "$server" --worker
+[[ ! -e $socket ]]
 legacy
 stop_legacy
 echo 'Container migration, exact 23 grants, offline MCP, alias rejection and legacy rollback passed.'
