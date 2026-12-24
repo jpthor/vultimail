@@ -31,7 +31,7 @@ priv fn sdk_escape(s: str) -> str {
     s.replace("\\", "\\\\").replace("\n", "\\n").replace(",", "\\,").replace(";", "\\;")
 }
 
-priv fn sdk_unescape(s: str) -> str {
+fn sdk_unescape(s: str) -> str {
     let escaped = false
     let out = ""
     for c in s.chars() {

@@ -43,8 +43,9 @@ exercises the control flow. No production login or keyring is needed.
 
 Blood validates the API path and each allowed query key before dispatch.
 Account scope and permission checks belong to the authenticated owner.
-The transport accepts only an enumerated set of GETs and fixed authentication
-operations. It constrains HTTPS to the compiled Proton Mail origin, checks
+The transport accepts enumerated GETs, fixed authentication operations and
+four mail PUT endpoints for read status and labels. It constrains HTTPS to
+the compiled Proton Mail origin, checks
 certificates and hostnames, disables proxies, redirects and netrc, and never
 logs response data. The owner controls refresh and retries. The FFI returns
 one response through a 16 KiB initial span. Larger responses grow on demand
@@ -57,3 +58,31 @@ gate requires a confirmed server proof, completion of required second-factor
 checks, matching account and address, and an unlocked primary key. The
 verifier covers these decisions; it does not prove the security of the
 libraries, the remote endpoint or the entire application.
+
+## Mail operations
+
+The owner defaults to inbox metadata. Both the worker configuration and
+the owner's private policy must authorize a tool. The optional owner
+`folders` array selects system folders from `INBOX`, `Archive`, `Trash`,
+`Spam`, `Sent` and `Drafts`. An absent array selects only `INBOX`.
+The owner checks its own `grants` array independently of the worker.
+
+* `content` enables folder counts, paging, arrival cursors and encrypted
+  message bodies with attachment names. A full-text search decrypts at most
+  ten messages per request. Reads return up to 12,000 Unicode characters.
+  HTML messages receive a basic text projection. Nested MIME parts and
+  attachment data are unsupported.
+* `organize` permits single-message read status, star and folder changes.
+  Both source and destination must be enabled. Sent and Drafts cannot be
+  destinations. Delete moves to Trash. The service has no endpoint for
+  permanent removal.
+
+The worker receives folder-scoped opaque handles. Before reading or editing a
+message, the owner fetches its current ID, labels and sender and reapplies
+the folder and sender policy. The owner issues each PUT once and checks the
+provider's single-message result. An error can leave the result uncertain.
+Inspect the source folder before attempting another action.
+
+The [mail tests](../../tests/test_authenticated_mail.py) exercise only the
+mock-linked owner with temporary inputs and ephemeral OpenPGP keys. Real
+account and provider interoperability are unverified.

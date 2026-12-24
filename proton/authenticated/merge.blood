@@ -12,7 +12,7 @@ priv struct OpenPart {
     suffix: Vec<str> = [],
 }
 
-priv fn part_field(line: str) -> Option<(str, str)> {
+fn part_field(line: str) -> Option<(str, str)> {
     let quoted = false
     for i in 0..line.len() {
         let b = line.byte(i)

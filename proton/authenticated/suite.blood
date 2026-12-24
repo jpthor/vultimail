@@ -1,0 +1,115 @@
+namespace proton
+
+// The separate worker never receives full DAV records via the index API.
+fn suite_route(op: str, args: std.json.DocNode, worker: bool) -> bool {
+    op == "probe" || op == "calendar" ||
+    (op == "contacts" && (worker || !args.get("records").is_some())) ||
+    (worker && (op == "list_calendars" || op == "bound_calendar"))
+}
+
+fn suite_call(mut a: Account, op: str, args: std.json.DocNode) -> str needs { Vault, ProtonCurl, std.sys.Random } {
+    let probe = op == "probe"
+    if probe && !owner_fields(args,["service"]) { return "null" }
+    let target = if probe { provider_string(args,"service") } else { op.clone() }
+    if target == "contacts" && a.worker_contacts && a.contact_access {
+        return index_page(mut a,args,probe)
+    }
+    if !a.worker_calendar || a.calendar.is_empty() { return "null" }
+    if probe && target != "calendar" { return "null" }
+    if op == "list_calendars" { return dav_request(mut a,op,args) }
+    let request = obj(r#"{"supports_pins":true}"#)
+    let listing = dav_request(mut a,"list_calendars",request.root())
+    if listing == "null" { return "null" }
+    if probe { return r#"{"ok":true}"# }
+    let page = ""
+    if op == "calendar" {
+        let pin = binding(a,true)
+        let bound = obj("{\"action\":\"calendar\",\"fields\":${args.encode()},\"identity\":\"$pin\"}")
+        if bound.is_empty() { return "null" }
+        page = dav_request(mut a,"bound_calendar",bound.root())
+    } else if op == "bound_calendar" && provider_string(args,"action") == "calendar" {
+        page = dav_request(mut a,op,args)
+    } else { return "null" }
+    let doc = obj(page)
+    if doc.is_empty() { return "null" }
+    let .Some(rows) = doc.root().get("items") else { return "null" }
+    if !rows.is_array() || rows.len()>50 { return "null" }
+    let items: Vec<str> = []
+    let it = rows.elems()
+    while it.next(rows) is .Some(row) {
+        let handle = provider_string(row,"event_id")
+        let arg = obj("{\"path\":${quoted(handle)}}")
+        let event = obj(read_resource(mut a,arg.root(),true))
+        if event.is_empty() { return "null" }
+        let .Some(summary) = event_summary(provider_string(event.root(),"content")) else { return "null" }
+        let (title,all_day) = summary
+        let start = unsigned_arg(row,"start_epoch",0)
+        let end = unsigned_arg(row,"end_epoch",0)
+        items.push("{\"title\":${quoted(title)},\"start_epoch\":$start,\"end_epoch\":$end,\"all_day\":$all_day}")
+    }
+    let more = provider_bool(doc.root(),"more")
+    "{\"items\":[${std.text.join(items,",")}],\"more\":$more}"
+}
+
+fn event_summary(ics: str) -> Option<(str,bool)> {
+    let inside = false
+    let depth = 0u64
+    let title = ""
+    let day = false
+    let content = ics.replace("\r\n ","").replace("\r\n\t","")
+    for line in content.split("\r\n") {
+        let .Some((key,value)) = part_field(line) else { continue }
+        if key == "BEGIN" {
+            if inside { depth += 1 }
+            else if std.text.upper(value) == "VEVENT" { inside = true }
+        } else if inside && key == "END" {
+            if depth > 0 { depth -= 1 }
+            else if std.text.upper(value) == "VEVENT" { return .Some((move title,day)) }
+        } else if inside && depth == 0 {
+            if key == "SUMMARY" { title = clean_text(sdk_unescape(value),400) }
+            if key == "DTSTART" { day = value.len()==8 }
+        }
+    }
+    .None
+}
+
+fn index_page(mut a: Account, args: std.json.DocNode, probe: bool) -> str needs { Vault, ProtonCurl, std.sys.Random } {
+    if !probe && !owner_fields(args,["limit","offset","query"]) { return "null" }
+    let limit = unsigned_arg(args,"limit",0)
+    let offset = unsigned_arg(args,"offset",0)
+    if !probe && (limit<1 || limit>50 || offset>100000) { return "null" }
+    if args.get("query") is .Some(q) && !q.is_str() { return "null" }
+    if args.get("offset") is .Some(n) && n.as_u64().is_none() { return "null" }
+    let query = filter_fold(provider_string(args,"query"))
+    if std.text.char_count(query)>160 { return "null" }
+    let items: Vec<str> = []
+    let count = 0u64
+    for page in 0u64..101 {
+        let doc = obj(fetch(mut a,"/contacts/v4/contacts/emails?PageSize=1000&Page=$page"))
+        if doc.is_empty() { return "null" }
+        let .Some(rows) = doc.root().get("ContactEmails") else { return "null" }
+        if !rows.is_array() || rows.len()>1000 { return "null" }
+        if probe { return r#"{"ok":true}"# }
+        let it = rows.elems()
+        while it.next(rows) is .Some(row) {
+            let name = clean_text(provider_string(row,"Name"),400)
+            let email = clean_text(provider_string(row,"Email"),400)
+            if !filter_fold("$name $email").contains(query) { continue }
+            count += 1
+            if count <= offset { continue }
+            if items.len() == limit { return "{\"items\":[${std.text.join(items,",")}],\"more\":true}" }
+            items.push("{\"name\":${quoted(name)},\"email\":${quoted(email)}}")
+        }
+        let seen = page*1000 + rows.len()
+        let total = unsigned_arg(doc.root(),"Total",seen)
+        if seen == total { return "{\"items\":[${std.text.join(items,",")}],\"more\":false}" }
+        if total < seen || rows.len()!=1000 { return "null" }
+    }
+    "null"
+}
+
+test "calendar summaries ignore alarm contents and handle folded titles" {
+    let .Some((title,day)) = event_summary("BEGIN:VEVENT\r\nDTSTART;VALUE=DATE:20261224\r\nSUMMARY:Meet\r\n ing\r\nBEGIN:VALARM\r\nSUMMARY:Other\r\nEND:VALARM\r\nEND:VEVENT\r\n") else { assert false; return }
+    assert day && title == "Meeting"
+    assert event_summary("").is_none()
+}

@@ -16,7 +16,7 @@ MOCK = os.getenv("VULTIMAIL_AUTH_MOCK_BIN")
 
 @unittest.skipUnless(WORKER and MOCK, "requires the Blood worker and mock-linked owner")
 class AuthenticatedMCP(unittest.TestCase):
-    def roundtrip(self, *, expired=False, **policy):
+    def roundtrip(self, *, expired=False, suite=False, **policy):
         owner_bin = Path(MOCK).resolve(strict=True)
         self.assertEqual(owner_bin.name, "vultimail-auth-mock")
         worker = Path(WORKER).resolve(strict=True)
@@ -24,13 +24,27 @@ class AuthenticatedMCP(unittest.TestCase):
             root = Path(directory)
             env = prepare(root, expired=expired)
             env["PATH"] = ""
+            if suite:
+                emails = [
+                    {
+                        "Name": "Test Person",
+                        "Email": ADDRESS,
+                        "ContactID": "private-id",
+                    },
+                    {"Name": "Another Person", "Email": "second@example.invalid"},
+                ]
+                path = root / "emails.json"
+                path.write_text(
+                    json.dumps({"Code": 1000, "Total": 2, "ContactEmails": emails})
+                )
+                path.chmod(0o600)
             if policy:
                 file = root / "policy.json"
                 file.write_text(json.dumps({**json.loads(file.read_text()), **policy}))
             scope = {
                 "uid": os.getuid(),
                 "token": TOKEN,
-                "services": [],
+                "services": ["calendar", "contacts"] if suite else [],
                 "grants": [],
                 "folders": ["INBOX"],
             }
@@ -49,6 +63,16 @@ class AuthenticatedMCP(unittest.TestCase):
             ]
             for ident, (name, args) in enumerate(
                 [
+                    ("capabilities", {"check_services": True}),
+                    ("list_contacts", {"limit": 1}),
+                    ("search_contacts", {"query": "TEST person"}),
+                    (
+                        "list_events",
+                        {"start": "20261224T000000Z", "end": "20261225T000000Z"},
+                    ),
+                ]
+                if suite
+                else [
                     ("list_unread_emails", {}),
                     ("search_emails", {"query": "synthetic"}),
                     ("search_emails", {"query": "missing"}),
@@ -105,6 +129,11 @@ class AuthenticatedMCP(unittest.TestCase):
                 self.assertFalse(private in reply.stdout or private in reply.stderr)
             self.assertNotIn("Synthetic message", reply.stderr)
             out = [json.loads(line) for line in reply.stdout.splitlines()]
+            if suite:
+                self.assertNotIn("private-id", reply.stdout)
+                self.assertNotIn("SharedKeyPacket", reply.stdout)
+                self.assertEqual([m["id"] for m in out], list(range(1, 7)))
+                return [m["result"] for m in out[2:]]
             self.assertEqual([m["id"] for m in out], list(range(1, 8)))
             names = {t["name"] for t in out[1]["result"]["tools"]}
             self.assertTrue({"list_unread_emails", "search_emails"} <= names)
@@ -116,6 +145,25 @@ class AuthenticatedMCP(unittest.TestCase):
             for denied in out[5:]:
                 self.assertTrue("error" in denied or denied["result"]["isError"])
             return [m["result"] for m in out[2:5]]
+
+    def test_worker_summary_services(self):
+        caps, contacts, search, events = self.roundtrip(
+            suite=True, worker_contacts=True, worker_calendar=True
+        )
+        self.assertIn("connected", json.dumps(caps["structuredContent"]))
+        expected = [{"name": "Test Person", "email": ADDRESS}]
+        self.assertEqual(contacts["structuredContent"]["items"], expected)
+        self.assertTrue(contacts["structuredContent"]["more"])
+        self.assertEqual(search["structuredContent"]["items"], expected)
+        self.assertFalse(search["structuredContent"]["more"])
+        (event,) = events["structuredContent"]["items"]
+        self.assertEqual(event["title"], "Fixture meeting")
+        self.assertNotIn("event_id", event)
+
+    def test_dav_permissions_do_not_grant_worker_summaries(self):
+        caps, *calls = self.roundtrip(suite=True)
+        self.assertIn("unavailable", json.dumps(caps["structuredContent"]))
+        self.assertTrue(all(item["isError"] for item in calls))
 
     def test_bound_metadata_after_refresh(self):
         unread, found, empty = self.roundtrip(expired=True)

@@ -65,6 +65,7 @@ uint64_t vm_proton_https(const uint8_t *uid, size_t uid_len,
         else if (EQ(route,len,"/calendar/v1")) file = "calendars";
         else if (contains(route,len,"/mail/v4/messages?")) file = "messages";
         else if (contains(route,len,"/contacts/v4/contacts?")) file = "contacts";
+        else if (contains(route,len,"/contacts/v4/contacts/emails?")) file = "emails";
         else if (contains(route,len,"/contacts/v4/contacts/")) file = "contact";
         else if (contains(route,len,"/bootstrap")) file = "bootstrap";
         else if (contains(route,len,"/events?")) file = "events";

@@ -41,7 +41,7 @@ priv fn http_query(kind: str, query: str) -> bool {
         let value = part[pair[0].len() + 1..part.len()]
         let valid = match pair[0] {
             "Page" => http_decimal(value, 10000),
-            "PageSize" => value == "100" || (kind == "contacts" && value == "500"),
+            "PageSize" => value == "100" || (kind == "index" && value == "1000") || (kind == "contacts" && value == "500"),
             "LabelID" => kind == "mail" && valid_handle(value),
             "Sort" => kind == "mail" && value == "Time",
             "Desc" | "Unread" => kind == "mail" && value == "1",
@@ -67,6 +67,7 @@ fn http_read_route(route: str) -> bool {
         return plain
     }
     if path == "/mail/v4/messages" { return !plain && http_query("mail", fields[1]) }
+    if path == "/contacts/v4/contacts/emails" { return !plain && http_query("index", fields[1]) }
     if path == "/contacts/v4/contacts" { return !plain && http_query("contacts", fields[1]) }
     let parts = path.split("/")
     if parts.len() < 5 || parts[0] != "" { return false }
