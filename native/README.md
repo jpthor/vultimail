@@ -6,23 +6,33 @@ activation are separate. Use the migration option for an existing systemd connec
 
 ## Build from a trusted checkout
 
-Use Blood 0.0.22, Go 1.25+ with cgo, a C compiler, libcurl, OpenSSL and SQLite development
-files, binutils, the Clang AddressSanitizer runtime (libclang-rt-18-dev on
-Ubuntu 24.04) and standard GNU tools. The first build fetches dependencies.
-Run as a regular user from the repository root.
+Use Blood 0.0.22, Go 1.25+ with cgo and the Clang AddressSanitizer runtime.
+On Ubuntu 24.04 install `build-essential pkg-config autoconf automake libtool
+libcurl4-openssl-dev libssl-dev libsqlite3-dev zlib1g-dev clang-18
+libclang-rt-18-dev`. Enable matching Ubuntu source repositories (`deb-src`)
+and refresh the package indexes. The release build uses `apt-get source curl`
+to build a distribution-patched HTTP(S) client with OpenSSL and zlib.
+Alternatively set `VULTIMAIL_CURL_SOURCE` to an absolute path to a trusted,
+clean, patched curl source directory containing its configure script.
+The first build fetches dependencies. Run as a regular user from the repository root.
 
 ```sh
 ./install.sh --build
 ```
 
 The archive contains a Blood installer, four native service programs, the import and backup utility,
-systemd units, licenses, shell launchers and a sample TLS proxy configuration.
-Python is absent from the build, archive and runtime.
+the Blood stdio relay, systemd units, licenses, a staging script and a sample
+TLS proxy configuration. The DAV server generates its own QR codes.
+The release statically links SQLite, curl, OpenSSL and zlib where used.
+The release check rejects shared third-party libraries in all seven executables.
+Rebuild and redeploy when those libraries receive security updates.
+Python is absent from the application and runtime.
 
 ## Install on a fresh host
 
-Install socat, GnuPG, tzdata, libcurl, libcrypto (OpenSSL 3), libsqlite3 and trusted CA certificates.
-The optional `qrencode` program renders DAV pairing codes. Provide
+Install GnuPG, tzdata and trusted CA certificates. Use a glibc system with
+systemd, Bash and standard system administration tools. No separate relay
+or QR renderer is needed. Provide
 two different existing unprivileged accounts. Use trusted source and
 archives only. Verify the archive digest independently before extracting.
 The included checksums detect corruption but cannot authenticate a release.
@@ -87,7 +97,12 @@ for migration. Resolve any failure before proceeding.
 
 Plan a maintenance window. Stop old clients, the old socket, the previous
 owner and any services using the same ports or sockets. Confirm the old
-adapter has stopped and released its socket. The owner can then reload
+adapter has stopped and released its socket. On a migration the installer
+deliberately preserves the shared legacy relay. During the maintenance window,
+save an administrator-only backup of `/usr/local/bin/vultimail-mcp`, then
+install the verified archive's `vultimail-mcp` there as root with mode 0755.
+Restore the backup if rolling back. Fresh native installs and their upgrades
+install the compiled relay directly. The owner can then reload
 their systemd user manager and start vultimail-auth.service. After verifying
 the owner is healthy the administrator can enable the selected socket.
 Use vultimail.socket on a fresh system or vultimail-native.socket for a

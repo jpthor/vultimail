@@ -8,6 +8,13 @@ case "$(uname -sm)" in
     'Linux aarch64') arch=arm64; machine=b700 ;;
     *) exit 2 ;;
 esac
+mkdir -p dist
+stage=$(mktemp -d dist/.native.XXXXXXXX)
+trap 'rm -rf -- "$stage"' EXIT
+export VM_STATIC_LIBS="$PWD/$stage/static"
+mkdir "$VM_STATIC_LIBS"
+native/static-libs.sh "$VM_STATIC_LIBS"
+(cd native/alias-fixture && blood check && blood test && blood build --release -o ../../dist/test-alias-peer)
 blood/build-linux.sh
 blood/verify-linux.sh
 tests/verify_worker.sh
@@ -23,8 +30,6 @@ proton/aliases/build.sh
 (cd dav-blood && blood pkg fetch && blood check && blood test && blood test --seeds 2000 && blood test --asan && blood test --release && blood build --release -o davpilot)
 VULTIDAV_BLOOD_BIN="$PWD/dav-blood/davpilot" go test -count=1 dav-blood/gateway_test.go
 VULTIDAV_BLOOD_BIN="$PWD/dav-blood/davpilot" GOWORK=off go -C proton/crypto test -tags vmfixture -mod=readonly -count=1 .
-stage=$(mktemp -d dist/.native.XXXXXXXX)
-trap 'rm -rf -- "$stage"' EXIT
 root="$stage/vultimail-native"
 mkdir -p "$root"
 native/build-installer.sh "$PWD/$root/install"
@@ -38,15 +43,20 @@ install -m755 proton/build/vultimail-{auth,aliases} "$root/libexec/"
 native/build-tools.sh "$PWD/$root/libexec/vultimail-tools"
 if grep -aq VULTIMAIL_TOOLS_RELAY "$root/libexec/vultimail-tools"; then exit 1; fi
 install -m755 dav-blood/davpilot "$root/libexec/vultimail-dav-blood"
-for file in "$root/install" "$root"/libexec/*; do
+native/build-relay.sh "$PWD/$root/vultimail-mcp"
+for file in "$root/install" "$root/vultimail-mcp" "$root"/libexec/*; do
     [[ $(od -An -tx1 -j18 -N2 "$file" | tr -d ' \n') == "$machine" ]]
     readelf -d "$file" > "$stage/linked"
-    if grep -qi python "$stage/linked"; then exit 1; fi
+    if grep '(NEEDED)' "$stage/linked" | grep -Ev '\[(lib(c|m|dl|pthread|rt|gcc_s|resolv)|ld-linux[-a-z0-9_]+)\.so\.[0-9]+\]'; then
+        echo "Unexpected shared dependency in $file" >&2
+        exit 1
+    fi
 done
 install -m644 proton/deploy/vultimail-{auth.service,auth@.service,aliases.socket,aliases@.service} dav-blood/deploy/vultimail-dav-blood.service "$root/systemd/user/"
 install -m644 native/system/* "$root/systemd/system/"
-install -m755 native/stage.sh deploy/vultimail-mcp "$root/"
+install -m755 native/stage.sh "$root/"
 native/package-guides.sh "$root"
+install -m644 "$VM_STATIC_LIBS"/licenses/* "$root/licenses/"
 install -m644 proton/LICENSE proton/crypto/GO-SRP-LICENSE.txt deploy/PROTONLITE-NOTICES.md "$root/licenses/"
 (cd proton/crypto && GOWORK=off go list -mod=readonly -deps -f '{{with .Module}}{{if not .Main}}{{.Path}} {{.Version}} {{.Dir}}{{end}}{{end}}' . | sort -u) > "$stage/modules"
 while read -r module version directory; do

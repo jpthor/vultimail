@@ -1,23 +1,291 @@
 namespace davpilot
 
-// Feed the setup URI over a pipe. Never place its bearer ticket in argv,
-// environment, temporary files, command diagnostics or a child shell.
-fn setup_qr(uri:str,svg:bool) -> str needs {std.sys.Process} {
-    if !uri.starts_with("davx5://setup?config=https://") || !uri.ends_with(".json") || uri.len()>512 {return ""}
-    for path in ["/usr/bin/qrencode","/opt/homebrew/bin/qrencode","/usr/local/bin/qrencode"] {
-        let cmd=std.sys.command(path)
-        cmd.args=["-t",if svg {"SVG"} else {"UTF8"},"-o","-"]
-        cmd.env=.Some(["LC_ALL=C"])
-        cmd.timeout_ns=2000000000
-        let opts=std.sys.SpawnOptions {stdin:.Pipe,stdout:.Capture,stderr:.Null,own_group:true,reset_sigpipe:true}
-        let child=std.sys.spawn_io(cmd,opts) ?? continue
-        let plain=std.bytes.of_str(uri)
-        child.write_all(plain.view_of()) ?? {child.abort();return ""}
-        let result=child.close() ?? return ""
-        if result.status!=(std.sys.Exit.Code {code:0}) || result.stdout.len()>524288 {return ""}
-        if !svg {return result.stdout.clone()}
-        let image=std.bytes.of_str(result.stdout)
-        return "data:image/svg+xml;base64,${std.enc.base64_str(image.view_of(),.Standard)}"
+// QR Model 2, byte mode and error correction L. Each row describes the
+// data capacity in codewords, number of RS blocks, parity per block and
+// alignment centers. Long blocks follow short blocks during interleaving.
+struct QrSpec {
+    v:u64, data:u64, blocks:u64, parity:u64, centers:Vec<u64>,
+}
+fn qr_spec(n:u64) -> QrSpec {
+    if n<=106 {return QrSpec {v:5,data:108,blocks:1,parity:26,centers:[6,30]}}
+    if n<=192 {return QrSpec {v:8,data:194,blocks:2,parity:24,centers:[6,24,42]}}
+    if n<=271 {return QrSpec {v:10,data:274,blocks:4,parity:18,centers:[6,28,50]}}
+    QrSpec {v:15,data:523,blocks:6,parity:22,centers:[6,26,48,70]}
+}
+
+priv fn qr_mul(a:u64,b:u64) -> u64 {
+    let x=a
+    let r=0u64
+    for i in 0..8 {
+        if ((b>>i)&1)!=0 {r=r^x}
+        x=x<<1
+        if x>=256 {x=x^0x11d}
     }
-    ""
+    r
+}
+
+priv fn qr_parity(data:Vec<u64>,degree:u64) -> Vec<u64> {
+    let poly:Vec<u64>=[1]
+    let root=1u64
+    for i in 0..degree {
+        poly.push(0)
+        for j in 0..i+1 {
+            let k=i+1-j
+            poly[k]=poly[k]^qr_mul(poly[k-1],root)
+        }
+        root=qr_mul(root,2)
+    }
+    let work=data.clone()
+    for i in 0..degree {work.push(0)}
+    for i in 0..data.len() {
+        let top=work[i]
+        for j in 1..degree+1 {work[i+j]=work[i+j]^qr_mul(poly[j],top)}
+    }
+    work.slice(data.len(),work.len())
+}
+
+priv fn qr_bits(mut bits:Vec<u64>,value:u64,n:u64) {
+    for i in 0..n {bits.push((value>>(n-i-1))&1)}
+}
+
+fn qr_stream(uri:str,s:QrSpec) -> Vec<u64> {
+    let payload:Vec<u64>=[]
+    qr_bits(mut payload,4,4)
+    qr_bits(mut payload,uri.len(),if s.v<10 {8} else {16})
+    for b in std.bytes.of_str(uri) {qr_bits(mut payload,b.to_u64(),8)}
+    qr_bits(mut payload,0,4)
+    let data:Vec<u64>=[]
+    for i in 0..payload.len()/8 {
+        let value=0u64
+        for j in 0..8 {value=value*2+payload[i*8+j]}
+        data.push(value)
+    }
+    let pad=data.len()
+    for i in pad..s.data {data.push(if (i-pad)%2==0 {236} else {17})}
+    let short=s.data/s.blocks
+    let count=s.blocks-s.data%s.blocks
+    let blocks:Vec<Vec<u64>>=[]
+    let checks:Vec<Vec<u64>>=[]
+    let start=0u64
+    for i in 0..s.blocks {
+        let stop=start+short+if i<count {0} else {1}
+        let row=data.slice(start,stop)
+        checks.push(qr_parity(row,s.parity))
+        blocks.push(move row)
+        start=stop
+    }
+    let stream:Vec<u64>=[]
+    for i in 0..short+1 {
+        for row in blocks {if i<row.len() {qr_bits(mut stream,row[i],8)}}
+    }
+    for i in 0..s.parity {
+        for row in checks {qr_bits(mut stream,row[i],8)}
+    }
+    stream
+}
+
+priv fn qr_bch(value:u64,bits:u64,generator:u64) -> u64 {
+    let r=value
+    for i in 0..bits {
+        r=r<<1
+        if r>=(1u64<<bits) {r=r^generator}
+    }
+    (value<<bits)|r
+}
+
+priv fn qr_format(mut cells:Vec<u64>,n:u64,mask:u64) {
+    let bits=qr_bch(8+mask,10,0x537)^0x5412
+    for i in 0..15 {
+        let b=(bits>>i)&1
+        let j=if i<6 {i} else {i+1}
+        if i<8 {cells[j*n+8]=b;cells[8*n+n-1-i]=b}
+        else {
+            let x=if i==8 {7u64} else {14-i}
+            cells[8*n+x]=b
+            cells[(n-15+i)*n+8]=b
+        }
+    }
+    cells[(n-8)*n+8]=1
+}
+
+priv fn qr_dist(a:u64,b:u64) -> u64 {if a>b {a-b} else {b-a}}
+
+priv fn qr_fixed(s:QrSpec,n:u64) -> Vec<u64> {
+    let cells:Vec<u64>=[]
+    for i in 0..n*n {cells.push(2)}
+    for i in 0..n {
+        cells[6*n+i]=1-i%2
+        cells[i*n+6]=1-i%2
+    }
+    for corner in 0..3 {
+        let left=if corner==1 {n-8} else {0u64}
+        let top=if corner==2 {n-8} else {0u64}
+        for y in top..top+8 {
+            for x in left..left+8 {
+                let d=std.num.max(qr_dist(x,if left==0 {3} else {n-4}),qr_dist(y,if top==0 {3} else {n-4}))
+                cells[y*n+x]=if d==4 || d==2 {0} else {1}
+            }
+        }
+    }
+    for y in s.centers {
+        for x in s.centers {
+            if (x==6 && (y==6 || y==n-7)) || (x==n-7 && y==6) {continue}
+            for j in y-2..y+3 {
+                for i in x-2..x+3 {
+                    cells[j*n+i]=if std.num.max(qr_dist(x,i),qr_dist(y,j))==1 {0} else {1}
+                }
+            }
+        }
+    }
+    if s.v>=7 {
+        let bits=qr_bch(s.v,12,0x1f25)
+        for i in 0..18 {
+            let x=n-11+i%3
+            let y=i/3
+            cells[y*n+x]=(bits>>i)&1
+            cells[x*n+y]=(bits>>i)&1
+        }
+    }
+    qr_format(mut cells,n,0)
+    cells
+}
+
+priv fn qr_mask(x:u64,y:u64,m:u64) -> bool {
+    match m {
+        0=>(x+y)%2==0,
+        1=>y%2==0,
+        2=>x%3==0,
+        3=>(x+y)%3==0,
+        4=>(y/2+x/3)%2==0,
+        5=>x*y%2+x*y%3==0,
+        6=>(x*y%2+x*y%3)%2==0,
+        _=>((x+y)%2+x*y%3)%2==0,
+    }
+}
+
+priv fn qr_score(grid:Vec<u64>,n:u64) -> u64 {
+    let score=0u64
+    let dark=0u64
+    for i in 0..n {
+        for transpose in [false,true] {
+            let prev=2u64
+            let run=0u64
+            let window=0u64
+            for j in 0..n {
+                let k=if transpose {j*n+i} else {i*n+j}
+                let b=grid[k]
+                if !transpose {
+                    dark+=b
+                    if i>0 && j>0 && grid[k-1]==b && grid[k-n]==b && grid[k-n-1]==b {score+=3}
+                }
+                run=if b==prev {run+1} else {1}
+                prev=b
+                if run==5 {score+=3} else if run>5 {score+=1}
+                window=(window*2+b)&2047
+                if j>=10 && (window==0x05d || window==0x5d0) {score+=40}
+            }
+        }
+    }
+    score+10*(qr_dist(dark*20,n*n*10)/(n*n))
+}
+
+fn qr_matrix(text:str) -> Vec<u64> {
+    if text.len()>512 {return []}
+    let s=qr_spec(text.len())
+    let n=17+s.v*4
+    let base=qr_fixed(s,n)
+    let bits=qr_stream(text,s)
+    let best:Vec<u64>=[]
+    let low=std.u64.MAX
+    for mask in 0..8 {
+        let grid=base.clone()
+        qr_format(mut grid,n,mask)
+        let at=0u64
+        let right=n-1
+        let up=true
+        while right>0 {
+            if right==6 {right=5}
+            for i in 0..n {
+                let y=if up {n-1-i} else {i}
+                for x in [right,right-1] {
+                    let k=n*y+x
+                    if grid[k]!=2 {continue}
+                    let bit=if at<bits.len() {bits[at]} else {0u64}
+                    grid[k]=if qr_mask(x,y,mask) {1-bit} else {bit}
+                    at+=1
+                }
+            }
+            if right==1 {break}
+            right-=2
+            up=!up
+        }
+        if at<bits.len() || at-bits.len()>7 {return []}
+        let score=qr_score(grid,n)
+        if score<low {best=move grid;low=score}
+    }
+    best
+}
+
+fn setup_qr(uri:str,svg:bool) -> str {
+    if !uri.starts_with("davx5://setup?config=https://") || !uri.ends_with(".json") || uri.len()>512 {return ""}
+    let n=17+qr_spec(uri.len()).v*4
+    let cells=qr_matrix(uri)
+    if cells.len()!=n*n {return ""}
+    let side=n+8
+    if svg {
+        let markup="<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 $side $side\" shape-rendering=\"crispEdges\"><rect width=\"100%\" height=\"100%\" fill=\"white\"/><path fill=\"black\" d=\""
+        for y in 0..n {
+            for x in 0..n {
+                if cells[y*n+x]==1 {markup.push("M${x+4} ${y+4}h1v1h-1z")}
+            }
+        }
+        markup.push("\"/></svg>")
+        let bytes=std.bytes.of_str(markup)
+        return "data:image/svg+xml;base64,${std.enc.base64_str(bytes.view_of(),.Standard)}"
+    }
+    // White quiet zone on all four sides, two module rows per terminal row.
+    let out=""
+    for pair in 0..(side+1)/2 {
+        let y=pair*2
+        for x in 0..side {
+            let top=x>=4 && x<n+4 && y>=4 && y<n+4 && cells[(y-4)*n+x-4]==1
+            let bottom=x>=4 && x<n+4 && y>=3 && y<n+3 && cells[(y-3)*n+x-4]==1
+            out.push(if top {if bottom {" "} else {"▄"}} else {if bottom {"▀"} else {"█"}})
+        }
+        out.push("\n")
+    }
+    out
+}
+
+// Regression vectors independently decoded with ZBar. Pin every module
+// inside the four-module border, including format and version metadata.
+test "DAVx5 pairing matrices at each capacity boundary" {
+    let hashes=[
+        "a6a79b57836239cb8826438b9bbcd83816e011f5698e9465003aaa486fd4deb3",
+        "065945f8b608a665d6ff76b0f73520a4413c7bd4af0f262e1309c19a89553394",
+        "e235ae1ca35b1ca7483c77864a6f9324eb4ba5c7cec1f6d75f1cc73ae79cc10f",
+        "6e61eaa61cf1ee2dd29ff68520a6d67be2504a17926c0a92d8e91ec50085f23c"
+    ]
+    let lengths=[106u64,192,271,512]
+    let prefix="davx5://setup?config=https://host.invalid/pair/"
+    for i in 0..4 {
+        let uri="$prefix${std.text.repeat("0",lengths[i]-prefix.len()-5)}.json"
+        let grid=qr_matrix(uri)
+        let encoded=""
+        for bit in grid {encoded.push(if bit==1 {"1"} else {"0"})}
+        assert std.enc.hex_32(std.crypto.sha256(encoded))==hashes[i]
+    }
+    let ticket="davx5://setup?config=https://host.invalid/pair/0123456789.json"
+    assert setup_qr(ticket,true).starts_with("data:image/svg+xml;base64,")
+    assert setup_qr(ticket,false).starts_with("████")
+    assert setup_qr("https://host.invalid",true)==""
+    assert setup_qr("$prefix${std.text.repeat("x",512)}.json",false)==""
+}
+
+test "QR payload capacity and block split always fit the selected version" (seed:u64) {
+    let n=seed%513
+    let spec=qr_spec(n)
+    let bytes=if spec.v<10 {2u64} else {3u64}
+    assert n+bytes<=spec.data
+    assert spec.blocks>0 && spec.data/spec.blocks>0
 }

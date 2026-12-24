@@ -1,0 +1,49 @@
+namespace relay
+
+// Two-byte buffers model a partial write, a complete write and input EOF.
+// The invariant uses the production poll descriptor set in every state.
+@derive(Copy,Eq,Hash)
+struct Pending { open:bool=true, request:u64=0, reply:u64=0 }
+@derive(Copy)
+enum Step { Read, Send, Receive, Write, End }
+struct Duplex {}
+impl verify.Model<Pending,Step> for Duplex {
+    fn init(_m:Self,mut out:Vec<Pending>) {out.push(Pending {})}
+    fn actions(_m:Self,_s:Pending,mut out:Vec<Step>) {
+        out.push(.Read)
+        out.push(.Send)
+        out.push(.Receive)
+        out.push(.Write)
+        out.push(.End)
+    }
+    fn step(_m:Self,s:Pending,a:Step) -> Option<Pending> {
+        let n=s
+        match a {
+            .Read=>{if s.open && s.request==0 {n.request=2}},
+            .Send=>{if s.request>0 {n.request-=1}},
+            .Receive=>{if s.reply==0 {n.reply=2}},
+            .Write=>{if s.reply>0 {n.reply-=1}},
+            .End=>{if s.request==0 {n.open=false}},
+        }
+        .Some(n)
+    }
+    fn check(_m:Self,s:Pending,mut broken:Vec<verify.FailureId>) {
+        let fds=interests(4,s.open,s.request>0,s.reply==0)
+        let client=fds.items[0]
+        let send=client.fd==4 && (client.events & std.os.POLLOUT)!=0
+        let receive=client.fd==4 && (client.events & std.os.POLLIN)!=0
+        let read=fds.items[1].fd==0
+        let write=fds.items[2].fd==1
+        if read!=(s.open && s.request==0) || send!=(s.request>0) ||
+            write!=(s.reply>0) || receive!=(s.reply==0) {
+            broken.push(verify.FailureId.invariant("poll",.Custom("lost readiness or overwritten bytes")))
+        }
+    }
+}
+test "every partial write and half closed state preserves backpressure" {
+    let spec=verify.spec<Duplex,Pending,Step>(Duplex {})
+    let graph=spec.explore(verify.ExploreOptions {})
+    assert graph.is_exhausted()
+    assert graph.states_len()==12
+    assert graph.generated_edges()==60
+}

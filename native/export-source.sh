@@ -10,7 +10,7 @@ git archive --format=tar --prefix=vultimail-source/ HEAD -- \
     AGENTS.md README.md CONNECTOR.md mcp.example.json check-mail.sh install.sh install-ubuntu.sh native \
     'blood/*.blood' blood/AGENTS.md blood/README.md blood/build-linux.sh blood/verify-linux.sh dav-blood \
     proton/{aliases,authenticated,blood,crypto,deploy,transport,LICENSE,README.md,AUTHENTICATED.md,ENROLLMENT.md,native.sh,owner-entry.txt} \
-    deploy/{vultimail-mcp,PROTONLITE-NOTICES.md} \
+    deploy/PROTONLITE-NOTICES.md \
     tests/{verify_worker.sh,worker_verify.blood,check_aliases.sh,check_native_mcp.sh,check_enrollment.sh,check_auth.sh,build_native.sh,native_install_linux.sh,native_migration_linux.sh,native_upgrade_linux.sh,native_access_linux.sh} > "$tmp/tree.tar"
 tar tf "$tmp/tree.tar" > "$tmp/files"
 if grep -E '\.(py[cw]?|whl|pyz)$|/(venv|__pycache__)/' "$tmp/files"; then exit 1; fi

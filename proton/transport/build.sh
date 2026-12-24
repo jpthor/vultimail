@@ -63,6 +63,10 @@ else
     (cd ../crypto && GOFLAGS= GOWORK=off go build -mod=readonly -buildmode=c-archive -o "$outdir/libvmcrypto.a" .)
     cp ../build/libvmcrypto.{a,h} "$stage/"
     libs='"vmcrypto", "curl", "sqlite3"'
+    if [[ -n ${VM_STATIC_LIBS:-} ]]; then
+        cp -R "$VM_STATIC_LIBS"/{curl,libvm_*.a} "$stage/"
+        libs='"vmcrypto", "vm_sqlite3", "vm_curl", "vm_ssl", "vm_crypto", "vm_z", "m"'
+    fi
 fi
 cat > "$stage/package.blood" <<EOF
 Package {
@@ -71,7 +75,7 @@ Package {
     entry: "proton.main"
     ffi: .Some { value: Ffi {
         symbols: ["vm_proton_https", "vm_proton_finish", "vm_auth_*", "vultimail_proton_call"]
-        common: Link { c_sources: [$sources], lib_dirs: ["."], libs: [$libs] }
+        common: Link { c_sources: [$sources], include_dirs: ["."], lib_dirs: ["."], libs: [$libs] }
         macos: Link { frameworks: ["CoreFoundation", "Security"], libs: ["resolv"] }
         linux: Link { libs: ["pthread","dl"] }
     } }

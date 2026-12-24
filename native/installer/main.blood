@@ -63,7 +63,7 @@ pub fn main() -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Env, std.os.
 }
 fn deploy(bot:str,owner:str,uid:str,migration:bool) -> bool needs { std.sys.Process, std.sys.Stdio, std.os.Libc } {
     // No owner home traversal as root. Install immutable user units with a UID condition.
-    for file in ["/usr/bin/socat","/usr/bin/gpg","/usr/share/zoneinfo/UTC","/run/systemd/system","/usr/bin/systemctl","/usr/sbin/useradd","/usr/sbin/groupadd","/usr/sbin/usermod"] {
+    for file in ["/usr/bin/gpg","/usr/share/zoneinfo/UTC","/run/systemd/system","/usr/bin/systemctl","/usr/sbin/useradd","/usr/sbin/groupadd","/usr/sbin/usermod"] {
         if !(std.os.exists(file) ?? false) {
             std.sys.Stdio.eprintln("Missing prerequisite $file")
             return false

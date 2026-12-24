@@ -269,11 +269,9 @@ share a separate 60-request limit per minute, independent of DAV authentication.
    one read-only device. Connect within five minutes. An interrupted setup
    may require revoking the device and obtaining another approval.
 
-The optional `qrencode` executable renders an Android setup code and the
-terminal QR for `pair --qr`. The setup URI is passed on standard input.
-Without it the private DAVx⁵ URI remains available. The gateway checks
-`/usr/bin/qrencode`, `/opt/homebrew/bin/qrencode` and `/usr/local/bin/qrencode`.
-Ensure these paths are trusted before enabling setup.
+The gateway renders Android setup codes and terminal QR codes for
+`pair --qr` directly in Blood. No helper process receives the ticket.
+Treat the code and its DAVx⁵ URI as private until they expire.
 
 ### One-time DAVx⁵ setup
 

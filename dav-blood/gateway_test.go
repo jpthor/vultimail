@@ -627,10 +627,11 @@ func TestBrowserApproval(t *testing.T) {
 		invoke("POST", "/device", origin, form+"&cal=calendar-9", 403)
 		result := invoke("POST", "/device", origin, form, 200)
 		if phone == "pixel" {
-			for _, path := range []string{"/usr/bin/qrencode", "/opt/homebrew/bin/qrencode", "/usr/local/bin/qrencode"} {
-				if _, err := os.Stat(path); err == nil && !strings.Contains(result, "data:image/svg+xml;base64,") {
-					t.Fatal("installed QR renderer failed")
-				}
+			_, img, found := strings.Cut(result, "data:image/svg+xml;base64,")
+			encoded, _, closed := strings.Cut(img, `"`)
+			svg, err := base64.StdEncoding.DecodeString(encoded)
+			if !found || !closed || err != nil || !strings.HasPrefix(string(svg), "<svg ") || !strings.HasSuffix(string(svg), "</svg>") || strings.Contains(string(svg), "/pair/") {
+				t.Fatal("invalid private setup image")
 			}
 		}
 		if phone == "pixel" && !strings.Contains(result, "davx5://setup?config="+dav+"/pair/") {

@@ -15,7 +15,10 @@ if "$mock"; then
     { echo '#define VM_TOOL_FIXTURE 1'; cat client.c; } > mock
     mv mock client.c
 fi
-if [[ $(uname -s) == Darwin ]]; then
+if [[ -n ${VM_STATIC_LIBS:-} ]]; then
+    cp "$VM_STATIC_LIBS/libvm_crypto.a" .
+    sed -i 's/libs: \["crypto"\]/libs: ["vm_crypto","dl","pthread"], lib_dirs: ["."]/' package.blood
+elif [[ $(uname -s) == Darwin ]]; then
     prefix=$(brew --prefix openssl@3)
     cp -R "$prefix/include/openssl" .
     cp "$prefix/lib/libcrypto.a" .
