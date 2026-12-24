@@ -84,7 +84,29 @@ uint64_t vm_proton_https(const uint8_t *uid, size_t uid_len,
         else if (EQ(route,len,"/auth/v4/2fa")) file = "totp";
         else if (EQ(route,len,"/core/v4/users")) file = "users";
         else if (EQ(route,len,"/core/v4/labels?Type=2")) file="groups";
+        else if (contains(route,len,"/contacts/v4/contacts/export?") && getenv("VM_BULK")) {
+            static _Thread_local char batch[48];
+            unsigned page=0;
+            char url[128];
+            if(len>=sizeof url) return 0;
+            memcpy(url,route,len);
+            url[len]=0;
+            if(sscanf(url,"/contacts/v4/contacts/export?Page=%u&PageSize=50",&page)!=1 || page>100) return 0;
+            snprintf(batch,sizeof batch,"bulk%u",page);
+            file=batch;
+        }
         else if (contains(route,len,"/contacts/v4/contacts/export?")) file="contact_export";
+        else if (getenv("VM_BULK") && contains(route,len,"/contacts/v4/contacts?Page=")) {
+            static _Thread_local char index_name[48];
+            unsigned page=0;
+            char url[128];
+            if(len>=sizeof url) return 0;
+            memcpy(url,route,len);
+            url[len]=0;
+            if(sscanf(url,"/contacts/v4/contacts?Page=%u&PageSize=500",&page)!=1 || page>8) return 0;
+            snprintf(index_name,sizeof index_name,"index%u",page);
+            file=index_name;
+        }
         else if (EQ(route,len,"/core/v4/labels?Type=1")) file = "labels";
         else if (EQ(route,len,"/core/v4/labels?Type=3")) file = "folders";
         else if (EQ(route,len,"/mail/v4/messages/count")) file = "counts";

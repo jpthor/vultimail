@@ -17,6 +17,7 @@ struct Store {
     binding_id: str = "",
     tracked:str = "",
     health:Vec<CollectionHealth> = [],
+    inventory_index: Map<str,u64> = Map.new<str,u64>(),
     conflicts: Vec<Item> = [],
     journal: Vec<Change> = [],
     names:Vec<Reservation> = [],

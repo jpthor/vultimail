@@ -103,31 +103,23 @@ fn contact_change(mut a: Account, args: std.json.DocNode) -> str needs { Vault, 
     if !contact_permission(a.contact_write,a.contact_delete,deleting,create) ||
        uid.is_empty() || uid.len()>512 || uid!=clean_text(uid,512) || (!create && expected.len()!=64) { return BAD_CARD }
 
-    let list = obj(fetch(mut a,"/contacts/v4/contacts?Page=0&PageSize=500"))
-    if list.is_empty() { return LOST_CARD }
-    let .Some(rows) = list.root().get("Contacts") else { return LOST_CARD }
-    if !rows.is_array() || rows.len()>128 || unsigned_arg(list.root(),"Total",129)!=rows.len() ||
-        (create && rows.len()==128) { return LOST_CARD }
-    let generation = fixture_digest(a.access)
-    let id = ""
-    let prior = ""
-    let seen = Set.new<str>()
-    let size = 0u64
-    let deadline = std.perf.now_ns()+20000000000
-    let contacts = rows.elems()
-    while contacts.next(rows) is .Some(row) {
-        let source = provider_string(row,"ID")
-        if !valid_handle(source) || !seen.insert(source.clone()) || std.perf.now_ns()>=deadline { return LOST_CARD }
-        let raw = fetch(mut a,"/contacts/v4/contacts/$source")
-        let body = opened_resource(mut a,raw,source,false)
-        size += body.len()
-        let actual = rendered_uid(body)
-        if actual=="" || size>1048576 { return LOST_CARD }
-        if uid!=actual { continue }
-        if create || id!="" || fixture_digest(body)!=expected { return MOVED_CARD }
-        if !editable_layout(raw,uid,body) || !verify_card_pair(a,raw) { return BAD_CARD }
-        prior = fixture_digest(raw)
-        id = source.clone()
+    let generation=fixture_digest(a.access)
+    let deadline=std.perf.now_ns()+20000000000
+    let state=inventory_cards(mut a,deadline,true) ?? return LOST_CARD
+    if create && state.ids.len()>=4096 {return LOST_CARD}
+    let id=""
+    let prior=""
+    for i in 0..state.ids.len() {
+        let actual=rendered_uid(state.bodies[i])
+        if actual=="" {return LOST_CARD}
+        if actual!=uid {continue}
+        if create || id!="" || fixture_digest(state.bodies[i])!=expected {return MOVED_CARD}
+        id=state.ids[i].clone()
+        let raw=fetch(mut a,"/contacts/v4/contacts/$id")
+        let body=opened_resource(mut a,raw,id,false)
+        if body!=state.bodies[i] {return MOVED_CARD}
+        if !editable_layout(raw,uid,body) || !verify_card_pair(a,raw) {return BAD_CARD}
+        prior=fixture_digest(raw)
     }
     if !create && id=="" { return MOVED_CARD }
     let cards = ""

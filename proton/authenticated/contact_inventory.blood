@@ -1,0 +1,87 @@
+namespace proton
+
+// The index defines membership. Bulk export is an unordered source of bodies,
+// may repeat contacts with multiple emails, and may omit phone-only contacts.
+struct CardInventory { ids:Vec<str>=[], bodies:Vec<str>=[] }
+
+fn inventory_cards(mut a:Account,deadline:u64,writing:bool) -> Option<CardInventory> needs {Vault,ProtonCurl,std.sys.Random} {
+    let generation=fixture_digest(a.access)
+    let seen=Set.new<str>()
+    let cards=CardInventory {}
+    let total=0u64
+    let revisions=Map.new<str,str>()
+    let missing=0u64
+    let now=std.perf.now_ns()
+    for page in 0u64..9 {
+        if std.perf.now_ns()>=deadline {return .None}
+        let list=obj(fetch(mut a,"/contacts/v4/contacts?Page=$page&PageSize=500"))
+        if list.is_empty() {return .None}
+        let .Some(rows)=list.root().get("Contacts") else {return .None}
+        let n=unsigned_arg(list.root(),"Total",4097)
+        if n>4096 || (page>0 && total!=n) || !rows.is_array() || n<cards.ids.len() ||
+            rows.len()!=std.num.min(n-cards.ids.len(),500) {return .None}
+        total=n
+        let it=rows.elems()
+        while it.next(rows) is .Some(row) {
+            let id=provider_string(row,"ID")
+            if !valid_handle(id) || !seen.insert(id.clone()) {return .None}
+            let reusable=false
+            if total>=50 && !writing && (unsigned_arg(row,"ModifyTime",0)>0 || unsigned_arg(row,"UpdateTime",0)>0) {
+                let key="rev:${fixture_digest(row.encode())}"
+                reusable=a.contact_cache.until>now && a.contact_cache.bodies.lookup(key).is_some()
+                revisions.insert(id.clone(),move key)
+            }
+            if !reusable {missing+=1}
+            cards.ids.push(move id)
+        }
+        if cards.ids.len()==total {break}
+    }
+    if generation!=fixture_digest(a.access) || cards.ids.len()!=total {return .None}
+    let bulk=total>=50 && missing>=(total+49)/50
+    let exported=Map.new<str,str>()
+    let bulk_size=0u64
+    if bulk {
+        for page in 0..(total+49)/50 {
+            if std.perf.now_ns()>=deadline {return .None}
+            let doc=obj(fetch(mut a,"/contacts/v4/contacts/export?Page=$page&PageSize=50"))
+            if doc.is_empty() {return .None}
+            let .Some(rows)=doc.root().get("Contacts") else {return .None}
+            if !rows.is_array() || rows.len()>50 {return .None}
+            let it=rows.elems()
+            while it.next(rows) is .Some(row) {
+                let id=provider_string(row,"ID")
+                if !seen.contains(id) {return .None}
+                let body=opened_resource(mut a,"{\"Contact\":${row.encode()}}",id,false)
+                if body=="" || (exported.get(id) ?? body)!=body {return .None}
+                if exported.lookup(id).is_none() {bulk_size+=body.len()}
+                if bulk_size>4194304 {return .None}
+                exported.insert(id.clone(),move body)
+            }
+            if rows.len()<50 {break}
+        }
+    }
+    let until=if a.contact_cache.until>now {a.contact_cache.until} else {now+5000000000}
+    let next=ContactCache {until}
+    let size=0u64
+    for id in cards.ids {
+        if std.perf.now_ns()>=deadline {return .None}
+        let key=revisions.get(id) ?? ""
+        let body=exported.get(id) ?? ""
+        if !bulk && key!="" && now<a.contact_cache.until {body=a.contact_cache.bodies.get(key) ?? ""}
+        if body=="" {
+            let raw=fetch(mut a,"/contacts/v4/contacts/$id")
+            if raw=="" {return .None}
+            let hash=fixture_digest("$id:${fixture_digest(raw)}")
+            if !writing {body=cached_card(a.contact_cache,hash,std.perf.now_ns())}
+            if body=="" {body=opened_resource(mut a,raw,id,false)}
+            if key=="" {key=hash.clone()}
+        }
+        size+=body.len()
+        if body=="" || size>4194304 {return .None}
+        if key!="" {next.bodies.insert(key.clone(),body.clone())}
+        cards.bodies.push(move body)
+    }
+    if a.failed || generation!=fixture_digest(a.access) || std.perf.now_ns()>=deadline {return .None}
+    if !writing {a.contact_cache=move next}
+    .Some(move cards)
+}

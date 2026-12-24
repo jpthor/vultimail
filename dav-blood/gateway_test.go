@@ -59,7 +59,7 @@ func TestPinnedGateway(t *testing.T) {
 	save()
 	server, err := net.Listen("unix", path)
 	must(err)
-	var deleted, conflict atomic.Bool
+	var deleted, conflict, bulk atomic.Bool
 	var calls atomic.Int32
 	done := make(chan struct{})
 	defer func() { server.Close(); <-done }()
@@ -95,6 +95,13 @@ func TestPinnedGateway(t *testing.T) {
 					}
 					if deleted.Load() {
 						resp["cards"] = []string{}
+					}
+					if bulk.Load() {
+						cards := make([]string, 2969)
+						for i := range cards {
+							cards[i] = strings.Replace(card, "UID:person", fmt.Sprintf("UID:person-%d", i), 1)
+						}
+						resp["cards"] = cards
 					}
 				case "list_calendars":
 					resp["identities"] = row{"default": base, alias: other}
@@ -267,6 +274,13 @@ func TestPinnedGateway(t *testing.T) {
 	if !strings.Contains(delta, "404 Not Found") || !strings.Contains(delta, digest("person")) {
 		t.Fatal("missing tombstone after restart")
 	}
+	bulk.Store(true)
+	full := sync("contacts", "", 207)
+	if strings.Count(full, ".vcf</D:href>") != 2969 {
+		t.Fatal("bulk inventory truncated")
+	}
+	bulk.Store(false)
+	sync("contacts", "", 207)
 	grant["calendar_identities"] = []string{base}
 	save()
 	before := calls.Load()

@@ -206,50 +206,24 @@ fn opened_resource(mut a: Account, raw: str, id: str, event: bool) -> str needs 
     merge_records(opened,event,"proton-${fixture_digest(id)}",provider_string(record,"Name"))
 }
 
-// This memoizes decryption only. Every request still authenticates, checks
-// the account, enumerates contacts and fetches each complete wire record.
+// A fresh index is required for every scan. For bulk address books a provider
+// revision can identify an unchanged record. Other entries use the wire digest.
 // Account re-binding clears the map, including on a token refresh.
 struct ContactCache {
     until: u64 = 0,
     bodies: Map<str,str> = Map.new<str,str>(),
 }
 
-priv fn cached_card(cache: ContactCache, key: str, now: u64) -> str {
+fn cached_card(cache: ContactCache, key: str, now: u64) -> str {
     if now >= cache.until { return "" }
     cache.bodies.get(key) ?? ""
 }
 
 priv fn contact_snapshot(mut a: Account, account: str) -> str needs { Vault, ProtonCurl, std.sys.Random } {
     let deadline = std.perf.now_ns() + 30000000000
-    let list = obj(fetch(mut a,"/contacts/v4/contacts?Page=0&PageSize=500"))
-    if list.is_empty() { return "{}" }
-    let .Some(rows) = list.root().get("Contacts") else { return "{}" }
-    if !rows.is_array() || rows.len() > 128 || unsigned_arg(list.root(),"Total",129) != rows.len() { return "{}" }
-    let now = std.perf.now_ns()
-    let until = if a.contact_cache.until > now { a.contact_cache.until } else { now + 5000000000 }
-    let next = ContactCache { until }
-    let seen = Set.new<str>()
-    let out: Vec<str> = []
-    let size = 0u64
-    let it = rows.elems()
-    let generation = fixture_digest(a.access)
-    while it.next(rows) is .Some(row) {
-        let id = provider_string(row,"ID")
-        if !valid_handle(id) || !seen.insert(id.clone()) || std.perf.now_ns() >= deadline { return "{}" }
-        let raw = fetch(mut a,"/contacts/v4/contacts/$id")
-        // Do not mix pre-refresh results and a newly authenticated session.
-        if raw.is_empty() || generation != fixture_digest(a.access) { return "{}" }
-        let key = fixture_digest("$id:${fixture_digest(raw)}")
-        let body = cached_card(a.contact_cache,key,std.perf.now_ns())
-        if body.is_empty() { body = opened_resource(mut a,raw,id,false) }
-        size += body.len()
-        if body.is_empty() || size > 1048576 { return "{}" }
-        out.push(quoted(body))
-        next.bodies.insert(move key,move body)
-    }
-    if a.failed || std.perf.now_ns() >= deadline { return "{}" }
-    a.contact_cache = move next
-    "{\"account_identity\":\"$account\",\"cards\":[${std.text.join(out,",")}]}"
+    let cards=inventory_cards(mut a,deadline,false) ?? return "{}"
+    let result="{\"account_identity\":\"$account\",\"cards\":${std.json.encode(cards.bodies)}}"
+    if result.len()>=8388608 {"{}"} else {result}
 }
 
 test "cached decryption requires identical source and unexpired generation" {

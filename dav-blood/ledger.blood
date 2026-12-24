@@ -41,7 +41,7 @@ fn valid_reservation(parent:str,key:str,href:str) -> bool {
 fn load_ledger(mut store:Store, value:Ledger, parent:str, key:str) -> bool {
     let ci=find_index(store.items,parent)
     if ci==store.items.len() || value.binding!=key || value.version==0 ||
-        value.version>std.u64.MAX-2 || value.epoch==0 || value.rows.len()>128 ||
+        value.version>std.u64.MAX-2 || value.epoch==0 || value.rows.len()>4096 ||
         value.changes.len()>8192 || value.names.len()>1024 {return false}
     let keys=Set.new<str>()
     let files=Set.new<str>()

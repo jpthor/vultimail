@@ -51,8 +51,12 @@ priv fn record_item(body: str, card: bool,meta:Metadata) -> Item {
 // A duplicate UID is ambiguous for writes. Keep unrelated resources usable.
 // Choose deterministically on cold start, then prefer the last committed tag.
 fn collect_item(mut snapshot:Store,item:Item) -> bool {
-    let at=find_index(snapshot.items,item.href)
-    if at==snapshot.items.len() {snapshot.items.push(item.clone());return true}
+    let at=snapshot.inventory_index.get(item.href) ?? snapshot.items.len()
+    if at==snapshot.items.len() {
+        snapshot.inventory_index.insert(item.href.clone(),at)
+        snapshot.items.push(item.clone())
+        return true
+    }
     if item.uid=="" || snapshot.items[at].uid!=item.uid {return false}
     if item.etag<snapshot.items[at].etag {
         snapshot.conflicts.push(snapshot.items[at].clone())
@@ -84,13 +88,13 @@ fn snapshot_cards(raw: str, identity: str, mut snapshot: Store) -> bool {
     let doc = std.json.Doc.parse(raw) ?? return false
     if doc.is_empty() || field(doc.root(),"account_identity") != identity { return false }
     let .Some(rows) = doc.root().get("cards") else { return false }
-    if !rows.is_array() || rows.len() > 128 { return false }
+    if !rows.is_array() || rows.len() > 4096 { return false }
     let size = 0u64
     let it = rows.elems()
     while it.next(rows) is .Some(row) {
         let body = row.as_str() ?? return false
         size += body.len()
-        if size > 1048576 { return false }
+        if size > 4194304 { return false }
         let meta=configured_resource(body,true,true) ?? return false
         let item=record_item(body,true,meta)
         if !collect_item(mut snapshot,item) {return false}
@@ -152,16 +156,20 @@ fn commit_index(mut index: Store, mut snapshot: Store, parent: str) {
     let si = find_index(snapshot.items, parent)
     // Gather deletions separately to avoid mutating a borrowed vector.
     let removed_items: Vec<Change> = []
+    let prior_tags=Map.new<str,str>()
+    let current=Set.new<str>()
+    for item in snapshot.items {if item.parent==parent {let _=current.insert(item.href.clone())}}
     for old in index.items {
-        if old.parent == parent && find_index(snapshot.items, old.href) == snapshot.items.len() {
+        if old.parent!=parent {continue}
+        prior_tags.insert(old.href.clone(),old.etag.clone())
+        if !current.contains(old.href) {
             removed_items.push(Change { href: old.href.clone(), prior: old.etag.clone(), revision: 0 })
         }
     }
     // A single successful scan creates at most one token, even for bulk changes.
     for item in snapshot.items {
         if item.parent != parent { continue }
-        let existing = find_index(index.items, item.href)
-        let prior = if existing == index.items.len() { "" } else { index.items[existing].etag.clone() }
+        let prior=prior_tags.get(item.href) ?? ""
         if item.etag != prior { removed_items.push(Change {href:item.href.clone(),prior:move prior,revision:0}) }
     }
     if !removed_items.is_empty() {
@@ -173,6 +181,13 @@ fn commit_index(mut index: Store, mut snapshot: Store, parent: str) {
         for row in removed_items {
             index.journal.push(Change {href:row.href.clone(),prior:row.prior.clone(),revision:next})
         }
+    }
+    // A large churn can exceed the checkpoint budget before 32 revisions.
+    // Rotate the token namespace rather than publishing a partial delta.
+    if index.journal.len()>8192 {
+        index.epoch=if index.epoch==std.u64.MAX {1} else {index.epoch+1}
+        index.items[ci].revision=1
+        index.journal=[]
     }
     index.items.retain(|item| item.parent != parent)
     for item in snapshot.items {

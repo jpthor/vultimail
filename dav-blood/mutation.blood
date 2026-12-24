@@ -78,7 +78,7 @@ fn submit_contact(conn: Connection, cfg: Config, snapshot: Store, req: Request,
                 total += item.body.len()
             }
         }
-        if count > 128 || total > 1048576 { return error_reply("507 Insufficient Storage") }
+        if count > 4096 || total > 4194304 { return error_reply("507 Insufficient Storage") }
     }
     let args = "{\"account_identity\":\"${cfg.account_identity}\",\"address\":${std.json.encode(cfg.address)},\"uid\":${std.json.encode(uid)},\"expected\":\"$expected\",\"content\":${std.json.encode(body)}}"
     let current = private_config(dir) ?? return error_reply("503 Service Unavailable")
