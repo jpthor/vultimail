@@ -216,6 +216,20 @@ func TestPinnedGateway(t *testing.T) {
 		}
 		return string(got)
 	}
+	options := func(calendar bool) {
+		t.Helper()
+		req, e := http.NewRequest("OPTIONS", origin+"/", nil)
+		must(e)
+		req.Header.Set("Authorization", auth)
+		resp, e := client.Do(req)
+		must(e)
+		defer resp.Body.Close()
+		dav := resp.Header.Get("DAV")
+		if resp.StatusCode != 200 || !strings.Contains(dav, "addressbook") || strings.Contains(dav, "calendar-access") != calendar || strings.Contains(resp.Header.Get("Allow"), "PUT") {
+			t.Fatal("incorrect OPTIONS discovery", resp.Header)
+		}
+	}
+	options(true)
 	meta := call("PROPFIND", "/vulti/", "", 207)
 	if strings.Contains(meta, "/vulti/default/") || !strings.Contains(meta, "Work &amp; travel") || !strings.Contains(meta, "#123456FF") {
 		t.Fatal("incorrect scoped discovery")
@@ -266,6 +280,7 @@ func TestPinnedGateway(t *testing.T) {
 	grant["scope"] = "contacts-delete"
 	delete(grant, "calendar_identities")
 	save()
+	options(false)
 	file := "/vulti/contacts/" + digest("person") + ".vcf"
 	if data := call("GET", file, "", 200); data != card {
 		t.Fatal("lost committed record", data)

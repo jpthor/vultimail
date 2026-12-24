@@ -254,7 +254,17 @@ fn dispatch(mut store: Store, req: Request, body: str) -> str {
             let writes = if req.writable && item.kind != "root" && item.kind != "principal" {
                 if req.deletable { ", PUT, DELETE" } else { ", PUT" }
             } else { "" }
-            return response("200 OK", "Allow: OPTIONS, PROPFIND, REPORT, GET, HEAD$writes\r\nDAV: 1, sync-collection\r\n", "", false)
+            let extensions = ""
+            for collection in store.items {
+                if !permitted(req.access,collection.href) { continue }
+                if collection.kind == "calendar" && !extensions.contains("calendar-access") {
+                    extensions.push(", calendar-access")
+                }
+                if collection.kind == "contacts" && !extensions.contains("addressbook") {
+                    extensions.push(", addressbook")
+                }
+            }
+            return response("200 OK", "Allow: OPTIONS, PROPFIND, REPORT, GET, HEAD$writes\r\nDAV: 1, sync-collection$extensions\r\n", "", false)
         }
         if req.method == "REPORT" && item.kind != "calendar" && item.kind != "contacts" {
             return error_reply("403 Forbidden")
@@ -278,6 +288,10 @@ test "contacts-only and calendar-only scopes never disclose sibling collections"
         let xml = dispatch(mut store, req, "")
         assert xml.contains("/vulti/contacts/") == (grant == "contacts")
         assert xml.contains("/vulti/default/") == (grant == "calendar")
+        let options = dispatch(mut store, Request { method:"OPTIONS", path:"/", access:grant.clone() }, "")
+        assert options.contains("addressbook") == (grant == "contacts")
+        assert options.contains("calendar-access") == (grant == "calendar")
+        assert !options.contains("PUT")
     }
 }
 
