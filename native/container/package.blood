@@ -1,0 +1,10 @@
+Package {
+    name: "vmcontainer"
+    version: "0.1.0"
+    entry: "vmcontainer.main"
+    ffi: .Some { value: Ffi {
+        symbols: ["vm_init","vm_worker_uid","vm_snapshot","vm_allow_clients","vm_stopping","vm_spawn","vm_wait","vm_stop"]
+        common: Link { c_sources: ["linux.c"] }
+    } }
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

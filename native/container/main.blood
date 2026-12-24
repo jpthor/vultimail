@@ -1,0 +1,148 @@
+namespace vmcontainer
+
+extern service Linux {
+    fn init() -> i32 = "vm_init";
+    fn worker_uid() -> u32 = "vm_worker_uid";
+    fn snapshot(data:[u8]) -> i32 = "vm_snapshot";
+    fn allow_clients() -> i32 = "vm_allow_clients";
+    fn stopping() -> i32 = "vm_stopping";
+    fn spawn(fd:i32,credentials:[u8]) -> i32 = "vm_spawn";
+    fn wait(pid:i32,block:i32) -> i32 = "vm_wait";
+    fn stop(pid:i32) = "vm_stop";
+}
+
+struct Listener {
+    worker:u32,
+    owner:u32,
+    mcp:bool,
+    path:str,
+    credentials:str,
+}
+
+fn directory(path:str,uid:u32,mode:u16) -> bool needs {std.os.Libc} fails {std.os.Errno} {
+    let st=std.os.lstat(path)?
+    std.sys.stat_mode(st)==mode && std.sys.stat_uid(st)==uid
+}
+
+fn private_file(path:str,uid:u32) -> str needs {std.os.Libc} fails {std.os.Errno} {
+    let fd=std.os.open(path,std.os.O_RDONLY | std.os.o_nofollow() | std.os.O_NONBLOCK | std.os.O_CLOEXEC,0)?
+    defer std.os.close(move fd)?
+    let st=fd.fstat()?
+    if std.sys.stat_uid(st)!=uid || std.sys.stat_mode(st)!=0o100600 || std.sys.stat_nlink(st)!=1 ||
+       std.sys.stat_size(st)<=0 || std.sys.stat_size(st)>65536 {return ""}
+    let data=std.bytes.Bytes.new()
+    while data.len()<=65536 {
+        if data.read_from_fd_upto(fd,65537-data.len())?==0 {break}
+    }
+    if data.len()!=std.sys.stat_size(st).to_u64() {return ""}
+    data.to_str() ?? ""
+}
+
+fn owner_id(worker:u32,marker:str,raw:str) -> u32 {
+    let p=parse_scope(raw)
+    if !p.ok || worker==0 || p.uid==worker.to_u64() ||
+        p.token==std.text.repeat("0",64) || marker!="$worker ${p.uid}" {return 0}
+    p.uid.to_u32()
+}
+
+fn allow_peer(mcp:bool,uid:u32,owner:u32,worker:u32) -> bool {
+    // MCP authorisation is the kernel check against root:vultimail-clients.
+    // The alias socket also checks peer credentials before spawning.
+    mcp || (uid!=0 && (uid==worker || uid==owner))
+}
+
+fn capacity(mcp:bool) -> u64 {if mcp {4} else {16}}
+fn admit(mcp:bool,running:u64,stopping:bool) -> bool { !stopping && running<capacity(mcp) }
+
+fn cleanup(path:str,identity:str) needs {std.os.Libc} {
+    if identity!="" && (socket_id(path) ?? "")==identity {std.os.unlink_quiet(path)}
+}
+fn socket_id(path:str) -> str needs {std.os.Libc} fails {std.os.Errno} {
+    let st=std.os.lstat(path)?
+    if std.sys.stat_mode(st)&0o170000!=0o140000 || std.sys.stat_nlink(st)!=1 {return ""}
+    "${std.sys.stat_dev(st)}:${std.sys.stat_ino(st)}"
+}
+
+fn stop_children(children:Vec<i32>) needs {Linux} {
+    for pid in children { Linux.stop(pid) }
+    for pid in children { let _=Linux.wait(pid,1) }
+}
+
+fn serve(cfg:Listener) -> u8 needs {Linux,std.os.Libc} fails {std.os.Errno} {
+    if std.os.exists(cfg.path)? {return 2}
+    let listener=std.os.unix_listen_with_mode(cfg.path,16,if cfg.mcp {0o660} else {0o666})?
+    defer std.os.close(move listener)?
+    let identity=socket_id(cfg.path)?
+    if identity=="" {return 2}
+    defer cleanup(cfg.path,identity)
+    if cfg.mcp && Linux.allow_clients()!=1 {return 2}
+    std.os.set_nonblocking(listener)?
+    let children:Vec<i32>=[]
+    defer stop_children(children)
+    while Linux.stopping()==0 {
+        let i=0u64
+        while i<children.len() {
+            let r=Linux.wait(children[i],0)
+            if r==0 {i+=1;continue}
+            let _=children.swap_remove(i) ?? return 1
+            if r<0 {return 1}
+        }
+        let ready=std.os.term_poll(listener.borrow().raw_fd(),std.os.POLLIN,150)
+        if ready==0 || ready == -std.os.EINTR {continue}
+        if ready<0 {return 1}
+        let fd=try {std.os.unix_accept(listener)?} catch {err=>
+            if err.code==std.os.EINTR || err.code==std.os.EAGAIN {continue} else {fail err}
+        }
+        defer std.os.close_quiet(move fd)
+        if !admit(cfg.mcp,children.len(),Linux.stopping()!=0) {continue}
+        let peer=std.os.unix_peer(fd)?
+        if !allow_peer(cfg.mcp,peer.uid(),cfg.owner,cfg.worker) {continue}
+        let pid=Linux.spawn(fd.borrow().raw_fd(),cfg.credentials)
+        if pid<=0 {return 1}
+        children.push(pid)
+    }
+    0
+}
+
+fn switched() -> bool needs {std.sys.Process,std.os.Libc} fails {std.os.Errno} {
+    if std.os.exists("/etc/vultimail-native/config.json.previous")? ||
+       std.os.exists("/etc/vultimail-native/config.json.proposed")? {return false}
+    let cmd=std.sys.argv_command(["/usr/bin/cmp","-s","/usr/local/bin/vultimail-mcp","/opt/vultimail-native/relays/native"])
+    let _=std.sys.Process.run(cmd) ?? return false
+    true
+}
+
+fn start(mcp:bool) -> u8 needs {Linux,std.os.Libc,std.sys.Env,std.sys.Process} fails {std.os.Errno} {
+    let uid=std.os.current_euid() ?? return 2
+    if (uid==0)!=mcp || Linux.init()!=1 {return 2}
+    let worker=Linux.worker_uid()
+    if worker==0 || worker==uid {return 2}
+    if mcp {
+        if !directory("/etc/vultimail-native",0,0o040700)? || !switched()? {return 2}
+        let raw=private_file("/etc/vultimail-native/config.json",0)?
+        let marker=private_file("/opt/vultimail-native/container",0)?
+        let owner=owner_id(worker,marker,raw)
+        if owner==0 || !directory("/var/lib/vultimail-protonlite",owner,0o040711)? ||
+           Linux.snapshot(raw)!=1 {return 2}
+        return serve(Listener {worker,owner,mcp,path:"/run/vultimail.sock",credentials:"/proc/self/fd"})?
+    }
+    let home=std.sys.Env.var("HOME") ?? ""
+    let dir="$home/.config/vultimail-aliases"
+    let base="/var/lib/vultimail-simplelogin"
+    if !home.starts_with("/") || dir.len()>4000 || !directory(base,uid,0o040711)? ||
+       !directory(dir,uid,0o040700)? || private_file("$dir/simplelogin.json",uid)?=="" {return 2}
+    serve(Listener {worker,owner:uid,mcp,path:"$base/adapter.sock",credentials:dir})?
+}
+
+pub fn main() -> u8 needs {std.os.Libc,std.sys.Env,std.sys.Stdio,std.sys.Process} {
+    let args=std.os.args()
+    if args.len()!=1 || (args[0]!="--worker" && args[0]!="--aliases") {
+        std.sys.Stdio.eprintln("Usage: vultimail-container --worker | --aliases")
+        return 2
+    }
+    provide {Linux} {
+        let result=start(args[0]=="--worker") ?? 1
+        if result!=0 {std.sys.Stdio.eprintln("Container supervisor failed. Check identities, protected files, sockets and Linux prerequisites.")}
+        result
+    }
+}

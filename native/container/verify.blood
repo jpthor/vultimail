@@ -1,0 +1,58 @@
+namespace vmcontainer
+
+test "container marker must match the installed login and dedicated worker" {
+    let token=std.text.repeat("a",64)
+    let raw="{\"backend\":\"protonlite\",\"protonlite\":{\"uid\":1001,\"token\":\"$token\",\"services\":[]}}"
+    assert owner_id(997,"997 1001",raw)==1001
+    assert owner_id(997,"997 1001\n",raw)==0
+    assert owner_id(997,"997 1002",raw)==0
+    assert owner_id(997,"998 1001",raw)==0
+    assert owner_id(1001,"1001 1001",raw)==0
+    assert owner_id(0,"0 1001",raw)==0
+    assert owner_id(997,"997 1001",raw.replace(token,std.text.repeat("0",64)))==0
+}
+
+@tag("generated")
+test "alias peer checks precede launch" (seed:u64,mut tape:std.Tape) {
+    let id=tape.pick(2048).to_u32()
+    assert allow_peer(false,id,1001,997)==(id==997 || id==1001)
+    assert !allow_peer(false,0,0,997)
+}
+
+@derive(Copy,Eq,Hash)
+struct Pool { mcp:bool, count:u64=0, stopped:bool=false }
+@derive(Copy)
+enum Action { Spawn, Reap, Stop }
+struct Service {}
+impl verify.Model<Pool,Action> for Service {
+    fn init(_m:Self,mut out:Vec<Pool>) {
+        out.push(Pool {mcp:true})
+        out.push(Pool {mcp:false})
+    }
+    fn actions(_m:Self,_s:Pool,mut out:Vec<Action>) {
+        out.push(.Spawn)
+        out.push(.Reap)
+        out.push(.Stop)
+    }
+    fn step(_m:Self,s:Pool,a:Action) -> Option<Pool> {
+        let next=s
+        match a {
+            .Spawn=>{if admit(s.mcp,s.count,s.stopped) {next.count+=1}},
+            .Reap=>{if s.count>0 {next.count-=1}},
+            .Stop=>{next.stopped=true},
+        }
+        .Some(next)
+    }
+    fn check(_m:Self,s:Pool,mut broken:Vec<verify.FailureId>) {
+        let limit=if s.mcp {4u64} else {16u64}
+        if s.count>limit || admit(s.mcp,s.count,s.stopped)!=(s.count<limit && !s.stopped) {
+            broken.push(verify.FailureId.invariant("launch",.Custom("incorrect supervisor admission")))
+        }
+    }
+}
+test "all alias and worker pool states obey connection and shutdown bounds" {
+    let graph=verify.spec<Service,Pool,Action>(Service {}).explore(verify.ExploreOptions {})
+    assert graph.is_exhausted()
+    assert graph.states_len()==44
+    assert graph.generated_edges()==132
+}

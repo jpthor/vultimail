@@ -8,7 +8,9 @@ struct Endpoints {
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Clock } {
     let dir = std.sys.Env.var("CREDENTIALS_DIRECTORY") ?? ""
     if dir == "" { return 1 }
-    let raw = std.sys.Fs.read_text("$dir/config.json") ?? ""
+    // The container supervisor supplies a sealed, worker-owned Linux memfd.
+    let policy = if dir=="/proc/self/fd" {"/proc/self/fd/3"} else {"$dir/config.json"}
+    let raw = std.sys.Fs.read_text(policy) ?? ""
     let scope = parse_scope(raw)
     if !scope.ok { return 1 }
     let path = "/var/lib/vultimail-protonlite/adapter.sock"
