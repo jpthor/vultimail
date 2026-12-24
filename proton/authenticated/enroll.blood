@@ -65,6 +65,11 @@ priv fn migrate_scope(profile:std.json.DocNode,legacy:std.json.DocNode,uid:u64) 
         if name=="send" || name=="draft" || name=="schedule" || name=="content" ||
            name=="organize" || name=="attachments" || name=="filters" || name=="folders" { mail.push(name.clone()) }
     }
+    // Permanent cleanup stays disabled unless selected explicitly in the
+    // private profile and already authorized in the old worker export.
+    if profile.get("grants").is_some() {
+        for g in ["empty_trash","empty_spam"] { if grants.contains(g) {mail.push(g.clone())} }
+    }
     let selected=prior_list(profile,"grants",mail) ?? {return .None}
     let selected_senders=prior_list(profile,"senders",senders) ?? {return .None}
     let selected_folders=prior_list(profile,"folders",folders) ?? {return .None}
@@ -165,6 +170,12 @@ test "migration rotates IPC binding, preserves senders, rejects elevation and se
         assert files.policy.contains("blocked.invalid") && !files.worker.contains("blocked.invalid")
         assert files.worker.contains("draft") && files.worker.contains("Archive") && files.worker.contains("fixture@example.invalid")
     }
+    let prior=old.replace("\"draft\"","\"draft\",\"empty_trash\"").replace("\"Archive\"","\"Archive\",\"Trash\"")
+    let inherited=enrollment_files(p,prior,123,nonce) ?? {assert false; return}
+    assert !inherited.worker.contains("empty_trash")
+    let requested="{\"grants\":[\"empty_trash\"],${p[1..p.len()]}"
+    assert enrollment_files(requested,old,123,nonce).is_none()
+    assert enrollment_files(requested,prior,123,nonce).is_some()
     assert enrollment_files(p,old,124,nonce).is_none()
     for field in [r#""grants":["send"]"#, r#""drive_root":"/""#, r#""folders":["INBOX","Spam"]"#,
                   r#""senders":["other@example.invalid"]"#, r#""password":"secret""#,r#""contact_write":true"#,r#""mail":false"#] {

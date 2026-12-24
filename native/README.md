@@ -6,7 +6,7 @@ activation are separate. Use the migration option for an existing systemd connec
 
 ## Build from a trusted checkout
 
-Use Blood 0.0.22, Go 1.25+ with cgo, a C compiler, libcurl development
+Use Blood 0.0.22, Go 1.25+ with cgo, a C compiler, libcurl and SQLite development
 files, binutils, the Clang AddressSanitizer runtime (libclang-rt-18-dev on
 Ubuntu 24.04) and standard GNU tools. The first build fetches dependencies.
 Run as a regular user from the repository root.
@@ -21,7 +21,8 @@ Python is absent from the build, archive and runtime.
 
 ## Install on a fresh host
 
-Install socat, GnuPG, tzdata, libcurl and trusted CA certificates. Provide
+Install socat, GnuPG, tzdata, libcurl, libsqlite3 and trusted CA certificates.
+The optional `qrencode` program renders DAV pairing codes. Provide
 two different existing unprivileged accounts. Use trusted source and
 archives only. Verify the archive digest independently before extracting.
 The included checksums detect corruption but cannot authenticate a release.

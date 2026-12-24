@@ -41,7 +41,7 @@ account or automatically retries a failed login. The owner needs a working
 | token | Private IPC secret, 64 random hexadecimal characters |
 | mail | Enable mail, defaulting to inbox metadata |
 | folders | Allowed system folders, defaulting to INBOX |
-| grants | Optional array of `content`, `organize`, `folders`, `draft`, `send`, `schedule`, `attachments` and `filters`. See [mail operations](transport/README.md#mail-operations) |
+| grants | Optional array of `content`, `organize`, `folders`, `draft`, `send`, `schedule`, `attachments`, `filters`, `empty_spam` and `empty_trash`. See [mail operations](transport/README.md#mail-operations) |
 | senders | Exact approved addresses required for draft or send. Scheduling also requires `send` and host tzdata. See [delivery limits](transport/OUTGOING.md) |
 | drive_root | Set to a safe relative folder path or explicitly allow the whole root with `/`. Omit to disable Drive |
 | drive_grants | Subset of `tree`, `download`, `upload`, `file_edit`, `tree_write`, `shares`. Each of the last two requires all four base grants. Direct membership also requires `acl` and `shares` |
@@ -50,7 +50,11 @@ account or automatically retries a failed login. The owner needs a working
 | worker_event_create, worker_event_edit, worker_event_delete | Independent MCP event permissions for the pinned calendar |
 | blocked_senders | Array of blocked sender addresses or domains |
 | contacts | Permit contact reads |
-| calendar_id | Pinned calendar ID, empty to disable |
+| calendar_id | Pinned default calendar ID, empty to disable |
+| calendars | Up to 31 extra named pins mapping aliases such as `calendar-1` to distinct calendar IDs |
+| worker_rsvp | Availability and invitation responses for approved addresses. Requires calendar access. Use event details to review a snapshot |
+| worker_calendar_admin | Reviewed calendar preferences and membership changes. Requires calendar access and event editing |
+| contact_grants | Optional array of `contact_details`, `contact_create`, `contact_edit` and `groups` with both contact read switches enabled |
 | worker_uid | Optional nonzero numeric UID for the separate worker |
 | worker_contacts | Allow MCP email index queries when contacts are enabled |
 | worker_calendar | Allow MCP summaries of the pinned calendar |
@@ -66,7 +70,8 @@ Specifying a different worker UID with mail enabled selects the shared
 `/var/lib/vultimail-protonlite/adapter.sock` instead. The parent directory
 must belong to the owner with mode 0711. The service refuses to replace
 an existing shared socket. It checks the kernel peer UID and token. The
-worker has no access to raw DAV documents or DAV mutations. Explicit
+worker cannot invoke the private DAV write operations. Explicit record
+permissions can expose vCards and iCalendar data through MCP. Explicit
 mail grants may enable decryption and message changes. Set the worker's
 discovery configuration to match the owner's authorized subset. This option conflicts with an
 installed owner using that path. Do not point it at a running installation.
@@ -89,7 +94,8 @@ Unsupported challenges stop enrollment. Calendar key signatures are checked.
 Record rendering does not establish authenticity of every record signature.
 
 The [coverage matrix](../native/COVERAGE.md) lists outstanding workflows.
-Calendar writes support UTC events and series with detached overrides without
-attendees. See [recurrence limits](../dav-blood/README.md). Migration requires owner confirmation of the private policy.
+MCP supports reviewed meeting invitations. CalDAV writes remain separate
+from email scheduling. Calendar identity pins and approved senders are
+checked again when processing a confirmation. See [recurrence limits](../dav-blood/README.md). Migration requires owner confirmation of the private policy.
 Keep the existing services for production until the necessary workflows
 and deployment checks are covered.

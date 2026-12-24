@@ -65,7 +65,7 @@ The owner checks its own `grants` array independently of the worker.
   message bodies with attachment names. A full-text search decrypts at most
   ten messages per request. Reads return up to 12,000 Unicode characters.
   HTML messages receive a basic text projection. Nested MIME decoding is limited.
-* `attachments` requires `content` and enables attachment reads.
+* `attachments` enables reads of numbered files independently of message text.
   See [outgoing mail](OUTGOING.md) for `draft`, `send` and file grants.
 * `filters` enables rule management. Confirm the exact preview within five
   minutes. Changed destinations, rule inventory or selected messages
@@ -74,10 +74,16 @@ The owner checks its own `grants` array independently of the worker.
   `organize`. Re-list after a failed mutation before considering a retry.
 * `organize` permits single-message read status, star and folder changes.
   Both source and destination must be enabled. Sent and Drafts cannot be
-  destinations. Delete moves to Trash. The service has no endpoint for
-  permanent removal.
+  destinations. Delete moves to Trash.
+* `empty_trash` and `empty_spam` independently permit permanent cleanup
+  of the corresponding enabled folder. Report the preview count and obtain
+  explicit approval. Confirm once within ten minutes. A changed set of
+  eligible messages requires a new preview. Check the folder after an error.
+* `content` also allows header search and conversation reads. Thread
+  assembly requires Sent and the selected source folder. Bcc addresses
+  can match a search but are omitted from the returned headers.
 * `folders` adds top-level custom folders and labels to the selected system
-  folders. With `organize`, move targets a `Folders/name` directory and
+  folders, including creation and renaming with `save_folder`. With `organize`, move targets a `Folders/name` directory and
   copy applies a `Labels/name` label. The owner resolves names afresh for
   each custom request. A folder recreated with a different provider ID
   cannot use a handle obtained from its predecessor.

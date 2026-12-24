@@ -73,7 +73,8 @@ Run the migration command **instead of** initial setup.
 
 Omitting `grants`, `folders` or `senders` imports that setting from the
 export. Only supported mail grants transfer. Explicit lists must be
-subsets. For example the metadata-only profile above deliberately drops
+subsets. Permanent cleanup grants require explicit selection in the new
+profile as well as prior authorization in the export. For example the metadata-only profile above deliberately drops
 mail grants. The owner must explicitly select previously approved optional
 services and their permissions. The importer rejects new worker grants,
 Drive ACL administration and DAV writes. Device pairing, SimpleLogin and

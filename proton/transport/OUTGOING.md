@@ -63,8 +63,8 @@ verification in this implementation.
 
 ## File boundaries
 
-* Reading and downloading a numbered attachment requires both `content`
-  and `attachments`. The owner checks the source message and decrypts the
+* Reading and downloading a numbered attachment requires `attachments`.
+  This permission alone grants no access to the message body. The owner checks the source message and decrypts the
   selected data packet with its address key. Text reads accept UTF-8 plain
   text, CSV or calendar content with a 12,000-character display bound.
   Binary downloads return base64 and a SHA-256 digest.

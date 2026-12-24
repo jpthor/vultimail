@@ -2,7 +2,7 @@ namespace proton
 
 fn contact_mcp_op(op:str,args:std.json.DocNode,worker:bool) -> bool {
     match op {
-        "contacts" => worker && provider_bool(args,"records"),
+        "contacts" => (worker || args.get("export").is_some()) && provider_bool(args,"records"),
         "check_contact_account" | "read_contact" => worker,
         "delete_resource" => provider_string(args,"service")=="contacts",
         "get_contact" | "create_contact" | "create_contacts" | "update_contact" |
