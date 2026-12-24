@@ -14,7 +14,7 @@ mkdir -m755 -- "$dest"
 home="$dest/home/$owner"
 install -d -m755 "$dest"/{usr/local/bin,etc/systemd/system,opt/vultimail-native/libexec}
 install -d -m700 "$home" "$home/.local/libexec" "$home/.config/systemd/user"
-install -m755 libexec/vultimail-blood "$dest/opt/vultimail-native/libexec/"
+install -m755 libexec/vultimail-{blood,tools} "$dest/opt/vultimail-native/libexec/"
 install -m755 libexec/vultimail-{aliases,auth,dav-blood} "$home/.local/libexec/"
 install -m755 vultimail-mcp "$dest/usr/local/bin/"
 install -m644 systemd/system/* "$dest/etc/systemd/system/"

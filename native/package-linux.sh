@@ -28,9 +28,15 @@ trap 'rm -rf -- "$stage"' EXIT
 root="$stage/vultimail-native"
 mkdir -p "$root"
 native/build-installer.sh "$PWD/$root/install"
+native/build-tools.sh --mock "$PWD/$stage/vultimail-tools-mock"
+for suite in native/tools/*_test.go; do
+    VULTIMAIL_TOOLS_MOCK_BIN="$PWD/$stage/vultimail-tools-mock" go test -count=1 "$suite"
+done
 mkdir -p "$root"/{libexec,systemd/user,systemd/system,licenses}
 install -m755 "dist/vultimail-blood-linux-$arch" "$root/libexec/vultimail-blood"
 install -m755 proton/build/vultimail-{auth,aliases} "$root/libexec/"
+native/build-tools.sh "$PWD/$root/libexec/vultimail-tools"
+if grep -aq VULTIMAIL_TOOLS_RELAY "$root/libexec/vultimail-tools"; then exit 1; fi
 install -m755 dav-blood/davpilot "$root/libexec/vultimail-dav-blood"
 for file in "$root/install" "$root"/libexec/*; do
     [[ $(od -An -tx1 -j18 -N2 "$file" | tr -d ' \n') == "$machine" ]]
@@ -57,7 +63,7 @@ native/check-package.sh "$root"
 dest="$PWD/$stage/check"
 (cd "$root" && ./install --stage "$dest" fixture)
 [[ -x $stage/check/home/fixture/.local/libexec/vultimail-auth ]]
-[[ -x $stage/check/opt/vultimail-native/libexec/vultimail-blood ]]
+[[ -x $stage/check/opt/vultimail-native/libexec/vultimail-blood && -x $stage/check/opt/vultimail-native/libexec/vultimail-tools ]]
 archive="dist/vultimail-native-linux-$arch.tar.gz"
 tar --owner=0 --group=0 --numeric-owner --sort=name --mtime=@0 -C "$stage" -cf - vultimail-native | gzip -n > "$stage/package"
 mkdir "$stage/extracted"
