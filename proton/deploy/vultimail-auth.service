@@ -1,5 +1,5 @@
 [Unit]
-Description=VultiMail staged read-only Proton owner
+Description=VultiMail staged Proton owner with scoped mail and CardDAV access
 ConditionPathExists=%h/.local/share/vultimail-auth/policy.json
 
 [Service]

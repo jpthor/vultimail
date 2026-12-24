@@ -6,6 +6,11 @@ ProtonLite service still owns Proton authentication, account policy, approval
 tokens, encryption and network requests. SimpleLogin uses its separate local
 adapter. Neither SDK is linked into the Blood executable.
 
+The [native staging package](../native/README.md) pairs this same worker
+with native services covering a subset of the catalog. The catalog describes
+the worker's dispatch capability. It does not guarantee every backend
+implements all 102 operations.
+
 Full installations select Blood on systemd and standalone Linux hosts.
 The existing client command and enrollment remain unchanged. The compiler
 is pre-alpha. The Python worker remains available for rollback.

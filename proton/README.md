@@ -36,11 +36,11 @@ a private fixture directory, the same user ID and a public test token.
 See the [integration test](../tests/test_blood_stack.py). Never use these
 fixtures for real account data.
 
-The full migration remains open. Login and SRP, session storage and
-refresh, OpenPGP and key management, authenticated HTTP, remote changes,
-Drive transfers and parts of the provider still use Python. The Python
-host and the native fixture do not implement identical service coverage.
-The existing installer and SimpleLogin service remain unchanged.
+The [staged native package](../native/README.md) adds the authenticated
+owner with SRP, protected sessions, HTTPS and selected mail and contact
+changes. It also includes a [SimpleLogin service](aliases/README.md).
+The existing installer keeps the Python provider for workflows that
+still require it, including outgoing mail, Drive and calendar changes.
 
 ## Compare the optional hybrid wheel
 
@@ -85,8 +85,11 @@ and fails on skipped native tests. Neither script changes a connector.
   states and 42 transitions, including a negative control for stale ETags.
 * The SDK runs four VM properties with 2,000 seeds and 500 fuzz cases each.
   The remaining 24 tests run in release mode and under AddressSanitizer.
-  DAV adds two generated tests with 2,000 seeds each. These checks cover
+  DAV adds three generated tests with 2,000 seeds each. These checks cover
   the declared properties and do not establish end-to-end service parity.
+* The authenticated build checks 64 access states and 384 transitions.
+  Its five generated properties run with 2,000 seeds and 500 fuzz cases
+  each. The alias service checks all 8 grant combinations and 24 changes.
 
 ## Earlier hybrid library comparison
 
@@ -105,6 +108,6 @@ the JSON and ctypes boundary, from one run of [compare.py](compare.py).
 
 Small calls cost more through the boundary. The long-line result varied
 across runs. These are local microbenchmarks and exclude network latency.
-Linux CI is configured for x86-64 and ARM64. Production rollout still needs
-Linux validation of the candidate, owner-service integration tests and
-completion of the remaining Python workflows.
+Linux CI is configured for x86-64 and ARM64. See the [Linux measurements](../benchmarks/LINUX.md)
+for the ARM64 tests and the [release limitations](AUTHENTICATED.md#release-limitations)
+for remaining production work.
