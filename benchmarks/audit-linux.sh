@@ -5,7 +5,7 @@ set -euo pipefail
 umask 077
 cd "$(dirname "$0")/.."
 [[ $(uname -s) == Linux && $# -ge 3 && $# -le 4 ]] || {
-    echo "Usage: $0 BUILD_DIR OWNER_PYTHON DAV_PYTHON [--refresh-reference]" >&2
+    echo "Usage: $0 BUILD_DIR OWNER_PYTHON DAV_PYTHON [--refresh-reference|--gateway]" >&2
     exit 2
 }
 build=$(realpath "$1")
@@ -20,7 +20,9 @@ mkdir -p proton/build
 cp "$build"/proton/build/vultimail-{sdk,auth-mock} proton/build/
 cp "$build"/dav-blood/davpilot dav-blood/
 extra=()
-if [[ $# == 4 ]]; then
+if [[ ${4:-} == --gateway ]]; then
+    extra=(--kinds gateway)
+elif [[ $# == 4 ]]; then
     [[ $4 == --refresh-reference ]]
     # Diagnostic only. Expire the collection snapshot after publication.
     [[ $(grep -Fc 'self.expires = time.monotonic() + 600' vultimail_dav.py) == 1 ]]
