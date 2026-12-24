@@ -307,6 +307,30 @@ def register(host, provider: Provider, scope: dict, *, aliases=None):
             raise Denied(detail + "). Inspect before retrying.")
         return result
 
+    if provider.backend == "protonlite" and "send_email" in allowed and cfg["senders"]:
+        def family(operation, sender, **fields):
+            if sender not in cfg["senders"]:
+                raise Denied("Use an approved sender.")
+            return provider.dispatch(operation, {"sender": sender, **fields})
+
+        @host.tool(name="dav_invitation_info", annotations=WRITE)
+        @guarded
+        def dav_invitation_info(sender: str) -> dict[str, object]:
+            """Preview the fixed family invitation and the public verification key."""
+            return family("dav_invitation_info", sender)
+
+        @host.tool(name="invite_dav_member", annotations=WRITE)
+        @guarded
+        def invite_dav_member(sender: str, address: str) -> dict[str, object]:
+            """Send the fixed invitation after explicit approval of recipient and text."""
+            return family("invite_dav_member", sender, address=address)
+
+        @host.tool(name="verify_dav_reply", annotations=WRITE)
+        @guarded
+        def verify_dav_reply(sender: str, message_id: str) -> dict[str, object]:
+            """Verify an INBOX reply and register only its previously invited address."""
+            return family("verify_dav_reply", sender, message_id=message_id)
+
     sl = aliases
     if sl:
         import simplelogin

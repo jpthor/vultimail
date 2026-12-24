@@ -779,7 +779,7 @@ class Devices:
                 raise ValueError("Verify configured calendars before granting access")
             record["pins"] = {alias: active[alias] for alias in aliases}
 
-    def enroll(self, label, username, url=None, *, calendar=False, aliases=()):
+    def enroll(self, label, username, url=None, *, calendar=False, aliases=(), pending=False):
         secret = secrets.token_urlsafe(32)
         record = {"user": username}
         if calendar:
@@ -793,6 +793,8 @@ class Devices:
             )
         else:
             record.update(key=digest(secret))
+            if pending:
+                record["expires"] = time.time() + 300
         with (self.state / (label + ".device")).open("x") as f:
             json.dump(record, f)
         return secret

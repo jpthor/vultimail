@@ -16,6 +16,8 @@ for i in {1..60}; do
     sleep 1
 done
 for path in carddav caldav; do
-    [[ $(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:5232/.well-known/$path") == 401 ]]
+    [[ $(curl -H 'Host: dav.example.org' -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:5232/.well-known/$path") == 401 ]]
 done
 kill -0 "$pid"
+curl -fsS -H 'Host: auth.example.org' http://127.0.0.1:5232/ | grep -q 'Connect your phone'
+[[ $(curl -sS -o /dev/null -w '%{http_code}' -H 'Host: auth.example.org' http://127.0.0.1:5232/.well-known/caldav) == 404 ]]

@@ -1,3 +1,4 @@
+auth_origin = "https://auth.example.org"
 origin = "https://dav.example.org"
 # All phones use the username vultimail and a unique device password.
 port = 5232

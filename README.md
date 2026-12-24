@@ -6,7 +6,7 @@ Connect a local agent to Proton Mail, Calendar, Contacts and Drive through one o
 
 ## Phone sync
 
-For independent phone sync on a VPS, deploy [VultiDAV](VULTIDAV.md). One pinned Linux executable serves multiple Proton accounts with separate device grants and a shared concurrency limit. Use `vultimail` as the VPS service username and on every phone, with a unique password per pairing. The agent keeps using VultiMail.
+For independent phone sync on a VPS, deploy [VultiDAV](VULTIDAV.md). One pinned Linux executable serves multiple Proton accounts with separate device grants and a shared concurrency limit. Use `vultimail` as the VPS service username and on every phone, with a unique password per pairing. The agent keeps using VultiMail. Configure a separate HTTPS host for [browser pairing](VULTIDAV.md#private-owner-setup) and optionally [invite family members by email](DAV-INVITES.md).
 
 See [contact sync and duplicate review](SYNC.md), [encrypted snapshots and recovery](BACKUP.md), [sync health](DAV.md#sync-health-and-duplicate-uids) and [meeting invitations and cancellations](PROTONLITE.md#send-a-calendar-invitation).
 

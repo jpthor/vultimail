@@ -15,16 +15,18 @@ import threading
 import time
 import tomllib
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from waitress import serve
 
+import vultidav_web as web
 import vultimail_dav as dav
 from deploy import protonlite_service as sdk
 from deploy.verification import check_url
 
-VERSION = "0.1.1"
+VERSION = "0.2.0"
+ADDRESS = r"[A-Za-z0-9_.+-]+@[A-Za-z0-9.-]+"
 USERNAME = "vultimail"
 LABEL = r"[a-z][a-z0-9_-]{0,47}"
 TICKET = re.compile(r"/pair/(" + LABEL + r")/([A-Za-z0-9_-]{43})[.]json")
@@ -45,9 +47,27 @@ class Account:
 def configuration(path):
     data = tomllib.loads(path.read_text())
     origin = dav.origin(data.pop("origin"))
+    auth = dav.origin(data.pop("auth_origin")) if "auth_origin" in data else None
+    if auth and (
+        auth.lower() == origin.lower()
+        or origin.lower() != origin
+        or auth.lower() != auth
+    ):
+        raise ValueError("Use separate lowercase HTTPS origins")
     parallel = data.pop("max_parallel", 1)
     port = data.pop("port", 5232)
-    users = data.pop("users")
+    users = data.pop("users", {})
+    invitations = None
+    if "invitations" in data:
+        settings = data.pop("invitations")
+        sender, key = settings.pop("sender"), settings.pop("public_key")
+        if (
+            settings
+            or not re.fullmatch(ADDRESS, sender)
+            or not re.fullmatch("[a-f0-9]{64}", key)
+        ):
+            raise ValueError("Invalid invitation policy")
+        invitations = InvitationPolicy(origin, sender, bytes.fromhex(key), auth)
     if (
         data
         or type(parallel) is not int
@@ -55,7 +75,8 @@ def configuration(path):
         or type(port) is not int
         or not 1024 <= port <= 65535
         or not isinstance(users, dict)
-        or not 1 <= len(users) <= 16
+        or len(users) > 16
+        or (not users and not invitations)
     ):
         raise ValueError("Invalid server settings")
     accounts = {}
@@ -67,7 +88,7 @@ def configuration(path):
             row
             or not re.fullmatch(LABEL, key)
             or len(user) > 254
-            or not re.fullmatch(r"[A-Za-z0-9_.+-]+@[A-Za-z0-9.-]+", user)
+            or not re.fullmatch(ADDRESS, user)
             or user.lower() in seen
             or not isinstance(calendars, list)
             or len(calendars) > 8
@@ -91,7 +112,115 @@ def configuration(path):
                 name,
             )
         accounts[key] = Account(key, user, origin, profiles)
-    return accounts, parallel, port
+    return accounts, parallel, port, invitations, auth
+
+
+@dataclass(frozen=True)
+class InvitationPolicy:
+    origin: str
+    sender: str
+    public_key: bytes
+    auth: str | None = None
+
+    def verify(self, proof):
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+        encoded, signature = proof.decode("ascii").split(".")
+        data = bytes.fromhex(encoded)
+        Ed25519PublicKey.from_public_bytes(self.public_key).verify(
+            bytes.fromhex(signature), data
+        )
+        purpose, origin, sender, address, issued = json.loads(data)
+        if (
+            purpose != "vultidav-join-v1"
+            or sender != self.sender
+            or origin != (self.auth or self.origin)
+            or type(issued) is not int
+            or not 0 <= time.time() - issued < 86400
+            or not re.fullmatch(ADDRESS, address)
+            or len(address) > 254
+        ):
+            raise ValueError()
+        return address
+
+
+class Memberships:
+    """Only create pending users. No session, calendar or device grants here."""
+
+    def __init__(self, root, accounts, policy):
+        self.policy = policy
+        self.path = root / ".members.sqlite"
+        self.accounts = accounts.copy()
+        with contextlib.closing(sqlite3.connect(self.path)) as db:
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS members (label TEXT PRIMARY KEY, "
+                "address TEXT UNIQUE COLLATE NOCASE, origin TEXT)"
+            )
+            for key, address, origin in db.execute(
+                "SELECT label,address,origin FROM members"
+            ):
+                if (
+                    not re.fullmatch(LABEL, key)
+                    or not re.fullmatch(ADDRESS, address)
+                    or origin != policy.origin
+                ):
+                    raise ValueError("Invalid membership")
+                # Owners may add calendar profiles for the same label and address.
+                if key in accounts and accounts[key].address != address:
+                    raise ValueError("Account label already reserved")
+                accounts.setdefault(key, Account(key, address, origin, {}))
+        if len(accounts) > 16 or len(
+            {a.address.lower() for a in accounts.values()}
+        ) != len(accounts):
+            raise ValueError("Account limit or duplicate")
+
+    def accept(self, proof):
+        address = self.policy.verify(proof)
+        with contextlib.closing(sqlite3.connect(self.path)) as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                "SELECT label FROM members WHERE address=?", (address,)
+            ).fetchone()
+            if row:
+                return row[0]
+            for account in self.accounts.values():
+                if account.address.lower() == address.lower():
+                    # No access is granted. Preconfigured members keep their profiles.
+                    return account.key
+            used = set(self.accounts) | {
+                r[0] for r in db.execute("SELECT label FROM members")
+            }
+            if len(used) >= 16:
+                raise ValueError("Server full")
+            key = "family-" + dav.digest(address.lower())[:16]
+            if key in used or (self.path.parent / key).exists():
+                raise ValueError("Account conflict")
+            db.execute(
+                "INSERT INTO members VALUES (?,?,?)", (key, address, self.policy.origin)
+            )
+            db.commit()
+            return key
+
+    def join(self, env, start):
+        from cryptography.exceptions import InvalidSignature
+
+        if env["REQUEST_METHOD"] != "POST":
+            return response(start, "405 Method Not Allowed", ("Allow", "POST"))
+        try:
+            size = int(env.get("CONTENT_LENGTH") or "0")
+            if (
+                not 1 <= size <= 4096
+                or env.get("CONTENT_TYPE") != "application/octet-stream"
+            ):
+                raise ValueError()
+            data = env["wsgi.input"].read(size)
+            if len(data) != size:
+                raise ValueError()
+            key = self.accept(data)
+        except (ValueError, TypeError, InvalidSignature):
+            return response(start, "403 Forbidden")
+        start("200 OK", [("Cache-Control", "no-store"), ("Content-Type", "text/plain")])
+        return [key.encode("ascii")]
 
 
 class Capacity:
@@ -164,9 +293,14 @@ def policy_for(account, saved):
 class PhoneDevices(dav.Devices):
     """Route by the account label, then verify the full random device secret."""
 
-    def pair(self, label, url=None, *, profiles):
+    def pair(self, label, url=None, *, profiles, pending=False):
         secret = super().enroll(
-            label, USERNAME, url, calendar=bool(profiles), aliases=list(profiles)
+            label,
+            USERNAME,
+            url,
+            calendar=bool(profiles),
+            aliases=list(profiles),
+            pending=pending,
         )
         # QR tickets already have the account label in their URL.
         return secret if url else self.state.name + "." + secret
@@ -280,11 +414,13 @@ def response(start, status, *headers):
     return [b""]
 
 
-def router(accounts, apps):
+def router(accounts, apps, memberships=None):
     slots = {key: threading.BoundedSemaphore(2) for key in accounts}
 
     def route(env, start):
         path = env["PATH_INFO"]
+        if path == "/family/join" and memberships is not None:
+            return memberships.join(env, start)
         if path.startswith("/pair/"):
             match = TICKET.fullmatch(path)
             if not match or match[1] not in apps:
@@ -302,6 +438,8 @@ def router(accounts, apps):
                     "401 Unauthorized",
                     ("WWW-Authenticate", 'Basic realm="VultiMail"'),
                 )
+        if key not in slots:
+            slots.setdefault(key, threading.BoundedSemaphore(2))
         if not slots[key].acquire(blocking=False):
             return response(start, "503 Service Unavailable", ("Retry-After", "5"))
         try:
@@ -320,7 +458,7 @@ def verify(challenge):
     return challenge.token
 
 
-def enroll(account, state):
+def enroll(account, state, *, dynamic=False):
     path = state / "binding.json"
     old = json.loads(path.read_text()) if path.exists() else None
     if old is None and any(state.iterdir()):
@@ -353,6 +491,8 @@ def enroll(account, state):
                 or any(new["ids"].get(k) != v for k, v in old["ids"].items())
             ):
                 raise PermissionError("Account or existing calendar changed")
+            if dynamic:
+                new["profiles"] = account.profiles
             staged = Path(tmp) / "binding.json"
             staged.write_text(json.dumps(new))
             os.replace(staged, path)
@@ -361,10 +501,104 @@ def enroll(account, state):
             with contextlib.suppress(Exception):
                 client.api.logout()
             raise
-    print("Enrolled. Start the service before pairing a phone.")
+    print("Enrolled. Approve a browser to pair a phone.")
 
 
-def run_server(root, accounts, parallel, port):
+def member_account(account, state):
+    """Restore calendars explicitly chosen for a previously invited account."""
+    binding_path = state / "binding.json"
+    if (
+        not account.profiles
+        and binding_path.exists()
+        and account.key.startswith("family-")
+    ):
+        saved = json.loads(binding_path.read_text())
+        return replace(account, profiles=saved.get("profiles", {}))
+    return account
+
+
+def approval_binding(account, state):
+    policy = read_policy(account, state)
+    return sdk.fingerprint(
+        "setup",
+        account.address,
+        account.origin,
+        account.profiles,
+        policy["user_id"],
+        policy["calendar_id"],
+        policy["calendars"],
+    )
+
+
+def approve_browser(root, account, auth):
+    if not auth:
+        raise ValueError("No setup host")
+    bound = approval_binding(account, root / account.key)
+    print(f"Approve one phone for {account.address} at {auth}.")
+    print(
+        "Only enter the reference shown on your own browser. Never use one sent by another person."
+    )
+    code = input("Browser reference: ")
+    web.Approvals(root, auth).approve(code, account.key, bound)
+    print("Return to the browser within 15 minutes.")
+
+
+def setup_gateway(root, accounts, apps, capacity, stack, auth, memberships):
+    origin = (
+        memberships.policy.origin
+        if memberships
+        else next(iter(accounts.values())).origin
+    )
+    activation = threading.Lock()
+
+    def resolve(key):
+        with activation:
+            account = accounts.get(key)
+            if not account and memberships:
+                # Pick up registrations made since startup without displacing active users.
+                with contextlib.closing(sqlite3.connect(memberships.path)) as db:
+                    row = db.execute(
+                        "SELECT address FROM members WHERE label=? AND origin=?",
+                        (key, origin),
+                    ).fetchone()
+                if row and re.fullmatch(LABEL, key):
+                    account = Account(key, row[0], origin, {})
+            if not account:
+                raise PermissionError()
+            state = private(root / key)
+            account = member_account(account, state)
+            bound = approval_binding(account, state)
+            if key not in apps:
+                apps[key] = tenant(account, state, capacity, stack)
+            return account, bound
+
+    def issue(account, label, phone, aliases):
+        state = root / account.key
+        devices = PhoneDevices(state, managed=True)
+        profiles = {alias: account.profiles[alias] for alias in aliases}
+        qr = phone == "pixel"
+        secret = devices.pair(
+            label, account.origin if qr else None, profiles=profiles, pending=True
+        )
+        uri = (
+            dav.setup_uri(account.origin, USERNAME, account.key + "/" + secret)
+            if qr
+            else None
+        )
+        return secret, uri
+
+    return web.gateway(
+        auth,
+        origin,
+        router(accounts, apps),
+        web.Approvals(root, auth),
+        resolve,
+        issue,
+        memberships.join if memberships else None,
+    )
+
+
+def run_server(root, accounts, parallel, port, memberships=None, auth=None):
     with contextlib.ExitStack() as stack:
         apps = {}
         capacity = Capacity(parallel)
@@ -374,15 +608,22 @@ def run_server(root, accounts, parallel, port):
                 if not (state / "session.json").is_file():
                     print(f"{key} awaiting enrollment", file=sys.stderr)
                     continue
-                apps[key] = tenant(account, state, capacity, stack)
+                apps[key] = tenant(
+                    member_account(account, state), state, capacity, stack
+                )
             except Exception:  # noqa: BLE001 - isolate unavailable accounts
                 print(f"{key} unavailable, check enrollment", file=sys.stderr)
         print(
             f"{len(apps)} accounts configured for sync, capacity {parallel}",
             file=sys.stderr,
         )
+        app = (
+            setup_gateway(root, accounts, apps, capacity, stack, auth, memberships)
+            if auth
+            else router(accounts, apps, memberships)
+        )
         serve(
-            router(accounts, apps),
+            app,
             listen=f"127.0.0.1:{port}",
             threads=max(4, parallel * 2 + 2),
             max_request_header_size=16384,
@@ -403,18 +644,23 @@ def main():
     )
     parser.add_argument("--state", type=Path, default=Path("/var/lib/vultidav"))
     sub = parser.add_subparsers(dest="command", required=True)
-    for command in ("check", "serve", "enroll", "pair", "revoke"):
+    for command in ("check", "serve", "enroll", "pair", "revoke", "approve"):
         p = sub.add_parser(command)
-        if command in ("enroll", "pair", "revoke"):
+        if command in ("enroll", "pair", "revoke", "approve"):
             p.add_argument("user")
         if command in ("pair", "revoke"):
             p.add_argument("device")
+        if command == "enroll":
+            p.add_argument(
+                "--calendar", action="append", nargs=2, metavar=("NAME", "RRGGBB")
+            )
+            p.add_argument("--approve", action="store_true")
         if command == "pair":
             p.add_argument("--qr", action="store_true")
             p.add_argument("--contacts-only", action="store_true")
     args = parser.parse_args()
     try:
-        accounts, parallel, port = configuration(args.config)
+        accounts, parallel, port, invitations, auth = configuration(args.config)
     except (ValueError, AttributeError, TypeError, KeyError, OSError):
         parser.error("Invalid config. Check the file, addresses and calendar names.")
     if args.command == "check":
@@ -429,10 +675,10 @@ def main():
             f"Valid configuration. Users = {len(accounts)}, max_parallel = {parallel}."
         )
         return
-    if args.command in ("pair", "enroll") and not all(os.isatty(i) for i in (0, 1, 2)):
+    if args.command in ("pair", "enroll", "approve") and not all(
+        os.isatty(i) for i in (0, 1, 2)
+    ):
         parser.error("Use a private owner terminal.")
-    if hasattr(args, "user") and args.user not in accounts:
-        parser.error("Unknown account.")
     if hasattr(args, "device") and not re.fullmatch(LABEL, args.device):
         parser.error("Invalid device label.")
     if os.getuid() == 0:
@@ -440,14 +686,55 @@ def main():
     try:
         root = private(args.state)
         with (root / ".server.lock").open("a") as lock:
-            if args.command in ("serve", "enroll"):
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             if args.command == "serve":
-                return run_server(root, accounts, parallel, port)
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            memberships = (
+                Memberships(root, accounts, invitations) if invitations else None
+            )
+            if args.command == "serve":
+                return run_server(root, accounts, parallel, port, memberships, auth)
+            if args.user not in accounts:
+                parser.error("Unknown account.")
             account = accounts[args.user]
             state = private(root / account.key)
+            account = member_account(account, state)
+            if args.command == "approve":
+                return approve_browser(root, account, auth)
             if args.command == "enroll":
-                return enroll(account, state)
+                with (root / ("." + account.key + ".enroll.lock")).open(
+                    "a"
+                ) as user_lock:
+                    fcntl.flock(user_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    # First enrollments use a private staging directory. Replacing
+                    # a session still requires stopping its active worker.
+                    if (state / "session.json").exists() or not auth:
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    dynamic = bool(
+                        memberships and account.key not in memberships.accounts
+                    )
+                    if args.calendar:
+                        if not dynamic or account.profiles or len(args.calendar) > 8:
+                            parser.error(
+                                "Use --calendar only for a new invited account."
+                            )
+                        for i, (name, color) in enumerate(args.calendar):
+                            if (
+                                not 1 <= len(name) <= 100
+                                or name.strip() != name
+                                or not name.isprintable()
+                                or name in account.names.values()
+                                or not re.fullmatch("[a-fA-F0-9]{6}", color)
+                            ):
+                                parser.error("Invalid calendar name or color.")
+                            account.profiles[
+                                "default" if i == 0 else f"calendar-{i + 1}"
+                            ] = (color.upper(), name)
+                    if args.approve and not auth:
+                        parser.error("Set auth_origin to enable browser setup.")
+                    enroll(account, state, dynamic=dynamic)
+                    if args.approve:
+                        approve_browser(root, account, auth)
+                    return
             if args.command == "revoke":
                 (state / (args.device + ".device")).unlink()
                 return

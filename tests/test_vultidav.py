@@ -32,7 +32,7 @@ class MultiUser(unittest.TestCase):
         self.stack = contextlib.ExitStack()
         self.addCleanup(self.stack.close)
         self.root = Path(self.stack.enter_context(tempfile.TemporaryDirectory()))
-        self.accounts, _, _ = server.configuration(EXAMPLE)
+        self.accounts, _, _, _, _ = server.configuration(EXAMPLE)
         self.capacity = server.Capacity(1)
         self.devices = {}
         self.clients = {}
@@ -88,6 +88,138 @@ class MultiUser(unittest.TestCase):
                 return result
             time.sleep(0.01)
         self.fail("Collection never loaded")
+
+    def portal(self):
+        app = server.setup_gateway(
+            self.root,
+            self.accounts,
+            {},
+            self.capacity,
+            self.stack,
+            "https://auth.example.org",
+            None,
+        )
+        return self.stack.enter_context(
+            httpx.Client(
+                transport=httpx.WSGITransport(app=app),
+                base_url="https://auth.example.org",
+                headers={"Origin": "https://auth.example.org"},
+            )
+        )
+
+    def begin(self, client):
+        response = client.post("/begin", data={"start": "setup"})
+        self.assertEqual(response.status_code, 303)
+        self.assertTrue(
+            all(
+                field in response.headers["set-cookie"]
+                for field in ("HttpOnly", "SameSite=Strict", "Secure", "Path=/")
+            )
+        )
+        waiting = client.get("/setup")
+        token = client.cookies[server.web.COOKIE]
+        code = server.web.reference(token)
+        self.assertIn(server.web.grouped(code), waiting.text)
+        self.assertNotIn("alex@example", waiting.text)
+        return code
+
+    def authorize(self, client):
+        code = self.begin(client)
+        with patch("builtins.input", return_value=server.web.grouped(code)):
+            server.approve_browser(
+                self.root, self.accounts["alex"], "https://auth.example.org"
+            )
+        return code
+
+    def test_host_routing_and_cross_origin(self):
+        c = self.portal()
+        r = c.get("/")
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("dav.example.org", r.text)
+        self.assertIn("no-store", r.headers["cache-control"])
+        self.assertEqual(r.headers["referrer-policy"], "same-origin")
+        self.assertIn("frame-ancestors 'none'", r.headers["content-security-policy"])
+        self.assertEqual(c.get("/.well-known/carddav").status_code, 404)
+        self.assertEqual(
+            c.get("https://dav.example.org/.well-known/caldav").status_code, 401
+        )
+        self.assertEqual(c.post("https://dav.example.org/family/join").status_code, 404)
+        self.assertEqual(
+            c.get(
+                "https://other.example.org/",
+                headers={"X-Forwarded-Host": "auth.example.org"},
+            ).status_code,
+            404,
+        )
+        self.assertEqual(
+            c.post(
+                "/begin",
+                data={"start": "setup"},
+                headers={"Origin": "https://dav.example.org"},
+            ).status_code,
+            403,
+        )
+        self.open_session.assert_not_called()
+
+    def test_portal_iphone_is_scoped_and_single_use(self):
+        c = self.portal()
+        self.authorize(c)
+        old = c.cookies[server.web.COOKIE]
+        options = c.get("/setup")
+        self.assertIn("alex@example.org", options.text)
+        self.assertNotIn("sam@example.org", options.text)
+        self.assertNotIn('id="secret"', options.text)
+        form = {"phone": "iphone", "label": "personal", "cal": "calendar-2"}
+        with httpx.Client(
+            transport=c._transport,
+            base_url="https://auth.example.org",
+            headers={"Origin": "https://auth.example.org"},
+        ) as other:
+            self.begin(other)
+            self.assertEqual(other.post("/device", data=form).status_code, 403)
+        r = c.post("/device", data=form)
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.headers["cache-control"], "no-store")
+        password = r.text.split('id="secret">')[1].split("<")[0]
+        self.assertEqual(
+            self.devices["alex"].match(password, "vultimail"),
+            {"contacts", "calendar-2"},
+        )
+        self.assertFalse(self.devices["sam"].match(password, "vultimail"))
+        c.cookies.set(server.web.COOKIE, old, domain="auth.example.org", path="/")
+        self.assertEqual(
+            c.post("/device", data={**form, "label": "other"}).status_code, 403
+        )
+        self.assertFalse((self.root / "alex" / "other.device").exists())
+
+    def test_portal_qr_and_pending_expiry(self):
+        c = self.portal()
+        self.authorize(c)
+        r = c.post("/device", data={"phone": "pixel", "label": "work"})
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("data:image/png;base64,", r.text)
+        link = r.text.split('href="davx5://setup?config=')[1].split('"')[0]
+        self.assertTrue(link.startswith("https://dav.example.org/pair/alex/"))
+        self.assertEqual(c.get(link.replace("dav.", "auth.")).status_code, 404)
+        self.assertEqual(c.get(link).json()["basicAuth"]["username"], "vultimail")
+        self.assertEqual(c.get(link).status_code, 404)
+        self.authorize(c)
+        r = c.post("/device", data={"phone": "iphone", "label": "spare"})
+        password = r.text.split('id="secret">')[1].split("<")[0]
+        with patch("time.time", return_value=time.time() + 301):
+            self.assertFalse(self.devices["alex"].match(password, "vultimail"))
+
+    def test_unknown_alias_and_expired_approval(self):
+        c = self.portal()
+        self.authorize(c)
+        form = {"phone": "iphone", "label": "test", "cal": "calendar-99"}
+        self.assertEqual(c.post("/device", data=form).status_code, 403)
+        self.authorize(c)
+        with patch("time.time", return_value=time.time() + 901):
+            self.assertEqual(
+                c.post("/device", data={**form, "cal": "default"}).status_code, 403
+            )
+        self.assertFalse((self.root / "alex" / "test.device").exists())
 
     def test_contacts_are_isolated_even_with_matching_uids(self):
         url = f"/vulti/contacts/{dav.digest('one')}.vcf"
@@ -288,3 +420,193 @@ class Fairness(unittest.TestCase):
             same.result(2)
         self.assertEqual(order, [b, a])
         self.assertEqual(capacity.free, 1)
+
+
+class FamilyInvitations(unittest.TestCase):
+    """Exercise the real MCP handlers and DAV endpoint with synthetic mail."""
+
+    def setUp(self):
+        from types import SimpleNamespace as Row
+
+        from mcp.server.fastmcp import FastMCP
+
+        import providers
+        from deploy import dav_invitations as family
+
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        self.root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        stack.enter_context(patch.dict(sys.modules, dav_invitations=family))
+        stack.enter_context(patch.object(family, "CONFIG", self.root / "settings.json"))
+        stack.enter_context(
+            patch.object(family, "DATABASE", self.root / "invitations.sqlite")
+        )
+        self.sender = "bot@example.org"
+        self.recipient = "person@example.org"
+        self.origin = "https://auth.example.org"
+        family.CONFIG.write_text(
+            json.dumps({"sender": self.sender, "origin": self.origin})
+        )
+        self.policy = {
+            "senders": [self.sender],
+            "grants": ["send"],
+            "folders": ["INBOX"],
+            "blocked_senders": [],
+            "user_id": "owner",
+            "services": [],
+        }
+        client = self.client = Mock()
+        reader = server.sdk.ProtonProvider(client, self.policy)
+        provider = Row(
+            backend="protonlite",
+            supported=providers.OPERATIONS,
+            dispatch=lambda name, args: server.sdk.scoped_dispatch(reader, name, args),
+        )
+        self.host = FastMCP("Offline invitation test")
+        providers.register(self.host, provider, self.policy)
+        self.message_id = reader.handle("INBOX", "reply")
+        self.sent = Row(
+            id="out",
+            sender=Row(address=self.sender),
+            headers={"Message-ID": "<direct@example.org>"},
+            to=[Row(address=self.recipient)],
+        )
+        self.reply = Row(
+            id="reply",
+            sender=Row(address=self.recipient),
+            headers={"In-Reply-To": ["<direct@example.org>"]},
+            labels=["0"],
+            time=int(time.time()) + 2,
+            to=[Row(address=self.sender)],
+            cc=[],
+        )
+        client.send.return_value = self.sent
+        client.read_message.side_effect = lambda ident, decrypt: {
+            "out": self.sent,
+            "reply": self.reply,
+        }[ident]
+        self.info = self.call("dav_invitation_info")
+        path = self.root / "server.toml"
+        path.write_text(
+            'origin="https://dav.example.org"\n'
+            f'auth_origin="{self.origin}"\n[invitations]\nsender="{self.sender}"\n'
+            f'public_key="{self.info["public_key"]}"\n'
+        )
+        accounts, _, _, self.issuer, _ = server.configuration(path)
+        self.members = server.Memberships(self.root, accounts, self.issuer)
+        self.web = stack.enter_context(
+            httpx.Client(
+                transport=httpx.WSGITransport(
+                    app=server.setup_gateway(
+                        self.root,
+                        accounts,
+                        {},
+                        server.Capacity(1),
+                        stack,
+                        self.origin,
+                        self.members,
+                    )
+                ),
+                base_url=self.origin,
+            )
+        )
+        self.delivery = stack.enter_context(
+            patch.object(family, "deliver", side_effect=self.post)
+        )
+        self.assertTrue(self.call("invite_dav_member", address=self.recipient)["sent"])
+
+    def call(self, tool, **kwargs):
+        import asyncio
+
+        return asyncio.run(
+            self.host.call_tool(tool, {"sender": self.sender, **kwargs})
+        )[1]
+
+    def post(self, origin, proof):
+        self.assertEqual(origin, self.origin)
+        r = self.web.post(
+            "/family/join",
+            content=proof,
+            headers={"Content-Type": "application/octet-stream"},
+        )
+        self.assertEqual(r.status_code, 200)
+        return {"verified": True, "account": r.text}
+
+    def verify(self):
+        return self.call("verify_dav_reply", message_id=self.message_id)
+
+    def test_blank_reply_registers_exactly_one_pending_account(self):
+        self.assertFalse(self.call("invite_dav_member", address=self.recipient)["sent"])
+        self.client.send.assert_called_once_with(
+            to=[self.recipient],
+            from_address=self.sender,
+            subject=self.info["subject"],
+            body=self.info["body"],
+        )
+        self.assertIn("Any reply", self.info["body"])
+        result = self.verify()
+        self.assertTrue(result["verified"])
+        self.reply.body = "no"
+        self.assertEqual(self.verify(), result)
+        self.assertTrue(
+            all(
+                c.kwargs["decrypt"] is False
+                for c in self.client.read_message.call_args_list
+            )
+        )
+        accounts = {}
+        server.Memberships(self.root, accounts, self.issuer)
+        self.assertEqual(list(accounts), [result["account"]])
+        self.assertEqual(accounts[result["account"]].address, self.recipient)
+        self.assertFalse((self.root / result["account"]).exists())
+        self.assertNotIn("receipt", result)
+
+    def test_automatic_wrong_thread_wrong_address_and_expired(self):
+        for headers in [
+            {},
+            {"In-Reply-To": "<different@example.org>"},
+            {"Auto-Submitted": "auto-replied", **self.reply.headers},
+            {"Return-Path": "<>", **self.reply.headers},
+            {"X-Autoreply": "yes", **self.reply.headers},
+            {"In-Reply-To": ["<direct@example.org>", "<second@example.org>"]},
+        ]:
+            with patch.object(self.reply, "headers", headers):
+                self.assertFalse(self.verify()["verified"])
+        with patch.object(self.reply.sender, "address", "other@example.org"):
+            self.assertFalse(self.verify()["verified"])
+        with patch.object(self.reply, "to", []):
+            self.assertFalse(self.verify()["verified"])
+        with patch("time.time", return_value=time.time() + 86500):
+            self.assertFalse(self.verify()["verified"])
+        self.delivery.assert_not_called()
+
+    def test_wrong_server_forgery_and_expiry(self):
+        self.verify()
+        proof = self.delivery.call_args.args[1].encode()
+        headers = {"Content-Type": "application/octet-stream"}
+        invalid = proof[:-1] + (b"1" if proof[-1:] == b"0" else b"0")
+        for bad in (invalid, b".", b"no", proof * 20):
+            self.assertEqual(
+                self.web.post("/family/join", content=bad, headers=headers).status_code,
+                403,
+            )
+        with patch("time.time", return_value=time.time() + 86401):
+            self.assertEqual(
+                self.web.post(
+                    "/family/join", content=proof, headers=headers
+                ).status_code,
+                403,
+            )
+        foreign = server.InvitationPolicy(
+            "https://other.example.org", self.sender, self.issuer.public_key
+        )
+        with self.assertRaises(ValueError):
+            foreign.verify(proof)
+
+    def test_scope_revoked(self):
+        from mcp.server.fastmcp.exceptions import ToolError
+
+        self.policy["grants"].clear()
+        with self.assertRaises(ToolError):
+            self.verify()
+        self.delivery.assert_not_called()

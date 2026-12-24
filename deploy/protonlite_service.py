@@ -70,6 +70,10 @@ def bound_calendar(reader, *, action, fields, identity):
 
 
 def scoped_dispatch(reader, name, args):
+    if name in {"dav_invitation_info", "invite_dav_member", "verify_dav_reply"}:
+        import dav_invitations
+
+        return dav_invitations.dispatch(reader, name, args)
     if name == "bound_calendar":
         return bound_calendar(reader, **args)
     if name == "calendar_invitation":

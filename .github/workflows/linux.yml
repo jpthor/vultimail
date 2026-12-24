@@ -47,7 +47,7 @@ jobs:
           pin=$(cut -d ' ' -f 1 dist/vultidav-linux-x86_64.sha256)
           sudo deploy/vultidav/install.sh dist/vultidav-linux-x86_64 deploy/vultidav/example.toml "$pin"
           curl -sS --retry 10 --retry-delay 1 --retry-connrefused -o /dev/null \
-            -w '%{http_code}' http://127.0.0.1:5232/.well-known/caldav | grep -x 401
+            -H 'Host: dav.example.org' -w '%{http_code}' http://127.0.0.1:5232/.well-known/caldav | grep -x 401
           systemctl is-active vultidav.service
       - uses: actions/upload-artifact@v4
         with:

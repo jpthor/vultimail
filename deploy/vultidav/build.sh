@@ -8,8 +8,8 @@ python3.12 -m venv "$tmp/build"
 export PATH="$tmp/build/bin:$PATH"
 python -m pip install --disable-pip-version-check --only-binary=:all: pip==26.3.1 pex==2.109.5
 mkdir -p "$tmp/src/deploy" dist
-cp vultidav.py vultimail_dav.py lite.py providers.py native.py "$tmp/src/"
-cp deploy/{protonlite_service.py,verification.py,PROTONLITE-NOTICES.md} "$tmp/src/deploy/"
+cp vultidav.py vultidav_web.py vultimail_dav.py lite.py providers.py native.py "$tmp/src/"
+cp deploy/{protonlite_service.py,dav_invitations.py,verification.py,PROTONLITE-NOTICES.md} "$tmp/src/deploy/"
 touch "$tmp/src/deploy/__init__.py"
 platforms=()
 for i in {28..17}; do platforms+=(--platform "manylinux_2_${i}_x86_64"); done
