@@ -92,6 +92,21 @@ fn with_notice(obj: std.json.DocNode) -> str {
     result
 }
 
+// A shared owner can enumerate a superset of the worker's selected folders.
+priv fn scoped_folders(scope: Scope, obj: std.json.DocNode) -> str {
+    let .Some(rows) = obj.get("folders") else { return "" }
+    if !rows.is_array() { return "" }
+    let allowed: Vec<str> = []
+    let it = rows.elems()
+    while it.next(rows) is .Some(row) {
+        if !unique(row, 2) { return "" }
+        if mail_folder(scope, string_field(row, "folder")) { allowed.push(row.encode()) }
+    }
+    let result = parse_json("{\"folders\":[${std.text.join(allowed,",")}]}")
+    if result.is_empty() { return "" }
+    with_notice(result.root())
+}
+
 // Only object replies are successful. Other returned text is a local, sanitized diagnostic.
 fn dispatch(scope: Scope, path: Endpoints, name: str, input: std.json.DocNode) -> str needs { std.os.Libc, std.sys.Clock } {
     if !scope.ok || !visible(scope, name) { return "" }
@@ -120,6 +135,7 @@ fn dispatch(scope: Scope, path: Endpoints, name: str, input: std.json.DocNode) -
     let doc = parse_json(raw)
     if doc.is_empty() || !unique(doc.root(), 1024) { return "" }
     let obj = doc.root()
+    if op == "list_folders" { return scoped_folders(scope, obj) }
     if op == "mail" && !operation_allowed(scope, "read_email") {
         let handles = scope.grants.contains("organize") || scope.grants.contains("draft") ||
             scope.grants.contains("send") || scope.grants.contains("attachments")

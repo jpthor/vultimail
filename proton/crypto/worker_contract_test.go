@@ -25,7 +25,7 @@ func TestWorkerContract(t *testing.T) {
 		t.Fatal("absolute worker path required")
 	}
 	const address = "fixture@example.invalid"
-	dir, write, _ := startDriveFixture(t, record{"grants": []string{"content"}, "worker_calendar": true, "calendar_id": "test-calendar", "worker_contacts": true, "contacts": true, "contact_grants": []string{"contact_details"}})
+	dir, write, _ := startDriveFixture(t, record{"grants": []string{"content"}, "folders": []string{"INBOX", "Archive"}, "worker_calendar": true, "calendar_id": "test-calendar", "worker_contacts": true, "contacts": true, "contact_grants": []string{"contact_details"}})
 	token := strings.Repeat("a", 64)
 	write("config.json", record{"backend": "protonlite", "protonlite": record{"uid": os.Geteuid(), "token": token, "services": []string{"contacts", "calendar"}, "grants": []string{"contact_details", "content", "event_edit", "empty_trash"}, "folders": []string{"INBOX", "Trash"}}})
 	write("calendars.json", record{"Code": 1000, "Calendars": []record{{"ID": "test-calendar"}}})
@@ -63,6 +63,9 @@ func TestWorkerContract(t *testing.T) {
 		t.Fatal(err)
 	}
 	call("list_contact_records", record{"page": 37, "export": true})
+	write("counts.json", record{"Code": 1000, "Counts": []record{{"LabelID": "0", "Total": 7, "Unread": 4}, {"LabelID": "6", "Total": 999, "Unread": 25}}})
+	call("list_folders", record{})
+	call("search_mail_headers", record{"folder": "Archive"})
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	proc := exec.CommandContext(ctx, worker)
@@ -76,12 +79,15 @@ func TestWorkerContract(t *testing.T) {
 	if len(rows) != id {
 		t.Fatal("incomplete responses", len(rows))
 	}
-	for n, expect := range [][]string{nil, {"connected"}, {"Test Person", "\"more\":true"}, {"Test Person", "\"more\":false"}, {"Fixture meeting"}, {"Check mail", "conversation_id"}, {"\"isError\":true"}, {"contact_id", "\"total\":1"}, {"retry after 45s"}} {
+	for n, expect := range [][]string{nil, {"connected"}, {"Test Person", "\"more\":true"}, {"Test Person", "\"more\":false"}, {"Fixture meeting"}, {"Check mail", "conversation_id"}, {"\"isError\":true"}, {"contact_id", "\"total\":1"}, {"retry after 45s"}, {"INBOX", "UNSEEN"}, {"\"isError\":true"}} {
 		for _, needle := range expect {
 			if !bytes.Contains(rows[n], []byte(needle)) {
 				t.Fatal(n+1, needle, string(rows[n]))
 			}
 		}
+	}
+	if bytes.Contains(rows[9], []byte("Archive")) || bytes.Contains(rows[9], []byte("999")) {
+		t.Fatal("owner-only folder disclosed")
 	}
 	if bytes.Contains(rows[4], []byte("event_id")) {
 		t.Fatal("worker escalated past owner grant")

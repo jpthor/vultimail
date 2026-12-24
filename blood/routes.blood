@@ -50,6 +50,14 @@ fn mail_folder(scope: Scope, folder: str) -> bool {
 fn route(scope: Scope, name: str, args: std.json.DocNode) -> Route {
     let op = name.clone()
     let extra = ""
+    // The owner may serve several workers with narrower folder selections.
+    // Drive's folder fields are relative paths, not mail labels.
+    if present(args, "folder") && name != "list_files" && name != "search_files"
+        && !mail_folder(scope, string_field(args, "folder")) { return denied_route() }
+    if name == "organize_email" {
+        let destination = string_field(args, "destination")
+        if destination != "" && !mail_folder(scope, destination) { return denied_route() }
+    }
     if name=="delete_resource" && string_field(args,"service")=="calendar" && !operation_allowed(scope,"delete_event") {return denied_route()}
     if name=="delete_resource" && string_field(args,"service")=="contacts" && !operation_allowed(scope,"delete_contact") {return denied_route()}
     if name=="upload_file" && string_field(args,"etag")!="" && !operation_allowed(scope,"snapshot_file") {return denied_route()}
@@ -125,6 +133,22 @@ test "calendar identities require 64 lowercase hex digits" {
     assert valid_identity(std.text.repeat("a0", 32))
     assert !valid_identity(std.text.repeat("A", 64))
     assert !valid_identity(std.text.repeat("a", 63))
+}
+
+test "worker enforces mail source and destination independently of owner" {
+    let raw = r#"{"backend":"protonlite","protonlite":{"token":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","uid":17,"services":["drive"],"grants":["content","organize"]}}"#
+    let cfg = parse_scope(raw)
+    assert cfg.ok
+    let archive = parse_json(r#"{"folder":"Archive"}"#)
+    for name in ["read_email", "read_attachment", "search_mail_headers", "organize_email", "backfill_filter", "save_attachment"] {
+        assert route(cfg, name, archive.root()).op == ""
+    }
+    assert route(cfg, "list_files", archive.root()).op == "drive"
+    assert route(cfg, "search_files", archive.root()).op == "search_files"
+    let move_args = parse_json(r#"{"folder":"INBOX","action":"move","destination":"Archive"}"#)
+    assert route(cfg, "organize_email", move_args.root()).op == ""
+    let enabled = parse_scope(raw.replace(r#""organize"]"#, r#""organize"],"folders":["INBOX","Archive"]"#))
+    assert route(enabled, "organize_email", move_args.root()).op == "organize_email"
 }
 
 test "long-running operations match adapter deadlines" {
