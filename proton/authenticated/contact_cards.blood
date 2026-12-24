@@ -1,0 +1,220 @@
+namespace proton
+
+struct ContactRecord {
+    raw:str,
+    body:str,
+    tag:str,
+    uid:str,
+    sealed:str,
+    public:str,
+    private:str,
+}
+
+fn contact_read(mut a:Account,id:str,editing:bool) -> Option<ContactRecord> needs { Vault, ProtonCurl, std.sys.Random } {
+    if !contact_write_id(id) {return .None}
+    let raw=fetch(mut a,"/contacts/v4/contacts/$id")
+    let body=opened_resource(mut a,raw,id,false)
+    if body=="" || (editing && !verify_card_pair(a,raw)) {return .None}
+    let doc=obj(raw)
+    let .Some(row)=doc.root().get("Contact") else {return .None}
+    let .Some(cards)=row.get("Cards") else {return .None}
+    let uid=contact_uid(body)
+    if uid=="" {return .None}
+    let pubtext=""
+    let privtext=""
+    if editing {
+        let .Some((p,q))=contact_parts(body) else {return .None}
+        pubtext=p.clone()
+        privtext=q.clone()
+    }
+    let record=ContactRecord {tag:fixture_digest(row.encode()),uid:move uid,raw:move raw,body:move body,sealed:cards.encode(),public:move pubtext,private:move privtext}
+    if editing && !contact_public_match(record) {return .None}
+    .Some(move record)
+}
+
+fn contact_commit(mut a:Account,id:str,tag:str,cards:str) -> bool needs { Vault, ProtonCurl, std.sys.Random } {
+    let .Some(prior)=contact_read(mut a,id,false) else {return false}
+    if prior.tag!=tag || a.failed {return false}
+    a.contact_cache=ContactCache {}
+    mail_committed(proton_write_contact(a.uid,a.access,id,cards),id)
+}
+
+fn contact_uid(body:str) -> str {
+    for line in body.replace("\r\n ","").replace("\r\n\t","").split("\r\n") {
+        if line.starts_with("UID:") {return line[4..line.len()].clone()}
+    }
+    ""
+}
+
+fn contact_value(s:str,limit:u64) -> bool {
+    s.trim()!="" && std.text.char_count(s)<=limit && !s.contains("\x00") && !s.contains("\r") && !s.contains("\n")
+}
+
+fn contact_escape(text:str) -> str {
+    text.replace("\\","\\\\").replace("\n","\\n").replace(",","\\,").replace(";","\\;")
+}
+
+// Preserve grouped and parameterized lines. Only public field classes may
+// leave the encrypted card. Never synthesize a name or UID for a write.
+fn contact_parts(body:str) -> Option<(str,str)> {
+    if body.len()>262144 || body.contains("\x00") {return .None}
+    let raw=body.replace("\r\n","\n").replace("\n ","").replace("\n\t","")
+    if raw.contains("\r") {return .None}
+    let lines=raw.split("\n")
+    if lines.len()<5 || lines[0]!="BEGIN:VCARD" {return .None}
+    let uid=""
+    let version=""
+    let name=false
+    let closed=false
+    let visible=""
+    let hidden=""
+    for i in 1..lines.len() {
+        let line=lines[i]
+        if closed {
+            if line!="" || i+1!=lines.len() {return .None}
+            continue
+        }
+        if line=="END:VCARD" { closed=true;continue }
+        let .Some((key,value))=part_field(line) else {return .None}
+        if key=="BEGIN" || key=="END" || key=="" {return .None}
+        if key=="UID" {
+            if uid!="" || !line.starts_with("UID:") || !contact_value(value,512) {return .None}
+            uid=value.clone()
+        } else if key=="VERSION" {
+            if version!="" || (line!="VERSION:3.0" && line!="VERSION:4.0") {return .None}
+            version=value.clone()
+        } else if key=="EMAIL" || key=="FN" || key=="PRODID" {
+            if key=="FN" && value.trim()!="" {name=true}
+            if key=="EMAIL" && !address_allowed(value) {return .None}
+            visible.push("${sdk_fold(line)}\r\n")
+        } else { hidden.push("${sdk_fold(line)}\r\n") }
+    }
+    if !closed || !name || version=="" || uid=="" {return .None}
+    let head="BEGIN:VCARD\r\nVERSION:$version\r\nUID:$uid\r\n"
+    let public="$head${visible}END:VCARD\r\n"
+    let private=if hidden=="" {""} else {"$head${hidden}END:VCARD\r\n"}
+    .Some((move public,move private))
+}
+
+fn contact_public_match(card:ContactRecord) -> bool {
+    let doc=obj(card.sealed)
+    if doc.is_empty() {return false}
+    let .Some(item)=doc.root().at(0) else {return false}
+    let .Some((visible,_))=contact_parts(provider_string(item,"Data")) else {return false}
+    let .Some((actual,_))=contact_parts(card.body) else {return false}
+    visible==actual
+}
+
+fn contact_details(body:str,tag:str) -> str {
+    let name=""
+    let org=""
+    let title=""
+    let note=""
+    let emails:Vec<str>=[]
+    let phones:Vec<str>=[]
+    for line in body.replace("\r\n ","").replace("\r\n\t","").split("\r\n") {
+        let .Some((key,value))=part_field(line) else {continue}
+        match key {
+            "FN"=>{name=sdk_unescape(value)},
+            "ORG"=>{org=sdk_unescape(value)},
+            "TITLE"=>{title=sdk_unescape(value)},
+            "NOTE"=>{note=sdk_unescape(value)},
+            "EMAIL"=>{emails.push(sdk_unescape(value))},
+            "TEL"=>{phones.push(sdk_unescape(value))},
+            _=>{},
+        }
+    }
+    "{\"name\":${quoted(name)},\"emails\":${std.json.encode(emails)},\"phones\":${std.json.encode(phones)},\"org\":${quoted(org)},\"title\":${quoted(title)},\"note\":${quoted(note)},\"snapshot\":${quoted(tag)}}"
+}
+
+fn contact_patch(body:str,args:std.json.DocNode) -> str {
+    let fields=Map.new<str,str>()
+    let added=""
+    for attr in ["name","org","title","note","emails","phones"] {
+        let .Some(node)=args.get(attr) else {continue}
+        if node.is_null() {continue}
+        let key=match attr {"name"=>"FN","emails"=>"EMAIL","phones"=>"TEL",_=>std.text.upper(attr)}
+        fields.insert(key.clone(),attr.clone())
+        if attr=="emails" || attr=="phones" {
+            let all=std.json.decode<Vec<str>>(node.encode()) ?? return ""
+            if all.len()>50 {return ""}
+            for entry in all {
+                if !contact_value(entry,400) || (attr=="emails" && !address_allowed(entry)) {return ""}
+                added.push("$key:${contact_escape(entry)}\r\n")
+            }
+        } else {
+            let text=node.as_str() ?? return ""
+            if text=="" && attr!="name" {continue}
+            if !contact_value(text,4000) {return ""}
+            added.push("$key:${contact_escape(text)}\r\n")
+        }
+    }
+    if fields.len()==0 {return ""}
+    let out=""
+    for line in body.replace("\r\n ","").replace("\r\n\t","").split("\r\n") {
+        if line=="" {continue}
+        let .Some((key,_))=part_field(line) else {return ""}
+        if fields.contains(key) {continue}
+        if key=="END" {out.push(added)}
+        out.push("$line\r\n")
+    }
+    out
+}
+
+fn contact_create_cards(mut a:Account,values:Vec<str>,bulk:bool) -> str needs { Vault, ProtonCurl } {
+    if values.len()==0 || values.len()>100 || (!bulk && values.len()!=1) {return "null"}
+    let entries:Vec<str>=[]
+    let seen=Set.new<str>()
+    let total=0u64
+    for body in values {
+        total+=body.len()
+        if total>2097152 {return "null"}
+        let .Some((public,private))=contact_parts(body) else {return "null"}
+        if !seen.insert(seal_uid(public,true)) {return "null"}
+        let signed=seal_cards(a,public,private)
+        if !valid_sealed_cards(signed) {return "null"}
+        entries.push("{\"Cards\":$signed}")
+    }
+    let paths:Vec<str>=[]
+    let offset=0u64
+    a.contact_cache=ContactCache {}
+    while offset<entries.len() {
+        let chunk:Vec<str>=[]
+        while chunk.len()<10 && offset<entries.len() {
+            chunk.push(entries[offset].clone())
+            offset+=1
+        }
+        let extra=if bulk {",\"Import\":1"} else {""}
+        let payload="{\"Contacts\":[${std.text.join(chunk,",")}],\"Overwrite\":0,\"Labels\":0$extra}"
+        let reply=http_write(a.uid,a.access,"POST","/contacts/v4/contacts",payload)
+        if reply.status<200 || reply.status>=300 {return "null"}
+        let doc=obj(reply.body)
+        if doc.is_empty() {return "null"}
+        let code=unsigned_arg(doc.root(),"Code",0)
+        if code!=1000 && code!=1001 {return "null"}
+        let .Some(rows)=doc.root().get("Responses") else {return "null"}
+        if !rows.is_array() || rows.len()!=chunk.len() {return "null"}
+        let it=rows.elems()
+        while it.next(rows) is .Some(row) {
+            let .Some(res)=row.get("Response") else {return "null"}
+            if unsigned_arg(res,"Code",0)!=1000 || res.get("Error").is_some() {return "null"}
+            let .Some(card)=res.get("Contact") else {return "null"}
+            let handle=issue_handle(mut a,"contact",provider_string(card,"ID"))
+            if handle=="" || paths.contains(handle) {return "null"}
+            paths.push(move handle)
+        }
+    }
+    if bulk {return "{\"paths\":${std.json.encode(paths)}}"}
+    "{\"path\":${quoted(paths[0])}}"
+}
+
+test "contact vCard edits preserve typed telephone and private values verbatim" {
+    let body="BEGIN:VCARD\r\nVERSION:4.0\r\nUID:x\r\nFN:Foo\r\nitem1.TEL;TYPE=cell:+1 (555) 100-1000\r\nNOTE:secret\r\nEND:VCARD\r\n"
+    let args=obj(r#"{"name":"Bar","emails":["hello@example.invalid"]}"#)
+    let updated=contact_patch(body,args.root())
+    let .Some((pubcard,privcard))=contact_parts(updated) else {assert false;return}
+    assert pubcard.contains("FN:Bar") && !pubcard.contains("secret") && !pubcard.contains("555")
+    assert privcard.contains("item1.TEL;TYPE=cell:+1 (555) 100-1000") && privcard.contains("NOTE:secret")
+    assert contact_parts(body.replace("NOTE:", "UID:")).is_none()
+    assert contact_parts(body.replace("NOTE:", "BEGIN:")).is_none()
+}

@@ -1,0 +1,199 @@
+namespace proton
+
+struct ContactGroup {
+    name:str,id:str,
+    members:Vec<str> = [],
+    ids:Vec<str> = [],
+}
+struct ContactIndex {
+    groups:Vec<ContactGroup> = [],
+    ids:Map<str,str> = Map.new<str,str>(),
+}
+
+// IDs are opaque outside the owner. Include both email IDs and displayed names
+// in the snapshot so a changed index invalidates any pending replacement.
+fn group_etag(g:ContactGroup) -> str {
+    fixture_digest("[${quoted(g.id)},${quoted(g.name)},${std.json.encode(g.ids)},${std.json.encode(g.members)}]")
+}
+fn group_wire(mut a:Account,g:ContactGroup) -> str {
+    let path=issue_handle(mut a,"group",g.id)
+    if path=="" {return "null"}
+    "{\"path\":\"$path\",\"name\":${quoted(g.name)},\"members\":${std.json.encode(g.members)},\"etag\":${quoted(group_etag(g))}}"
+}
+
+fn contact_index(mut a:Account,duplicates:bool) -> Option<ContactIndex> needs { Vault,ProtonCurl,std.sys.Random } {
+    let result=ContactIndex {}
+    let positions=Map.new<str,u64>()
+    if !duplicates {
+        let doc=obj(fetch(mut a,"/core/v4/labels?Type=2"))
+        if doc.is_empty() {return .None}
+        let .Some(labels)=doc.root().get("Labels") else {return .None}
+        if !labels.is_array() || labels.len()>10000 {return .None}
+        let it=labels.elems()
+        while it.next(labels) is .Some(row) {
+            let id=provider_string(row,"ID")
+            let name=provider_string(row,"Name")
+            if !custom_label_id(id) || positions.contains(id) || name=="" || unsigned_arg(row,"Type",2)!=2 {return .None}
+            positions.insert(id.clone(),result.groups.len())
+            result.groups.push(ContactGroup {id:move id,name:move name})
+        }
+    }
+    let seen=Set.new<str>()
+    let total=0u64
+    for page in 0u64..101 {
+        let doc=obj(fetch(mut a,"/contacts/v4/contacts/emails?PageSize=1000&Page=$page"))
+        if doc.is_empty() {return .None}
+        let .Some(rows)=doc.root().get("ContactEmails") else {return .None}
+        if !rows.is_array() || rows.len()>1000 {return .None}
+        let count=unsigned_arg(doc.root(),"Total",std.u64.MAX)
+        if count>100000 || (page>0 && count!=total) {return .None}
+        total=count
+        let it=rows.elems()
+        while it.next(rows) is .Some(row) {
+            let email=provider_string(row,"Email")
+            let key=filter_fold(email.trim())
+            if duplicates {
+                if key=="" {continue}
+                let contact=provider_string(row,"ContactID")
+                if !valid_handle(contact) {return .None}
+                if !seen.insert("$contact:$key") {continue}
+                if !positions.contains(key) {
+                    positions.insert(key.clone(),result.groups.len())
+                    result.groups.push(ContactGroup {id:"",name:key.clone()})
+                }
+                let pos=positions.lookup(key) ?? return .None
+                result.groups[pos].ids.push(contact.clone())
+            } else {
+                let id=provider_string(row,"ID")
+                if !valid_handle(id) || !seen.insert(id.clone()) {return .None}
+                let value=if result.ids.contains(key) {""} else {id.clone()}
+                result.ids.insert(key.clone(),move value)
+                let .Some(raw)=row.get("LabelIDs") else {return .None}
+                let groups=std.json.decode<Vec<str>>(raw.encode()) ?? return .None
+                let unique=Set.new<str>()
+                for group in groups {
+                    let .Some(pos)=positions.lookup(group) else {continue}
+                    if !unique.insert(group.clone()) {return .None}
+                    result.groups[pos].members.push(email.clone())
+                    result.groups[pos].ids.push(id.clone())
+                }
+            }
+        }
+        if page*1000+rows.len()==total {
+            for i in 0..result.groups.len() {
+                result.groups[i].members.sort()
+                result.groups[i].ids.sort()
+            }
+            return .Some(move result)
+        }
+        if rows.len()!=1000 {return .None}
+    }
+    .None
+}
+
+fn group_mutate(a:Account,id:str,verb:str,add:Vec<str>,skip:Vec<str>) -> bool needs {ProtonCurl} {
+    let pos=0u64
+    while pos<add.len() {
+        let chunk:Vec<str> = []
+        while pos<add.len() && chunk.len()<100 {
+            if !skip.contains(add[pos]) {chunk.push(add[pos].clone())}
+            pos+=1
+        }
+        if chunk.len()==0 {continue}
+        let reply=http_write(a.uid,a.access,"PUT","/contacts/v4/contacts/emails/$verb","{\"LabelID\":${quoted(id)},\"ContactEmailIDs\":${std.json.encode(chunk)}}")
+        let doc=obj(reply.body)
+        if reply.status<200 || reply.status>299 || doc.is_empty() {return false}
+        let .Some(rows)=doc.root().get("Responses") else {
+            if unsigned_arg(doc.root(),"Code",0)!=1000 {return false}
+            continue
+        }
+        if !rows.is_array() || rows.len()!=chunk.len() {return false}
+        let it=rows.elems()
+        while it.next(rows) is .Some(row) {
+            let .Some(result)=row.get("Response") else {return false}
+            if unsigned_arg(result,"Code",0)!=1000 {return false}
+        }
+    }
+    true
+}
+
+fn save_group(mut a:Account,index:ContactIndex,args:std.json.DocNode) -> str needs {Vault,ProtonCurl,std.sys.Random} {
+    let path=provider_string(args,"path")
+    let tag=provider_string(args,"etag")
+    let name=provider_string(args,"name")
+    if !contact_value(name,60) || name!=name.trim() || name.contains("/") || name=="." || name==".." {return "null"}
+    let .Some(values)=args.get("members") else {return "null"}
+    let members=std.json.decode<Vec<str>>(values.encode()) ?? return "null"
+    if members.len()>500 {return "null"}
+    let desired:Vec<str> = []
+    for member in members {
+        let ident=index.ids.lookup(filter_fold(member)) ?? return "null"
+        if !address_allowed(member) || ident=="" || desired.contains(ident) {return "null"}
+        desired.push(ident.clone())
+    }
+    desired.sort()
+    let id=contact_id(a,path,"group")
+    let previous:Vec<str> = []
+    let found=false
+    let rename=false
+    for group in index.groups {
+        if group.id==id {
+            if group_etag(group)!=tag {return "null"}
+            previous=group.ids.clone()
+            found=true
+            rename=group.name!=name
+        } else if filter_fold(group.name)==filter_fold(name) {return "null"}
+    }
+    if path=="" {
+        if tag!="" {return "null"}
+        let response=http_write(a.uid,a.access,"POST","/core/v4/labels","{\"Name\":${quoted(name)},\"Type\":2,\"Color\":\"#8080FF\"}")
+        if !mail_committed(response,"") {return "null"}
+        let doc=obj(response.body)
+        let .Some(label)=doc.root().get("Label") else {return "null"}
+        id=provider_string(label,"ID")
+        if !custom_label_id(id) {return "null"}
+        for old in index.groups {if old.id==id {return "null"}}
+    } else if !found {return "null"}
+    if rename {
+        let reply=http_write(a.uid,a.access,"PUT","/core/v4/labels/$id","{\"Name\":${quoted(name)}}")
+        if !mail_committed(reply,id) {return "null"}
+    }
+    if !group_mutate(a,id,"label",desired,previous) || !group_mutate(a,id,"unlabel",previous,desired) {return "null"}
+    let .Some(after)=contact_index(mut a,false) else {return "null"}
+    for group in after.groups {
+        if group.id==id && group.name==name && group.ids==desired {return group_wire(mut a,group)}
+    }
+    "null"
+}
+
+fn contact_groups(mut a:Account,op:str,args:std.json.DocNode) -> str needs {Vault,ProtonCurl,std.sys.Random} {
+    let duplicates=op=="find_duplicate_contacts"
+    let .Some(index)=contact_index(mut a,duplicates) else {return "null"}
+    if op=="save_contact_group" {return save_group(mut a,index,args)}
+    let output:Vec<str> = []
+    let offset=unsigned_arg(args,"offset",0)
+    let limit=unsigned_arg(args,"limit",50)
+    if limit<1 || limit>50 || offset>100000 {return "null"}
+    let more=false
+    for i in 0..index.groups.len() {
+        let group=index.groups[i]
+        if i<offset || (duplicates && group.ids.len()<2) {continue}
+        if output.len()==limit {more=true;break}
+        if duplicates {
+            let handles:Vec<str> = []
+            for id in group.ids {
+                if handles.len()==50 {break}
+                let key=issue_handle(mut a,"contact",id)
+                if key=="" {return "null"}
+                handles.push(move key)
+            }
+            output.push("{\"email\":${quoted(group.name)},\"contacts\":${std.json.encode(handles)},\"count\":${group.ids.len()}}")
+        } else {
+            let wire=group_wire(mut a,group)
+            if wire=="null" {return "null"}
+            output.push(move wire)
+        }
+    }
+    let field=if duplicates {"items"} else {"groups"}
+    "{\"$field\":[${std.text.join(output,",")}],\"more\":$more}"
+}

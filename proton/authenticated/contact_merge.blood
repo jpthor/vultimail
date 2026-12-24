@@ -1,0 +1,182 @@
+namespace proton
+
+fn contact_recovery(a:Account,op:str,data:str) -> str needs {Vault} {
+    let prefix="\"op\":\"contact_recovery\",\"Username\":${quoted(a.expected)},\"Expected\":${quoted(op)}"
+    if op=="list" {return vault_call("{$prefix}",16384)}
+    let doc=obj(a.users)
+    if doc.is_empty() {return ""}
+    let .Some(keys)=doc.root().get("Keys") else {return ""}
+    let it=keys.elems()
+    while it.next(keys) is .Some(key) {
+        if unsigned_arg(key,"Active",1)!=1 || (op=="save" && unsigned_arg(key,"Primary",0)!=1) {continue}
+        let private=provider_string(key,"PrivateKey")
+        if private=="" {continue}
+        let input="{$prefix,\"PrivateKey\":${quoted(private)},\"Passphrase\":${quoted(a.pass)},\"Data\":${quoted(data)}}"
+        let result=vault_call(input,if op=="load" {8388608} else {128})
+        if result!="" || op=="save" {return result}
+    }
+    ""
+}
+
+fn merge_body(target:ContactRecord,source:ContactRecord) -> str {
+    let input=obj("{\"target_public\":${quoted(target.public)},\"target_private\":${quoted(target.private)},\"source_public\":${quoted(source.public)},\"source_private\":${quoted(source.private)},\"preview\":false}")
+    if input.is_empty() {return ""}
+    wf_merge(input.root())
+}
+
+fn merge_single(mut a:Account,args:std.json.DocNode) -> str needs {Vault,ProtonCurl,std.sys.Random} {
+    let left=contact_id(a,provider_string(args,"target"),"contact")
+    let right=contact_id(a,provider_string(args,"source"),"contact")
+    if left==right {return "null"}
+    let .Some(target)=contact_read(mut a,left,true) else {return "null"}
+    let .Some(source)=contact_read(mut a,right,true) else {return "null"}
+    if target.tag!=provider_string(args,"target_etag") || source.tag!=provider_string(args,"source_etag") {return "null"}
+    let proposal=obj(merge_body(target,source))
+    if proposal.is_empty() {return "null"}
+    let public=provider_string(proposal.root(),"public")
+    if public=="" {return r#"{"updated":false,"source_preserved":true}"#}
+    let changes=seal_cards(a,public,provider_string(proposal.root(),"private"))
+    if changes=="" {return "null"}
+    let .Some(other)=contact_read(mut a,right,false) else {return "null"}
+    if other.tag!=source.tag || !contact_commit(mut a,left,target.tag,changes) {return "null"}
+    r#"{"updated":true,"source_preserved":true}"#
+}
+
+struct MergeTask {
+    target:str, source:str, handle:str, tag:str, source_tag:str, changes:str, digest:str,
+}
+
+fn recovery_digest(raw:str) -> str {
+    let doc=obj(raw)
+    if doc.is_empty() || !valid_sealed_cards(raw) {return ""}
+    let fields:Vec<str>=[]
+    let it=doc.root().elems()
+    while it.next(doc.root()) is .Some(item) {
+        fields.push(provider_string(item,"Data"))
+        fields.push(provider_string(item,"Signature"))
+    }
+    fixture_digest(std.json.encode(fields))
+}
+
+fn apply_merges(mut a:Account,tasks:Vec<MergeTask>,snapshot:str,undo:bool,extra:str) -> str needs {Vault,ProtonCurl,std.sys.Random} {
+    let results:Vec<str>=[]
+    for task in tasks {
+        let status="unconfirmed"
+        if contact_read(mut a,task.target,false) is .Some(current) {
+            let fresh=task.tag==current.tag
+            if !undo {
+                let .Some(other)=contact_read(mut a,task.source,false) else {
+                    results.push("{\"target\":${quoted(task.handle)},\"status\":\"unconfirmed\"}")
+                    break
+                }
+                fresh=fresh && task.source_tag==other.tag
+            }
+            if !fresh {status="conflict"}
+            else if contact_commit(mut a,task.target,task.tag,task.changes) {
+                if contact_read(mut a,task.target,false) is .Some(after) {
+                    if task.digest!="" && task.digest==recovery_digest(after.sealed) {
+                        status=if undo {"restored"} else {"merged"}
+                    }
+                }
+            }
+        }
+        results.push("{\"target\":${quoted(task.handle)},\"status\":\"$status\"}")
+        if status=="unconfirmed" {break}
+    }
+    "{\"snapshot_id\":${quoted(snapshot)},\"results\":[${std.text.join(results,",")}],\"not_attempted\":${tasks.len()-results.len()},\"source_preserved\":true,$extra}"
+}
+
+fn contact_prompt(mut a:Account,body:str,state:str) -> str needs {std.sys.Random} {
+    let token=owner_nonce() ?? return "null"
+    a.contact_review=RuleReview {token:token.clone(),until:std.perf.now_ns()+300000000000,snapshot:state.clone()}
+    "{$body,\"requires_confirmation\":true,\"expires_in\":300,\"confirmation\":\"$token\"}"
+}
+
+fn contact_merge(mut a:Account,op:str,args:std.json.DocNode) -> str needs {Vault,ProtonCurl,std.sys.Random} {
+    let prior=RuleReview {token:a.contact_review.token.clone(),until:a.contact_review.until,snapshot:a.contact_review.snapshot.clone()}
+    a.contact_review=RuleReview {}
+    if op=="merge_contacts" {return merge_single(mut a,args)}
+    if op=="list_contact_snapshots" {
+        let files=contact_recovery(a,"list","")
+        return if files=="" {"null"} else {move files}
+    }
+    let token=provider_string(args,"confirmation")
+    if token!="" && !review_valid(prior,std.perf.now_ns(),token,prior.snapshot) {return "null"}
+    if op=="undo_contact_batch" {return undo_merges(mut a,prior,token,provider_string(args,"snapshot_id"))}
+    let pairs=obj(wf_contacts("workflow.contacts_pairs",args))
+    if pairs.is_empty() {return "null"}
+    let used=Set.new<str>()
+    let tags:Vec<str>=[]
+    let view:Vec<str>=[]
+    let tasks:Vec<MergeTask>=[]
+    let records:Vec<str>=[]
+    let it=pairs.root().elems()
+    while it.next(pairs.root()) is .Some(pair) {
+        let handle=provider_string(pair,"target")
+        let other=provider_string(pair,"source")
+        let left=contact_id(a,handle,"contact")
+        let right=contact_id(a,other,"contact")
+        if !used.insert(left.clone()) || !used.insert(right.clone()) {return "null"}
+        let .Some(target)=contact_read(mut a,left,true) else {return "null"}
+        let .Some(source)=contact_read(mut a,right,true) else {return "null"}
+        let proposal=obj(merge_body(target,source))
+        if proposal.is_empty() {return "null"}
+        let raw=proposal.root()
+        let .Some(added)=raw.get("added") else {return "null"}
+        let .Some(name)=raw.get("target_name") else {return "null"}
+        let .Some(src)=raw.get("source_name") else {return "null"}
+        view.push("{\"target\":${quoted(handle)},\"source\":${quoted(other)},\"target_name\":${name.encode()},\"source_name\":${src.encode()},\"added\":${added.encode()}}")
+        tags.push(target.tag.clone())
+        tags.push(source.tag.clone())
+        if token=="" || added.len()==0 {continue}
+        let changes=seal_cards(a,provider_string(raw,"public"),provider_string(raw,"private"))
+        let digest=recovery_digest(changes)
+        if digest=="" {return "null"}
+        records.push("{\"target\":${quoted(left)},\"before\":${target.sealed},\"after\":\"$digest\",\"target_name\":${name.encode()},\"added\":${added.encode()}}")
+        tasks.push(MergeTask {target:move left,source:move right,handle:move handle,tag:target.tag.clone(),source_tag:source.tag.clone(),changes:move changes,digest:move digest})
+    }
+    let body="\"pairs\":[${std.text.join(view,",")}],\"source_preserved\":true"
+    let state=fixture_digest("merge:$body:${std.json.encode(tags)}")
+    if token=="" {return contact_prompt(mut a,body,state)}
+    if !review_valid(prior,std.perf.now_ns(),token,state) {return "null"}
+    if tasks.len()==0 {return "{\"unchanged\":${view.len()},\"results\":[],\"source_preserved\":true}"}
+    let snapshot=contact_recovery(a,"save","[${std.text.join(records,",")}]")
+    if snapshot.len()!=43 {return "null"}
+    apply_merges(mut a,tasks,snapshot,false,"\"unchanged\":${view.len()-tasks.len()}")
+}
+
+fn undo_merges(mut a:Account,prior:RuleReview,token:str,id:str) -> str needs {Vault,ProtonCurl,std.sys.Random} {
+    let records=contact_recovery(a,"load",id)
+    let doc=obj(records)
+    if doc.is_empty() || !doc.root().is_array() || doc.root().len()<1 || doc.root().len()>10 {return "null"}
+    let it=doc.root().elems()
+    let seen=Set.new<str>()
+    let tasks:Vec<MergeTask>=[]
+    let items:Vec<str>=[]
+    let skipped:Vec<str>=[]
+    let tags:Vec<str>=[]
+    while it.next(doc.root()) is .Some(row) {
+        let target=provider_string(row,"target")
+        let handle=issue_handle(mut a,"contact",target)
+        if handle=="" || !seen.insert(target.clone()) {return "null"}
+        let .Some(before)=row.get("before") else {return "null"}
+        let .Some(name)=row.get("target_name") else {return "null"}
+        let .Some(added)=row.get("added") else {return "null"}
+        let .Some(current)=contact_read(mut a,target,false) else {return "null"}
+        let changes=before.encode()
+        let digest=recovery_digest(changes)
+        let actual=recovery_digest(current.sealed)
+        if digest=="" {return "null"}
+        let status=if actual==digest {"already_original"} else if actual!="" && actual==provider_string(row,"after") {"restore"} else {"conflict"}
+        let item="{\"target\":${quoted(handle)},\"target_name\":${name.encode()},\"status\":\"$status\",\"remove\":${added.encode()}}"
+        items.push(item.clone())
+        tags.push(current.tag.clone())
+        if status!="restore" {skipped.push(move item);continue}
+        tasks.push(MergeTask {target:move target,source:"",handle:move handle,tag:current.tag.clone(),source_tag:"",changes:move changes,digest:move digest})
+    }
+    let body="\"snapshot_id\":${quoted(id)},\"items\":[${std.text.join(items,",")}]"
+    let state=fixture_digest("undo:$body:${fixture_digest(records)}:${std.json.encode(tags)}")
+    if token=="" {return contact_prompt(mut a,body,state)}
+    if !review_valid(prior,std.perf.now_ns(),token,state) {return "null"}
+    apply_merges(mut a,tasks,id,true,"\"skipped\":[${std.text.join(skipped,",")}]")
+}

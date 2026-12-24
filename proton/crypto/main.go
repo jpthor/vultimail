@@ -28,6 +28,8 @@ type Request struct {
 
 func operation(r *Request) []byte {
 	switch r.Op {
+	case "contact_recovery":
+		return contactRecovery(r)
 	case "outgoing":
 		return outgoing(r)
 	case "calwrite":

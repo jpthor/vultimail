@@ -1,0 +1,181 @@
+namespace proton
+
+fn contact_mcp_op(op:str,args:std.json.DocNode,worker:bool) -> bool {
+    match op {
+        "contacts" => worker && provider_bool(args,"records"),
+        "check_contact_account" | "read_contact" => worker,
+        "delete_resource" => provider_string(args,"service")=="contacts",
+        "get_contact" | "create_contact" | "create_contacts" | "update_contact" |
+        "save_contact" | "delete_contact" | "find_duplicate_contacts" |
+        "list_contact_groups" | "save_contact_group" | "merge_contacts" |
+        "merge_contact_batch" | "list_contact_snapshots" | "undo_contact_batch" => true,
+        _ => false,
+    }
+}
+
+fn contact_allowed(grants:Vec<str>,op:str,creating:bool) -> bool {
+    let detail=grants.contains("contact_details")
+    let edit=grants.contains("contact_edit")
+    let create=grants.contains("contact_create")
+    match op {
+        "check_contact_account" | "contacts" | "get_contact" | "read_contact" | "find_duplicate_contacts" => detail,
+        "create_contact" => create,
+        "save_contact" => edit && (!creating || create),
+        "update_contact" | "delete_resource" | "delete_contact" | "merge_contacts" => edit,
+        "create_contacts" => create && edit && detail,
+        "list_contact_groups" | "save_contact_group" => grants.contains("groups"),
+        "merge_contact_batch" | "list_contact_snapshots" | "undo_contact_batch" => detail && edit,
+        _ => false,
+    }
+}
+
+fn contact_id(a: Account, handle:str, kind:str) -> str {
+    let parts=(a.handles.get(handle) ?? "").split(":")
+    if parts.len()!=2 || parts[0]!=kind || !contact_write_id(parts[1]) {return ""}
+    parts[1].clone()
+}
+
+fn contact_mcp(mut a:Account,op:str,args:std.json.DocNode) -> str needs { Vault, ProtonCurl, std.sys.Random } {
+    let path=provider_string(args,"path")
+    if !a.worker_contacts || !a.contact_access || !contact_allowed(a.contact_grants,op,path=="") {return "null"}
+    if op=="contacts" {return contact_records(mut a,args)}
+    if op=="check_contact_account" {
+        let expected=filter_fold(provider_string(args,"address"))
+        if !address_allowed(expected) {return "null"}
+        let doc=obj(a.addresses)
+        if doc.is_empty() || !doc.root().is_array() {return "null"}
+        let it=doc.root().elems()
+        while it.next(doc.root()) is .Some(row) {
+            if unsigned_arg(row,"Status",0)==1 && filter_fold(provider_string(row,"Email"))==expected {return r#"{"matches":true}"#}
+        }
+        return r#"{"matches":false}"#
+    }
+    if op=="find_duplicate_contacts" || op=="list_contact_groups" || op=="save_contact_group" {
+        return contact_groups(mut a,op,args)
+    }
+    if op=="merge_contacts" || op=="merge_contact_batch" || op=="list_contact_snapshots" || op=="undo_contact_batch" {
+        return contact_merge(mut a,op,args)
+    }
+    if op=="create_contacts" {
+        let .Some(values)=args.get("vcards") else {return "null"}
+        let texts=std.json.decode<Vec<str>>(values.encode()) ?? return "null"
+        return contact_create_cards(mut a,texts,true)
+    }
+    if op=="create_contact" {
+        let name=provider_string(args,"name")
+        let email=provider_string(args,"email")
+        if !contact_value(name,400) || !address_allowed(email) {return "null"}
+        let uid=owner_nonce() ?? return "null"
+        let body="BEGIN:VCARD\r\nVERSION:4.0\r\nUID:$uid\r\nFN:${contact_escape(name)}\r\nEMAIL:$email\r\nEND:VCARD\r\n"
+        if contact_create_cards(mut a,[move body],false)=="null" { return "null" }
+        return r#"{"created":true}"#
+    }
+    if op=="save_contact" && path=="" {
+        if provider_string(args,"etag")!="" {return "null"}
+        return contact_create_cards(mut a,[provider_string(args,"vcard")],false)
+    }
+    let typed=op=="get_contact" || op=="update_contact" || op=="delete_contact"
+    let handle=if typed {provider_string(args,"contact_id")} else {path.clone()}
+    let id=contact_id(a,handle,"contact")
+    let .Some(card)=contact_read(mut a,id,false) else {return "null"}
+    if op=="get_contact" {return contact_details(card.body,card.tag)}
+    if op=="read_contact" {return "{\"path\":${quoted(handle)},\"content\":${quoted(card.body)},\"etag\":${quoted(card.tag)}}"}
+    let expected=provider_string(args,if typed {"snapshot"} else {"etag"})
+    if !std.crypto.ct_eq(card.tag,expected) || !verify_card_pair(a,card.raw) {return "null"}
+    let cards=""
+    if op=="save_contact" || op=="update_contact" {
+        let next=if typed { contact_patch(card.body,args) } else {provider_string(args,"vcard")}
+        let .Some((public,private))=contact_parts(next) else { return "null" }
+        if seal_uid(public,true)!=card.uid || !contact_public_match(card) {return "null"}
+        cards=seal_cards(a,public,private)
+        if cards=="" {return "null"}
+    } else if op!="delete_contact" && op!="delete_resource" {return "null"}
+    if !contact_commit(mut a,id,card.tag,cards) {return "null"}
+    if op=="save_contact" {return "{\"path\":${quoted(handle)}}"}
+    if op=="update_contact" {return r#"{"updated":true}"#}
+    r#"{"deleted":true}"#
+}
+
+fn contact_records(mut a:Account,args:std.json.DocNode) -> str needs { Vault, ProtonCurl, std.sys.Random } {
+    if !owner_fields(args,["records","page","export"]) || !provider_bool(args,"records") {return "null"}
+    let page=unsigned_arg(args,"page",0)
+    let export_cards=provider_bool(args,"export")
+    if page>2000 {return "null"}
+    let size=if export_cards {50u64} else {500u64}
+    let suffix=if export_cards {"/export"} else {""}
+    let doc=obj(fetch(mut a,"/contacts/v4/contacts$suffix?Page=$page&PageSize=$size"))
+    if doc.is_empty() {return "null"}
+    let .Some(rows)=doc.root().get("Contacts") else {return "null"}
+    if !rows.is_array() || rows.len()>size {return "null"}
+    let total=unsigned_arg(doc.root(),"Total",std.u64.MAX)
+    let first=page*size
+    if !export_cards && (total==std.u64.MAX || total<first || rows.len()!=std.num.min(total-first,size)) {return "null"}
+    let out:Vec<str>=[]
+    let it=rows.elems()
+    while it.next(rows) is .Some(row) {
+        let id=provider_string(row,"ID")
+        let handle=issue_handle(mut a,"contact",id)
+        if handle=="" {return "null"}
+        let extra=""
+        if export_cards {
+            let body=opened_resource(mut a,"{\"Contact\":${row.encode()}}",id,false)
+            if body=="" {return "null"}
+            extra=",\"content\":${quoted(body)}"
+        } else if unsigned_arg(row,"ModifyTime",0)>0 || unsigned_arg(row,"UpdateTime",0)>0 {
+            extra=",\"revision\":${quoted(fixture_digest(row.encode()))}"
+        }
+        out.push("{\"contact_id\":\"$handle\"$extra}")
+    }
+    let status=if export_cards {""} else {",\"total\":$total,\"more\":${first+size<total}"}
+    "{\"items\":[${std.text.join(out,",")}]$status}"
+}
+
+struct ContactGrantModel {}
+@derive(Copy, Eq, Hash)
+struct ContactScope {
+    detail:bool = false, edit:bool = false, create:bool = false, groups:bool = false,
+}
+@derive(Copy)
+enum ContactGrant { Detail, Edit, Create, Groups }
+impl verify.Model<ContactScope,ContactGrant> for ContactGrantModel {
+    fn init(_m:Self,mut out:Vec<ContactScope>) {out.push(ContactScope {})}
+    fn actions(_m:Self,_s:ContactScope,mut out:Vec<ContactGrant>) {
+        out.push(.Detail)
+        out.push(.Edit)
+        out.push(.Create)
+        out.push(.Groups)
+    }
+    fn step(_m:Self,s:ContactScope,p:ContactGrant) -> Option<ContactScope> {
+        let next=s
+        match p {
+            .Detail => {next.detail=!s.detail}
+            .Edit => {next.edit=!s.edit}
+            .Create => {next.create=!s.create}
+            .Groups => {next.groups=!s.groups}
+        }
+        .Some(next)
+    }
+    fn check(_m:Self,s:ContactScope,mut broken:Vec<verify.FailureId>) {
+        let grants:Vec<str>=[]
+        if s.detail {grants.push("contact_details")}
+        if s.edit {grants.push("contact_edit")}
+        if s.create {grants.push("contact_create")}
+        if s.groups {grants.push("groups")}
+        if contact_allowed(grants,"read_contact",false)!=s.detail ||
+           contact_allowed(grants,"save_contact",true)!=(s.create && s.edit) ||
+           contact_allowed(grants,"delete_resource",false)!=s.edit ||
+           contact_allowed(grants,"save_contact_group",false)!=s.groups ||
+           contact_allowed(grants,"merge_contact_batch",false)!=(s.detail && s.edit) ||
+           contact_allowed(grants,"undo_contact_batch",false)!=(s.detail && s.edit) ||
+           contact_allowed(grants,"create_contacts",true)!=(s.detail && s.edit && s.create) ||
+           contact_allowed(grants,"write_contact",false) {
+            broken.push(verify.FailureId.invariant("contact approval",.Custom("crossed scopes")))
+        }
+    }
+}
+
+test "all sixteen contact grant combinations isolate create, edit, read and groups" {
+    let spec=verify.spec<ContactGrantModel,ContactScope,ContactGrant>(ContactGrantModel {})
+    let graph=spec.explore(verify.ExploreOptions {})
+    assert graph.is_exhausted() && graph.states_len()==16 && graph.generated_edges()==64
+}
