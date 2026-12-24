@@ -1,0 +1,49 @@
+namespace vultimail
+
+@derive(Copy, Eq, Hash)
+struct AliasFlags { write: bool = false, forwarding: bool = false, delete: bool = false }
+@derive(Copy)
+enum AliasChange { Write, Forward, Delete }
+struct AliasModel {}
+impl verify.Model<AliasFlags,AliasChange> for AliasModel {
+    fn init(_m: Self, mut out: Vec<AliasFlags>) { out.push(AliasFlags {}) }
+    fn actions(_m: Self, _s: AliasFlags, mut out: Vec<AliasChange>) {
+        out.push(.Write)
+        out.push(.Forward)
+        out.push(.Delete)
+    }
+    fn step(_m: Self, s: AliasFlags, a: AliasChange) -> Option<AliasFlags> {
+        let next = s
+        match a {
+            .Write => { next.write = !s.write },
+            .Forward => { next.forwarding = !s.forwarding },
+            .Delete => { next.delete = !s.delete },
+        }
+        .Some(next)
+    }
+    fn check(_m: Self, s: AliasFlags, mut broken: Vec<verify.FailureId>) {
+        let cfg = parse_json("{\"write\":${s.write},\"delete\":${s.delete},\"forwarding\":${s.forwarding}}")
+        for name in tool_names() {
+            let expected = match name {
+                "simplelogin_stats" | "alias_options" | "list_aliases" | "list_reverse_aliases" | "list_forwarding_mailboxes" => true,
+                "create_custom_alias" | "create_random_alias" | "set_alias_enabled" | "create_reverse_alias" => s.write,
+                "set_alias_mailboxes" | "add_forwarding_mailbox" | "set_default_forwarding_mailbox" => s.forwarding,
+                "delete_alias" => s.delete,
+                _ => false,
+            }
+            if granted(cfg.root(),alias_permission(name)) != expected {
+                broken.push(verify.FailureId.invariant("aliases",.Custom("unrelated service or permission")))
+            }
+        }
+    }
+}
+
+test "SimpleLogin grants are independent for every MCP operation" {
+    let graph = verify.spec<AliasModel,AliasFlags,AliasChange>(AliasModel {}).explore(verify.ExploreOptions {})
+    assert graph.is_exhausted() && graph.states_len() == 8 && graph.generated_edges() == 24
+}
+
+test "reflected credentials are rejected after decoding embedded JSON strings" {
+    let doc = parse_json(r#"{"data":[{"test":"s\u0065cret"}]}"#)
+    assert !safe_json(doc.root(),"secret",0)
+}

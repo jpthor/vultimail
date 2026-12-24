@@ -1,0 +1,131 @@
+namespace vultimail
+
+extern service AliasHttp {
+    fn fetch(key: [u8], method: [u8], path: [u8], body: [u8], mut reply: [u8]) -> u64 = "vm_alias_fetch";
+}
+
+fn granted(cfg: std.json.DocNode, permission: str) -> bool {
+    if permission == "read" { return true }
+    if permission != "write" && permission != "forwarding" && permission != "delete" { return false }
+    let .Some(v) = cfg.get(permission) else { return false }
+    v.as_bool() ?? false
+}
+
+fn safe_json(node: std.json.DocNode, secret: str, depth: u64) -> bool {
+    if depth > 24 { return false }
+    if node.is_str() { return !(node.as_str() ?? "").contains(secret) }
+    if node.is_array() {
+        let it = node.elems()
+        while it.next(node) is .Some(v) {
+            if !safe_json(v,secret,depth+1) { return false }
+        }
+    }
+    if node.is_object() {
+        if !unique(node,256) { return false }
+        let it = node.fields()
+        while it.next(node) is .Some(f) {
+            if f.key_str().contains(secret) || !safe_json(f.value,secret,depth+1) { return false }
+        }
+    }
+    true
+}
+
+fn default_only(args: std.json.DocNode, reply: std.json.DocNode) -> bool {
+    let .Some(ids) = args.get("mailbox_ids") else { return false }
+    if !ids.is_array() || ids.len()!=1 { return false }
+    let .Some(id) = ids.at(0) else { return false }
+    let .Some(rows) = reply.get("mailboxes") else { return false }
+    if !rows.is_array() { return false }
+    let found = false
+    let it = rows.elems()
+    while it.next(rows) is .Some(row) {
+        let .Some(flag) = row.get("default") else { continue }
+        if !(flag.as_bool() ?? false) { continue }
+        let .Some(verified) = row.get("verified") else { return false }
+        if found || !(verified.as_bool() ?? false) || alias_int(row,"id") != (id.as_i64() ?? 0) { return false }
+        found = true
+    }
+    found
+}
+
+fn fetch_alias(key: str, request: std.json.DocNode) -> str needs { AliasHttp } {
+    let method = string_field(request,"method")
+    let path = string_field(request,"path")
+    let .Some(params) = request.get("params") else { return "" }
+    if params.get("page_id") is .Some(page) { path.push("?page_id=${page.encode()}") }
+    let .Some(data) = request.get("body") else { return "" }
+    let body = if data.is_null() { "" } else { data.encode() }
+    let bytes = std.bytes.Bytes.zeroed(1048576)
+    let n = AliasHttp.fetch(key,method,path,body,mut bytes.slice_mut(0,1048576))
+    if n == 0 || n > 1048576 { return "" }
+    bytes.to_str_range(0,n) ?? ""
+}
+
+fn alias_frame(config: str, line: str) -> str needs { AliasHttp } {
+    let policy = parse_json(config)
+    let doc = parse_json(line)
+    if policy.is_empty() || doc.is_empty() || !unique(policy.root(),5) || !unique(doc.root(),3) { return "null" }
+    let cfg = policy.root()
+    let root = doc.root()
+    let key = string_field(cfg,"key")
+    let token = string_field(cfg,"token")
+    if key.is_empty() || key.len()>4096 || token.len()!=64 || key == token ||
+        !std.crypto.ct_eq(token,string_field(root,"token")) { return "null" }
+    let name = string_field(root,"name")
+    if !granted(cfg,alias_permission(name)) { return "null" }
+    let .Some(args) = root.get("args") else { return "null" }
+    if !safe_json(args,key,0) || !safe_json(args,token,0) { return "null" }
+    let params = normalize(name,args)
+    if params == "" { return "null" }
+    let history: Vec<str> = []
+    for step in 0..4 {
+        let joined = std.text.join(history,",")
+        let state = parse_json("{\"params\":$params,\"history\":[$joined]}")
+        if state.is_empty() { return "null" }
+        let plan = parse_json(aliases_call("alias.$name",state.root()))
+        if plan.is_empty() { return "null" }
+        if plan.root().get("result") is .Some(value) {
+            let result = value.encode()
+            if result.len()>1048576 || result.contains(key) || result.contains(token) { return "null" }
+            return result
+        }
+        if step == 3 { return "null" }
+        let .Some(req) = plan.root().get("request") else { return "null" }
+        let raw = fetch_alias(key,req)
+        let response = parse_json(raw)
+        if response.is_empty() || !response.root().is_object() || raw.contains(key) ||
+           !safe_json(response.root(),key,0) || !safe_json(response.root(),token,0) { return "null" }
+        if step == 0 && name == "create_custom_alias" && !granted(cfg,"forwarding") &&
+           !default_only(args,response.root()) { return "null" }
+        history.push(response.root().encode())
+    }
+    "null"
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    provide { AliasHttp } {
+        let dir = std.sys.Env.var("CREDENTIALS_DIRECTORY") ?? ""
+        if !dir.starts_with("/") { return 2 }
+        let config = std.sys.Fs.read_text("$dir/simplelogin.json") ?? ""
+        if config.is_empty() || config.len() > 65536 { return 2 }
+        serve_alias(config) ?? 1
+    }
+}
+
+fn serve_alias(config: str) -> u8 needs { std.sys.Stdio, AliasHttp } fails { std.sys.IoError } {
+    let chunk = std.bytes.Bytes.new()
+    let frame = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut chunk)? > 0 {
+        for byte in chunk.view_of() {
+            if byte == 10 {
+                let reply = alias_frame(config,frame.to_str() ?? "")
+                std.sys.Stdio.write_out("$reply\n")?
+                return 0
+            }
+            if frame.len() >= 65535 { return 2 }
+            frame.push_byte(byte)
+        }
+        chunk.clear()
+    }
+    2
+}

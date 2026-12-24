@@ -1,0 +1,12 @@
+[Unit]
+Description=VultiMail alias requests
+
+[Socket]
+ListenStream=/var/lib/vultimail-simplelogin/adapter.sock
+Accept=yes
+SocketMode=0666
+RemoveOnStop=yes
+MaxConnections=16
+
+[Install]
+WantedBy=sockets.target

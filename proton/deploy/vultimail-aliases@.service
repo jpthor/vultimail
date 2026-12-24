@@ -1,0 +1,13 @@
+[Unit]
+Description=VultiMail single SimpleLogin request
+
+[Service]
+LoadCredential=simplelogin.json:%h/.config/vultimail-aliases/simplelogin.json
+ExecStart=%h/.local/libexec/vultimail-aliases
+StandardInput=socket
+StandardOutput=inherit
+StandardError=null
+UMask=0077
+NoNewPrivileges=true
+LimitCORE=0
+RuntimeMaxSec=44
