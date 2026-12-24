@@ -1,2 +1,0 @@
-#!/bin/sh
-exec /usr/bin/python3 -I -B /opt/vultimail/dav_setup.py "$@"
