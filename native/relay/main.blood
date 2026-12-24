@@ -15,6 +15,15 @@ fn fill(mut b:Buffer,fd:i32) -> bool needs {std.os.Libc} fails {std.os.Errno} {
     n!=0
 }
 
+fn interests(raw:i32,open:bool,send:bool,receive:bool) -> std.os.PollBatch {
+    let events:i16=if receive {std.os.POLLIN} else {0}
+    if send {events=events | std.os.POLLOUT}
+    let fds=std.os.poll_batch(if events==0 {-1} else {raw},events)
+    fds.items[1]=std.os.PollFd {fd:if open && !send {0} else {-1},events:std.os.POLLIN,revents:0}
+    fds.items[2]=std.os.PollFd {fd:if receive {-1} else {1},events:std.os.POLLOUT,revents:0}
+    fds
+}
+
 fn transfer(socket:std.os.Fd) -> bool needs {std.os.Libc} fails {std.os.Errno} {
     let raw=socket.borrow().raw_fd()
     if raw<3 {return false}
@@ -24,11 +33,7 @@ fn transfer(socket:std.os.Fd) -> bool needs {std.os.Libc} fails {std.os.Errno} {
     loop {
         let receive=output.pos==output.end
         let send=input.pos<input.end
-        let events:i16=if receive {std.os.POLLIN} else {0}
-        if send {events=events | std.os.POLLOUT}
-        let fds=std.os.poll_batch(if events==0 {-1} else {raw},events)
-        fds.items[1]=std.os.PollFd {fd:if open && !send {0} else {-1},events:std.os.POLLIN,revents:0}
-        fds.items[2]=std.os.PollFd {fd:if receive {-1} else {1},events:std.os.POLLOUT,revents:0}
+        let fds=interests(raw,open,send,receive)
         let _=try {std.os.Libc.poll(mut fds,std.ffi.CNfds.from_u64(3),-1)?} catch {err=>if err.code==std.os.EINTR {continue} else {fail err}}
         if fds.items[2].revents!=0 {
             // POSIX guarantees at least PIPE_BUF (512) after writable readiness.
