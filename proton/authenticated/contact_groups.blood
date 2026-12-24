@@ -192,7 +192,10 @@ fn save_group(mut a:Account,index:ContactIndex,args:std.json.DocNode) -> str nee
 fn contact_groups(mut a:Account,op:str,args:std.json.DocNode) -> str needs {Vault,ProtonCurl,std.sys.Random} {
     let duplicates=op=="find_duplicate_contacts"
     let .Some(index)=contact_index(mut a,duplicates) else {return "null"}
-    if op=="save_contact_group" {return save_group(mut a,index,args)}
+    if op=="save_contact_group" {
+        a.contact_cache=ContactCache {}
+        return save_group(mut a,index,args)
+    }
     let output:Vec<str> = []
     let offset=unsigned_arg(args,"offset",0)
     let limit=unsigned_arg(args,"limit",50)

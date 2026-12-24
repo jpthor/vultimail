@@ -1,0 +1,74 @@
+namespace davpilot
+
+// A single bounded response per tenant. Never persist card bodies or device
+// credentials. The owner validates each conditional request and can withdraw
+// its lease even before expiry. Only addressbook-query populates this slot.
+struct ReportCache {
+    query:str="",lease:str="",checkpoint:str="",reply:str="",until:u64=0,
+}
+
+struct ReportValidation {
+    sent:str="",issued:str="",hit:bool=false,
+}
+
+// The request has already passed paired_device and mount authorization.
+// Hash each variable field separately so field boundaries are unambiguous.
+fn report_key(req:Request,raw:str,body:str) -> str {
+    if req.method!="REPORT" || req.path!="/vulti/contacts/" {return ""}
+    let values:Vec<str>=[digest(req.authorization),digest(raw),req.depth.clone(),digest(body),
+        req.access.clone(),std.json.encode(req.writable),std.json.encode(req.deletable)]
+    digest(std.json.encode(values))
+}
+
+fn report_matches(cache:ReportCache,key:str,now:u64) -> bool {
+    key!="" && cache.query==key && cache.lease!="" && now<cache.until
+}
+
+fn confirmed_report(doc:std.json.Doc,identity:str,lease:str) -> bool {
+    if lease=="" || doc.is_empty() {return false}
+    let root=doc.root()
+    if !root.is_object() || root.len()!=3 || field(root,"account_identity")!=identity ||
+        field(root,"report_lease")!=lease {return false}
+    let flag=root.get("unchanged") ?? return false
+    flag.as_bool() ?? false
+}
+
+// Publication and releasing the collection reservation share the same mutex.
+// Every non-query contact scan, failed scan or write retires the old entry.
+fn complete_scan(mut index:Store,work:ScanWork) needs {std.os.Libc} {
+    if work.card {index.report=work.next.clone()}
+    publish_health(mut index,work.health)
+}
+
+test "contact REPORT reuse is device, configuration, body, depth and time bound" {
+    let req=Request {method:"REPORT",path:"/vulti/contacts/",authorization:"one",depth:"1"}
+    let key=report_key(req,"cfg","query")
+    let cache=ReportCache {query:key.clone(),lease:"lease",until:100}
+    assert report_matches(cache,key,99)
+    assert !report_matches(cache,key,100)
+    assert !report_matches(cache,report_key(req,"cfg","other"),99)
+    assert !report_matches(cache,report_key(req,"updated","query"),99)
+    req.writable=true
+    assert !report_matches(cache,report_key(req,"cfg","query"),99)
+    req.writable=false
+    req.authorization="two"
+    assert !report_matches(cache,report_key(req,"cfg","query"),99)
+    req.authorization="one"
+    req.depth="0"
+    assert !report_matches(cache,report_key(req,"cfg","query"),99)
+    req.method="PUT"
+    assert report_key(req,"cfg","query")==""
+}
+
+test "conditional reports require an exact positive owner acknowledgment" {
+    let raw=r#"{"unchanged":true,"report_lease":"lease","account_identity":"pin"}"#
+    let doc=std.json.Doc.parse(raw)?
+    assert confirmed_report(doc,"pin","lease")
+    assert !confirmed_report(doc,"pin","")
+    assert !confirmed_report(doc,"other","lease")
+    assert !confirmed_report(doc,"pin","other")
+    for invalid in ["false","1",r#""true""#,r#"true,"cards":[]"#] {
+        let bad=std.json.Doc.parse(raw.replace("true",invalid))?
+        assert !confirmed_report(bad,"pin","lease")
+    }
+}

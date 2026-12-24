@@ -10,6 +10,7 @@ struct Change {
 }
 
 struct Store {
+    report:ReportCache = ReportCache {},
     items: Vec<Item>,
     epoch: u64,
     read_only: bool = false,

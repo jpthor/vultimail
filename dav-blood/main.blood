@@ -195,8 +195,8 @@ fn handle_request(gate:std.sync.Mutex<ServerState>,req:Request,body:str) -> str 
     let key="${p.tenant}:${work.health.name}"
     gate.with {mut s=>
         let _=s.active.remove(key)
-        if s.family.gateways.is_empty() {publish_health(mut s.store,work.health)}
-        else {publish_health(mut s.family.gateways[p.tenant],work.health)}
+        if s.family.gateways.is_empty() {complete_scan(mut s.store,work)}
+        else {complete_scan(mut s.family.gateways[p.tenant],work)}
     }
     reply
 }

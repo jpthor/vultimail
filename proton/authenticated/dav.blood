@@ -69,9 +69,16 @@ test "handle eviction preserves the recent entry and retires all associated stat
 fn dav_request(mut a: Account, op: str, args: std.json.DocNode) -> str needs { Vault, ProtonCurl, std.sys.Random } {
     let account = binding(a,false)
     if op == "contact_snapshot" && a.contact_access {
-        if !owner_fields(args,["address","account_identity"]) ||
+        if !owner_fields(args,["address","account_identity","report_lease"]) ||
            !std.crypto.ct_eq(provider_string(args,"account_identity"),account) ||
            filter_fold(provider_string(args,"address")) != filter_fold(a.address) { return "{}" }
+        if args.get("report_lease").is_some() {
+            let lease=provider_string(args,"report_lease")
+            if lease.len()!=64 {return "{}"}
+            if current_report(a.contact_cache,lease,std.perf.now_ns()) {
+                return "{\"account_identity\":\"$account\",\"report_lease\":\"$lease\",\"unchanged\":true}"
+            }
+        }
         return contact_snapshot(mut a, account)
     }
     if op == "check_contact_account" && a.contact_access && owner_fields(args,["address"]) {
@@ -208,8 +215,24 @@ fn opened_resource(mut a: Account, raw: str, id: str, event: bool) -> str needs 
 // revision can identify an unchanged record. Other entries use the wire digest.
 // Account re-binding clears the map, including on a token refresh.
 struct ContactCache {
+    report_lease:str="",
     until: u64 = 0,
     bodies: Map<str,str> = Map.new<str,str>(),
+}
+
+// A conditional DAV query may reuse the latest successful snapshot only.
+// The same fixed deadline governs both rendered cards and the query lease.
+// A fresh scan, local mutation, account rebind or scan failure retires it.
+fn current_report(cache:ContactCache,lease:str,now:u64) -> bool {
+    now<cache.until && cache.report_lease!="" && std.crypto.ct_eq(cache.report_lease,lease)
+}
+
+test "contact REPORT leases never outlive their original inventory" {
+    let cache=ContactCache {until:100,report_lease:"one"}
+    assert current_report(cache,"one",99)
+    assert !current_report(cache,"one",100)
+    assert !current_report(cache,"two",50)
+    assert !current_report(ContactCache {until:100},"",50)
 }
 
 fn cached_card(cache: ContactCache, key: str, now: u64) -> str {
@@ -225,6 +248,12 @@ priv fn contact_snapshot(mut a: Account, account: str) -> str needs { Vault, Pro
     }
     let result="{\"account_identity\":\"$account\",\"cards\":${std.json.encode(cards.bodies)}}"
     if result.len()>=8388608 {a.contact_cache=ContactCache {};return "{}"}
+    // Leave near-limit and slow responses usable without a lease.
+    if result.len()+100<8388608 && std.perf.now_ns()<a.contact_cache.until {
+        let lease=owner_nonce() ?? return result
+        a.contact_cache.report_lease=lease.clone()
+        return "${result[0..result.len()-1]},\"report_lease\":\"$lease\"}"
+    }
     result
 }
 

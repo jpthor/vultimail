@@ -86,6 +86,10 @@ fn prefer_committed(mut snapshot:Store,history:Store,parent:str) {
 
 fn snapshot_cards(raw: str, identity: str, mut snapshot: Store) -> bool {
     let doc = std.json.Doc.parse(raw) ?? return false
+    load_cards(doc,identity,mut snapshot)
+}
+
+priv fn load_cards(doc:std.json.Doc,identity:str,mut snapshot:Store) -> bool {
     if doc.is_empty() || field(doc.root(),"account_identity") != identity { return false }
     let .Some(rows) = doc.root().get("cards") else { return false }
     if !rows.is_array() || rows.len() > 4096 { return false }
@@ -102,14 +106,25 @@ fn snapshot_cards(raw: str, identity: str, mut snapshot: Store) -> bool {
     true
 }
 
-priv fn inventory(conn: Connection, cfg: Config, card: bool, mut snapshot: Store, mut failure:str) -> bool needs { std.os.Libc } {
+priv fn inventory(conn: Connection, cfg: Config, card: bool, mut snapshot: Store, mut failure:str,mut validation:ReportValidation) -> bool needs { std.os.Libc } {
     if card {
-        let args = "{\"address\":${std.json.encode(cfg.address)},\"account_identity\":\"${cfg.account_identity}\"}"
+        let conditional=if validation.sent!="" {",\"report_lease\":\"${validation.sent}\""} else {""}
+        let args = "{\"address\":${std.json.encode(cfg.address)},\"account_identity\":\"${cfg.account_identity}\"$conditional}"
         let raw = call(conn,"contact_snapshot",args)
         // Legacy fixture owners return null for an unknown operation.
         // Transport errors and failed snapshots must never trigger a retry.
+        if raw=="null" && validation.sent!="" {return false}
         if raw != "null" {
-            if snapshot_cards(raw,cfg.account_identity,mut snapshot) {return true}
+            let doc=std.json.Doc.parse(raw) ?? return false
+            if !doc.is_empty() && doc.root().get("unchanged").is_some() {
+                validation.hit=confirmed_report(doc,cfg.account_identity,validation.sent)
+                return validation.hit
+            }
+            if load_cards(doc,cfg.account_identity,mut snapshot) {
+                let lease=field(doc.root(),"report_lease")
+                if pin(lease) {validation.issued=move lease}
+                return true
+            }
             let reply=contact_failure(raw,false)
             if reply!="" {failure=move reply}
             return false
@@ -261,7 +276,8 @@ fn gateway_request(mut pending:Pending,mut index: Store, request: Request, body:
         if !known {index.health.push(CollectionHealth {name:index.tracked.clone()})}
         for h in index.health {
             if h.name==index.tracked {
-                pending.job=.Some(ScanWork {cfg:move cfg,req:move req,snapshot:move snapshot,health:h.clone(),
+                let prior=if card && req.method=="REPORT" {index.report.clone()} else {ReportCache {}}
+                pending.job=.Some(ScanWork {prior:move prior,cfg:move cfg,req:move req,snapshot:move snapshot,health:h.clone(),
                     raw:move raw,dir:index.config_dir.clone(),epoch:index.epoch,card,alias:move alias,writing,event_write})
                 return ""
             }
@@ -293,6 +309,7 @@ test "credential failures throttle the whole gateway for a bounded window" {
 }
 
 struct ScanWork {
+    prior:ReportCache=ReportCache {},next:ReportCache=ReportCache {},
     cfg:Config,req:Request,snapshot:Store,health:CollectionHealth,
     raw:str,dir:str,epoch:u64,card:bool,alias:str,writing:bool,event_write:bool,
 }
@@ -308,15 +325,28 @@ fn scan_request(mut work:ScanWork,body:str) -> str needs {std.sys.Clock,std.os.L
     let card=work.card
     let writing=work.writing
     let event_write=work.event_write
-    let deadline = std.perf.now_ns() + 30000000000
+    let started=std.perf.now_ns()
+    let deadline = started + 30000000000
     let conn = Connection { path: cfg.socket.clone(), uid: cfg.uid, key: cfg.token.clone(), deadline }
-    if !inventory(conn, cfg, card, mut snapshot,mut unavailable) { return unavailable }
+    let parent = if card { "/vulti/contacts/" } else { "/vulti/$alias/" }
+    let key=checkpoint_key(cfg,parent,card)
+    let query=report_key(req,raw,body)
+    let validation=ReportValidation {}
+    if report_matches(work.prior,query,started) {validation.sent=work.prior.lease.clone()}
+    if !inventory(conn,cfg,card,mut snapshot,mut unavailable,mut validation) {return unavailable}
     // Fail closed if the owner revoked the device or replaced the
     // configuration during a multi-call inventory.
     let current = private_config(work.dir) ?? return unavailable
     if current != raw { return error_reply("403 Forbidden") }
-    let parent = if card { "/vulti/contacts/" } else { "/vulti/$alias/" }
-    let key=checkpoint_key(cfg,parent,card)
+    if validation.hit {
+        // The owner could have blocked while the checkpoint was changed
+        // or the lease elapsed. No cached response can cover either event.
+        let ledger=private_file(work.dir,"sync-$key.json",4194304) ?? return unavailable
+        if ledger=="" || digest(ledger)!=work.prior.checkpoint ||
+           !report_matches(work.prior,query,std.perf.now_ns()) {return unavailable}
+        work.next=work.prior.clone()
+        return work.prior.reply.clone()
+    }
     let history=mounted_store(cfg,work.epoch)
     let saved=std.os.exists("${work.dir}/sync-$key.json") ?? return unavailable
     if saved && !(restore(mut history,work.dir,parent,key) ?? false) { return unavailable }
@@ -348,5 +378,11 @@ fn scan_request(mut work:ScanWork,body:str) -> str needs {std.sys.Clock,std.os.L
         }
         return reply
     }
-    dispatch(mut snapshot,req,body)
+    let reply=dispatch(mut snapshot,req,body)
+    if query!="" && validation.issued!="" && reply.len()<=4194304 && reply.starts_with("HTTP/1.1 207 ") &&
+       properties(body).operation=="A:addressbook-query" {
+        work.next=ReportCache {query:move query,lease:move validation.issued,reply:reply.clone(),
+            checkpoint:digest(checkpoint(history,parent,key)),until:started+5000000000}
+    }
+    reply
 }
