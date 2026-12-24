@@ -72,12 +72,23 @@ fn contact_index(mut c:Client) -> Option<ContactIndex> needs {ToolIPC,std.os.Lib
     .Some(ContactIndex {ids:move ids,revisions:move revisions,seen:move seen})
 }
 
-fn contacts(mut c:Client) -> Option<Vec<Card>> needs {ToolIPC,std.os.Libc} {
-    let .Some(index)=contact_index(mut c) else {return .None}
-    read_inventory(mut c,index)
+fn verified_contacts(mut c:Client) -> Option<Vec<Card>> needs {ToolIPC,std.os.Libc} {
+    let .Some(cards)=backup_contacts(mut c) else {return .None}
+    if !unique_source_uids(cards) {return .None}
+    .Some(move cards)
 }
 
-fn verified_contacts(mut c:Client) -> Option<Vec<Card>> needs {ToolIPC,std.os.Libc} {
+fn unique_source_uids(cards:Vec<Card>) -> bool {
+    let uids=Set.new<str>()
+    for card in cards {
+        if card.uid=="" || !uids.insert(card.uid.clone()) {return false}
+    }
+    true
+}
+
+// Backups retain every nonempty record under its unique owner handle.
+// Missing and repeated UIDs are recovery exclusions, not export errors.
+fn backup_contacts(mut c:Client) -> Option<Vec<Card>> needs {ToolIPC,std.os.Libc} {
     let .Some(index)=contact_index(mut c) else {return .None}
     let .Some(cards)=read_inventory(mut c,index) else {return .None}
     let .Some(after)=contact_index(mut c) else {return .None}
@@ -109,7 +120,6 @@ fn read_inventory(mut c:Client,index:ContactIndex) -> Option<Vec<Card>> needs {T
         if items.len()<50 {break}
     }
     let cards:Vec<Card>=[]
-    let uids=Set.new<str>()
     for id in index.ids {
         let body=by_id.get(id) ?? ""
         if body=="" {
@@ -120,11 +130,19 @@ fn read_inventory(mut c:Client,index:ContactIndex) -> Option<Vec<Card>> needs {T
             bytes+=body.len()
             if bytes>67108864 {return .None}
         }
+        if body=="" {return .None}
         let uid=card_uid(body)
-        if uid=="" || !uids.insert(uid.clone()) {return .None}
         cards.push(Card {path:id.clone(),body:move body,uid:move uid})
     }
     .Some(move cards)
+}
+
+test "an import rejects uncertain identities even when they can be archived" {
+    let first=Card {uid:"same",path:"one",body:"first"}
+    let second=Card {uid:"same",path:"two",body:"second"}
+    assert !unique_source_uids([first.clone(),second])
+    assert !unique_source_uids([Card {uid:"",path:"other",body:"unknown"}])
+    assert unique_source_uids([first])
 }
 
 test "only bounded read throttles are retryable" {
