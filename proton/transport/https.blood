@@ -3,6 +3,7 @@ namespace proton
 // Private service. Only the owner can supply both the capability and a session.
 // Keep authority, HTTP verbs and token header names out of the request surface.
 extern service ProtonCurl {
+    fn upload_mail(uid: [u8], access: [u8], data: [u8], mut output: [u8]) -> u64 = "vm_auth_mail_upload";
     fn private_pipe() -> i32 = "vm_auth_input_pipe";
     fn finish(mut data: [u8]) -> u64 = "vm_proton_finish";
     fn perform(uid: [u8], access: [u8], route: [u8], body: [u8], mut data: [u8], mut meta: [u64]) -> u64 = "vm_proton_https";
@@ -41,7 +42,7 @@ priv fn http_query(kind: str, query: str) -> bool {
         let value = part[pair[0].len() + 1..part.len()]
         let valid = match pair[0] {
             "Page" => http_decimal(value, 10000),
-            "PageSize" => value == "100" || (kind == "index" && value == "1000") || (kind == "contacts" && value == "500"),
+            "PageSize" => (kind == "mail" && http_decimal(value,100) && !value.starts_with("0")) || value == "100" || (kind == "index" && value == "1000") || (kind == "contacts" && value == "500"),
             "LabelID" => kind == "mail" && valid_handle(value),
             "Sort" => kind == "mail" && value == "Time",
             "Desc" | "Unread" => kind == "mail" && value == "1",
@@ -59,6 +60,7 @@ priv fn http_query(kind: str, query: str) -> bool {
 
 fn http_read_route(route: str) -> bool {
     if route.is_empty() || route.len() > 2048 { return false }
+    if route == "/mail/v4/filters" || outgoing_route(route) { return true }
     if route == "/core/v4/labels?Type=1" || route == "/core/v4/labels?Type=3" { return true }
     let fields = route.split("?")
     if fields.len() > 2 { return false }
@@ -88,8 +90,39 @@ fn http_read_route(route: str) -> bool {
 }
 
 priv fn http_execute(uid: str, access: str, route: str, body: str) -> HttpReply needs { ProtonCurl } {
+    http_exchange(uid,access,route,body,0)
+}
+
+fn http_write(uid: str, access: str, method: str, route: str, body: str) -> HttpReply needs { ProtonCurl } {
+    if !valid_handle(uid) || !http_token(access) || body.len()>8388608 { return HttpReply {} }
+    let parts = route.split("/")
+    if parts.len()<4 || parts[0]!="" { return HttpReply {} }
+    let allowed = false
+    if method=="POST" && parts[1]=="mail" && parts[2]=="v4" && parts[3]=="messages" {
+        allowed = method=="POST" && (parts.len()==4 || (parts.len()==5 && valid_message_id(parts[4])))
+    } else if route=="/mail/v4/messages/label" && method=="PUT" {
+        allowed = true
+    } else if parts[1]=="calendar" && parts[2]=="v1" {
+        allowed = method=="PUT" && parts.len()==6 && valid_handle(parts[3]) && parts[4]=="events" && parts[5]=="sync"
+    } else if parts[1]=="mail" && parts[2]=="v4" && parts[3]=="filters" {
+        allowed = (method=="POST" && parts.len()==4) ||
+            (method=="PUT" && parts.len()==5 && (parts[4]=="check" || parts[4]=="order" || rule_id(parts[4]))) ||
+            (method=="PUT" && parts.len()==6 && rule_id(parts[4]) && (parts[5]=="enable" || parts[5]=="disable")) ||
+            (method=="DELETE" && parts.len()==5 && rule_id(parts[4]) && body.is_empty())
+    }
+    if !allowed { return HttpReply {} }
+    let verb = if method=="POST" { 1u64 } else if method=="PUT" { 2u64 } else { 3u64 }
+    http_exchange(uid,access,route,body,verb)
+}
+
+fn rule_id(id: str) -> bool {
+    let key = std.text.ascii_lower_str(id)
+    valid_handle(id) && key!="check" && key!="order" && key!="apply"
+}
+
+priv fn http_exchange(uid: str, access: str, route: str, body: str, verb: u64) -> HttpReply needs { ProtonCurl } {
     let data = std.bytes.Bytes.zeroed(16384)
-    let meta: [u64; 2] = [0, std.u64.MAX]
+    let meta: [u64; 2] = [verb, std.u64.MAX]
     let n = ProtonCurl.perform(uid, access, route, body, mut data.slice_mut(0, data.len()), mut meta)
     if n > 8388608 { return HttpReply {} }
     if n > data.len() {
@@ -98,6 +131,10 @@ priv fn http_execute(uid: str, access: str, route: str, body: str) -> HttpReply 
     }
     if meta[0] < 100 || meta[0] > 599 || (meta[0] >= 300 && meta[0] < 400) {
         return HttpReply {}
+    }
+    if meta[0]==200 && meta[1]==std.u64.MAX-1 && route.starts_with("/mail/v4/attachments/") {
+        let payload = std.enc.base64_str(data.view_range(0,n),.Standard)
+        return HttpReply { status: 200, body: "{\"Code\":1000,\"Data\":\"$payload\"}" }
     }
     let text = data.to_str_range(0, n) ?? { return HttpReply {} }
     HttpReply { status: meta[0], body: move text, retry_after: meta[1] }

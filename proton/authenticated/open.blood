@@ -10,7 +10,7 @@ priv fn open_packet(key: str, pass: str, binary: bool, data: str, signature: str
     vault_call(req, if secret { 8192 } else { 1048576 })
 }
 
-priv fn with_user(a: Account, data: str, signature: str, secret: bool) -> str needs { Vault } {
+fn with_user(a: Account, data: str, signature: str, secret: bool) -> str needs { Vault } {
     let user = obj(a.users)
     if user.is_empty() { return "" }
     let .Some(keys) = user.root().get("Keys") else { return "" }
@@ -40,7 +40,7 @@ fn with_address(a: Account, addr: std.json.DocNode, data: str, sig: str, secret:
     ""
 }
 
-priv fn calendar_secret(a: Account, bootstrap: std.json.DocNode) -> str needs { Vault } {
+fn calendar_secret(a: Account, bootstrap: std.json.DocNode) -> str needs { Vault } {
     let addresses = obj(a.addresses)
     if addresses.is_empty() || !addresses.root().is_array() { return "" }
     let .Some(members) = bootstrap.get("Members") else { return "" }

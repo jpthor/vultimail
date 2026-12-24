@@ -1,4 +1,4 @@
-// Package main binds the Proton libraries to Blood. The native ABI has no network access.
+// Package main binds the Proton libraries to Blood. Drive block transfers use a separate restricted transport.
 package main
 
 /*
@@ -28,6 +28,14 @@ type Request struct {
 
 func operation(r *Request) []byte {
 	switch r.Op {
+	case "outgoing":
+		return outgoing(r)
+	case "calwrite":
+		return calwrite(r.Data)
+	case "drive_http":
+		return driveHTTP(r)
+	case "drive_crypto":
+		return driveCrypto(r)
 	case "proof":
 		if r.Version != 4 && r.Version != 3 || r.Username == "" || r.Password == "" {
 			return nil

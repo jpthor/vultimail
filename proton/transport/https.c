@@ -33,7 +33,7 @@ uint64_t vm_proton_https(const uint8_t *uid, size_t uid_len,
     vm_proton_finish(NULL, 0);
     static const char origin[] = "https://mail.proton.me/api";
     char url[sizeof(origin)+2048];
-    if (slots != 2 || !len || len > 2048 || route[0] != '/' || body_len > 1048576 ||
+    if (slots != 2 || !len || len > 2048 || route[0] != '/' || body_len > 8388608 ||
         uid_len > 512 || token_len > 8192 || capacity > 8388608) return 0;
     for (size_t i = 0; i < len; ++i)
         if (route[i] <= 32 || route[i] >= 127 || route[i] == '\\' || route[i] == '#') return 0;
@@ -71,7 +71,14 @@ uint64_t vm_proton_https(const uint8_t *uid, size_t uid_len,
     SET(CURLOPT_TIMEOUT, 30L);
     SET(CURLOPT_WRITEFUNCTION, receive);
     SET(CURLOPT_WRITEDATA, &sink);
-    if (!body_len && len == sizeof("/auth/v4") - 1 && !memcmp(route, "/auth/v4", len)) {
+    if (meta[0]) {
+        if (!uid_len || !token_len || meta[0]>3) goto done;
+        SET(CURLOPT_CUSTOMREQUEST,meta[0]==1?"POST":meta[0]==2?"PUT":"DELETE");
+        if (body_len) {
+            SET(CURLOPT_POSTFIELDSIZE,(long)body_len);
+            SET(CURLOPT_POSTFIELDS,(const char *)body);
+        }
+    } else if (!body_len && len == sizeof("/auth/v4") - 1 && !memcmp(route, "/auth/v4", len)) {
         if (!uid_len || !token_len) goto done;
         SET(CURLOPT_CUSTOMREQUEST, "DELETE");
     } else if (body_len) {
@@ -93,6 +100,8 @@ uint64_t vm_proton_https(const uint8_t *uid, size_t uid_len,
     if (curl_easy_getinfo(curl, CURLINFO_RETRY_AFTER, &delay) == CURLE_OK && delay > 0)
         meta[1] = (uint64_t)delay;
 #endif
+    if (status==200 && !strncmp(url+sizeof(origin)-1,"/mail/v4/attachments/",sizeof("/mail/v4/attachments/")-1))
+        meta[1]=UINT64_MAX-1;
 done:
     curl_easy_cleanup(curl);
     for (struct curl_slist *p = headers; p; p = p->next) erase(p->data, strlen(p->data));

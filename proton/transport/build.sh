@@ -28,7 +28,7 @@ if "$check"; then
     "$stage/response-test"
     (cd ../crypto && GOFLAGS= GOWORK=off go test -mod=readonly -count=1 -run ^TestBoundedOutput$ .)
     (cd ../crypto && GOFLAGS= GOWORK=off go test -mod=readonly -tags vmfixture -count=1 \
-        -run '^(TestPacketBridge|TestCardSeal|TestMailboxDerivationAndConfirmation|TestFixtureVault)$' .)
+        -run '^(TestDriveBoundary|TestCalendarSeal|TestOutgoingBridge|TestOutgoingAttachment|TestPacketBridge|TestCardSeal|TestMailboxDerivationAndConfirmation|TestFixtureVault)$' .)
 fi
 for file in ../blood/*.blood; do
     case "$file" in
@@ -40,7 +40,11 @@ cp input.c response.h ../blood/package.lock https*.blood ../authenticated/*.bloo
 sources='"https.c", "input.c"'
 shopt -s nullglob
 for file in ../authenticated/*.c; do
-    cp "$file" "$stage/"
+    if "$mock"; then
+        { echo '#define VM_MOCK 1'; cat "$file"; } > "$stage/$(basename "$file")"
+    else
+        cp "$file" "$stage/"
+    fi
     sources="$sources, \"$(basename "$file")\""
 done
 for file in ../authenticated/*.h; do cp "$file" "$stage/"; done

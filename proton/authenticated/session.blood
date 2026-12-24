@@ -32,6 +32,16 @@ struct Account {
     labels: Map<str,str> = Map.new<str,str>(),
     names: Vec<str> = [],
     folders: Vec<str> = ["INBOX"],
+    worker_event_create: bool = false,
+    worker_event_edit: bool = false,
+    worker_event_delete: bool = false,
+    calendar_write: bool = false,
+    calendar_delete: bool = false,
+    grants: Vec<str> = [],
+    review: RuleReview = RuleReview {},
+    senders: Vec<str> = [],
+    drive_root: str = "",
+    drive_grants: Vec<str> = [],
     worker_contacts: bool = false,
     worker_calendar: bool = false,
     worker_uid: u64 = 0,
@@ -54,7 +64,7 @@ fn account_config(raw: str) -> Option<Account> {
     let doc = obj(raw)
     if doc.is_empty() { return .None }
     let cfg = doc.root()
-    if !owner_fields(cfg, ["fingerprint","token","user_id","calendar_id","address","contacts","contact_write","contact_delete","mail","blocked_senders","worker_uid","worker_contacts","worker_calendar","grants","folders"]) { return .None }
+    if !owner_fields(cfg, ["fingerprint","token","user_id","calendar_id","address","contacts","contact_write","contact_delete","mail","blocked_senders","worker_uid","worker_contacts","worker_calendar","grants","folders","senders","drive_root","drive_grants","calendar_write","calendar_delete","worker_event_create","worker_event_edit","worker_event_delete"]) { return .None }
     let peer = unsigned_arg(cfg,"worker_uid",0)
     if cfg.get("worker_uid").is_some() && (peer == 0 || peer >= 4294967295 || !provider_bool(cfg,"mail")) { return .None }
     let id = provider_string(cfg,"user_id")
@@ -69,7 +79,24 @@ fn account_config(raw: str) -> Option<Account> {
         grants = std.json.decode<Vec<str>>(permissions.encode()) ?? { return .None }
         if !grants.is_empty() && !provider_bool(cfg,"mail") { return .None }
         for g in grants {
-            if g != "content" && g != "organize" && g != "folders" { return .None }
+            if g != "content" && g != "organize" && g != "folders" && g != "send" && g != "draft" && g != "attachments" && g != "filters" { return .None }
+        }
+    }
+    let senders: Vec<str> = []
+    if cfg.get("senders") is .Some(values) {
+        senders = std.json.decode<Vec<str>>(values.encode()) ?? { return .None }
+        for sender in senders { if !address_allowed(sender) { return .None } }
+    }
+    if (grants.contains("send") || grants.contains("draft")) && senders.is_empty() { return .None }
+    if grants.contains("attachments") && !grants.contains("content") { return .None }
+    let root = provider_string(cfg,"drive_root")
+    if root != "" && root != "/" && !safe_path(root) { return .None }
+    let drive: Vec<str> = []
+    if cfg.get("drive_grants") is .Some(values) {
+        drive = std.json.decode<Vec<str>>(values.encode()) ?? { return .None }
+        if root == "" { return .None }
+        for grant in drive {
+            if grant != "tree" && grant != "download" && grant != "upload" && grant != "file_edit" { return .None }
         }
     }
     let folders: Vec<str> = ["INBOX"]
@@ -82,6 +109,10 @@ fn account_config(raw: str) -> Option<Account> {
         }
     }
     .Some(Account { custom_folders: grants.contains("folders"), content: grants.contains("content"), organize: grants.contains("organize"), folders: move folders,
+        senders: move senders, drive_root: move root, drive_grants: move drive, grants: move grants,
+        worker_event_create: provider_bool(cfg,"worker_event_create"), worker_event_edit: provider_bool(cfg,"worker_event_edit"),
+        worker_event_delete: provider_bool(cfg,"worker_event_delete"),
+        calendar_write: provider_bool(cfg,"calendar_write"), calendar_delete: provider_bool(cfg,"calendar_delete"),
         worker_contacts: provider_bool(cfg,"worker_contacts"), worker_calendar: provider_bool(cfg,"worker_calendar"),
         worker_uid: peer, token: move token, expected: move id, calendar: move cal, address: move address,
         contact_write: provider_bool(cfg,"contact_write"), contact_delete: provider_bool(cfg,"contact_delete"),

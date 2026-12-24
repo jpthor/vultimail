@@ -38,7 +38,7 @@ uint64_t vm_proton_https(const uint8_t *uid, size_t uid_len,
                      EQ(route,len,"/mail/v4/messages/read") || EQ(route,len,"/mail/v4/messages/unread");
         int create = EQ(route,len,"/contacts/v4/contacts");
         int modify = body_len && contains(route,len,"/contacts/v4/contacts/");
-        if (!!body_len != (EQ(route,len,"/auth/v4/2fa") || change || create || modify)) return 0;
+        if (!meta[0] && !!body_len != (EQ(route,len,"/auth/v4/2fa") || change || create || modify)) return 0;
         if (EQ(token, token_len, "expired-token")) {
             static const char denied[] = "{\"Code\":0}";
             if (capacity < sizeof(denied)-1) return 0;
@@ -47,7 +47,33 @@ uint64_t vm_proton_https(const uint8_t *uid, size_t uid_len,
             return sizeof(denied)-1;
         }
         if (!EQ(token,token_len,"fixture-access") && !EQ(token,token_len,"fixture-rotated")) return 0;
-        if (EQ(route,len,"/auth/v4/2fa")) file = "totp";
+        if (meta[0]) {
+            const char *flag="VM_FILTER_CAPTURE";
+            if (EQ(route,len,"/mail/v4/messages/label") && meta[0]==2) file="filter_backfill"; else
+            if (contains(route,len,"/events/sync") && meta[0]==2) {
+                file="event_sync"; flag="VM_EVENT_CAPTURE";
+            } else if (contains(route,len,"/mail/v4/messages") && meta[0]==1) {
+                file=EQ(route,len,"/mail/v4/messages")?"draft":"send"; flag="VM_MAIL_CAPTURE";
+            } else if (contains(route,len,"/mail/v4/filters")) {
+                file=meta[0]==1?"filter_create":meta[0]==3?"filter_delete":
+                     contains(route,len,"/check")?"filter_check":contains(route,len,"/order")?"filter_order":
+                     contains(route,len,"/enable")?"filter_enable":contains(route,len,"/disable")?"filter_disable":"filter_update";
+            } else return 0;
+            const char *capture=getenv(flag);
+            if(capture && !strcmp(capture,"1")){
+                char path[4096];
+                int n=snprintf(path,sizeof path,"%s/%s.request",dir,file);
+                if(n<0 || (size_t)n>=sizeof path) return 0;
+                FILE *request=fopen(path,"wbx");
+                if(!request) return 0;
+                size_t written=body_len?fwrite(body,1,body_len,request):0;
+                if(fclose(request) || written!=body_len) return 0;
+            }
+        }
+        else if (contains(route,len,"/core/v4/keys?Email=")) file="keys";
+        else if (contains(route,len,"/mail/v4/attachments/")) file="attachment";
+        else if (EQ(route,len,"/mail/v4/filters")) file="filters";
+        else if (EQ(route,len,"/auth/v4/2fa")) file = "totp";
         else if (EQ(route,len,"/core/v4/users")) file = "users";
         else if (EQ(route,len,"/core/v4/labels?Type=1")) file = "labels";
         else if (EQ(route,len,"/core/v4/labels?Type=3")) file = "folders";

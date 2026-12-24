@@ -88,6 +88,16 @@ fn account_frame(raw: [u8], mut a: Account, worker: bool) -> str needs { Vault, 
     let op = name.as_str() ?? ""
     let policy = Access { mail: a.mail, content: a.content, organize: a.organize, calendar: !worker && !a.calendar.is_empty(), contacts: !worker && a.contact_access,
         bound: !a.failed && !a.users.is_empty() && !a.addresses.is_empty() }
+    if args.is_object() && policy.bound {
+        if op == "write_event" && policy.calendar && !worker { return calwrite(mut a,args) }
+        if op=="bound_calendar" && calendar_mcp_op(args,worker) { return calendar_mcp(mut a,args) }
+        if drive_operation(op,args) && op != "save_attachment" {
+            if a.drive_root == "" { return "null" }
+            return drive_request(mut a,op,args)
+        }
+        if a.mail && outgoing_allowed(a.grants,a.drive_grants,op) { return outgoing_call(mut a,op,args) }
+        if a.mail && a.grants.contains("filters") && filter_op(op) { return filter_action(mut a,op,args) }
+    }
     if args.is_object() && policy.bound && suite_route(op,args,worker) { return suite_call(mut a,op,args) }
     if op == "write_contact" && args.is_object() && policy.bound && policy.contacts && !worker {
         return contact_change(mut a,args)
