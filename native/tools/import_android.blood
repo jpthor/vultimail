@@ -1,0 +1,183 @@
+namespace vmtools
+
+// The old importer fingerprinted the normalized Android 2.1 fields before
+// upgrading to v4. Preserve property order and repeated identical records.
+fn android_uid(props:Vec<str>,mut repeats:Map<str,u64>) -> str needs {ToolIPC} {
+    let fingerprint=std.enc.hex_32(std.crypto.sha256(std.text.join(props,"\r\n")))
+    let index=(repeats.get(fingerprint) ?? 0)+1
+    repeats.insert(fingerprint.clone(),index)
+    let data=std.bytes.of_str("vultimail:android:$fingerprint:$index")
+    let hash=std.bytes.Bytes.zeroed(20)
+    if ToolIPC.uid(data,mut hash.slice_mut(0,20))!=1 {return ""}
+    let bytes=hash.view_of()
+    let variant=bytes[8]/16%4+8
+    let digits="0123456789ab"
+    let h=std.enc.hex_str(bytes)
+    let i=variant.to_u64()
+    "${h[0..8]}-${h[8..12]}-5${h[13..16]}-${digits[i..i+1]}${h[17..20]}-${h[20..32]}"
+}
+
+priv fn nibble(b:u8) -> u8 {
+    if b>='0' && b<='9' {return b-'0'}
+    if b>='A' && b<='F' {return b-'A'+10}
+    if b>='a' && b<='f' {return b-'a'+10}
+    255
+}
+
+fn decode_qp(value:str) -> Option<str> {
+    let out=std.bytes.Bytes.new()
+    let i=0u64
+    while i<value.len() {
+        let b=value.byte(i)
+        i+=1
+        if b!='=' {out.push_byte(b);continue}
+        if i+2>value.len() {return .None}
+        let high=nibble(value.byte(i))
+        let low=nibble(value.byte(i+1))
+        if high>15 || low>15 {return .None}
+        out.push_byte(high*16+low)
+        i+=2
+    }
+    .Some(out.to_str() ?? return .None)
+}
+
+priv fn photo_base64(raw:str) -> bool {
+    if raw=="" || raw.len()%4!=0 {return false}
+    let padding=0u64
+    for b in std.bytes.of_str(raw) {
+        if b=='=' {padding+=1;continue}
+        if padding>0 || (!std.text.is_ascii_alnum(b) && b!='/' && b!='+') {return false}
+    }
+    padding<=2
+}
+
+priv fn android_token(s:str) -> bool {
+    if s=="" {return false}
+    for b in std.bytes.of_str(s) {
+        if !std.text.is_ascii_alnum(b) && b!='-' {return false}
+    }
+    true
+}
+
+fn android_property(line:str) -> Option<str> {
+    let pair=std.text.splitn(line,":",2)
+    if pair.len()!=2 {return .None}
+    let fields=std.text.upper(pair[0]).split(";")
+    let name=fields[0]
+    if !android_token(name) || !std.text.is_ascii_alpha(name.byte(0)) || name=="BEGIN" || name=="END" || name=="UID" || name=="VERSION" {return .None}
+    let head=name.clone()
+    let value=pair[1].clone()
+    let encoded=false
+    for i in 1..fields.len() {
+        let p=fields[i]
+        if p=="CHARSET=UTF-8" {continue}
+        if !encoded && p=="ENCODING=QUOTED-PRINTABLE" {
+            value=decode_qp(value) ?? return .None
+            encoded=true
+        } else if !encoded && p=="ENCODING=BASE64" && name=="PHOTO" && photo_base64(value) {
+            head.push(";ENCODING=b")
+            encoded=true
+        } else if android_token(p) {head.push(";TYPE=$p")}
+        else {return .None}
+    }
+    for b in value.chars() {
+        if (b<32 && b!=9) || b==127 || b==133 || b==8232 || b==8233 {return .None}
+    }
+    if name=="EMAIL" && (!value.contains("@") || value.contains(" ") || value.trim()!=value) {return .None}
+    .Some("$head:$value")
+}
+
+fn android_body(fields:Vec<str>,uid:str) -> Option<str> {
+    let named=false
+    let preferred=0u64
+    for line in fields {
+        if line.starts_with("FN:") {
+            if named || line[3..line.len()].trim()=="" {return .None}
+            named=true
+        } else if line.starts_with("FN;") {return .None}
+        if line.starts_with("EMAIL;") && std.text.splitn(line,":",2)[0].split(";").contains("TYPE=PREF") {preferred+=1}
+    }
+    if !named || uid=="" {return .None}
+    let body="BEGIN:VCARD\r\nVERSION:4.0\r\nPRODID:-//protonlite//EN\r\n"
+    let email=0u64
+    let pref=0u64
+    let other=preferred
+    for line in fields {
+        let pair=std.text.splitn(line,":",2)
+        if pair.len()!=2 {return .None}
+        let options=pair[0].split(";")
+        let name=options[0]
+        if name=="PRODID" {continue}
+        let types:Vec<str>=[]
+        for param in options {
+            if param.starts_with("TYPE=") && param!="TYPE=PREF" {types.push(param[5..param.len()].clone())}
+        }
+        if name=="PHOTO" && options.contains("ENCODING=b") {
+            let media=if types.is_empty() || types[0]=="JPG" {"jpeg"} else {std.text.ascii_lower_str(types[0])}
+            body.push("PHOTO:data:image/$media;base64,${pair[1]}\r\n")
+            continue
+        }
+        let important=options.contains("TYPE=PREF")
+        if name=="EMAIL" {
+            email+=1
+            if important {pref+=1} else {other+=1}
+            let rank=if important {pref} else {other}
+            body.push("item$email.EMAIL;PREF=$rank")
+        } else {
+            body.push(name)
+            if important {body.push(";PREF=1")}
+        }
+        if !types.is_empty() {body.push(";TYPE=${std.text.join(types,",")}")}
+        body.push(":${pair[1]}\r\n")
+    }
+    body.push("UID:$uid\r\nEND:VCARD\r\n")
+    if body.len()>262144 {return .None}
+    .Some(move body)
+}
+
+fn android_cards(raw:str) -> Option<Vec<Card>> needs {ToolIPC} {
+    let rows=raw.replace("\r\n","\n").split("\n")
+    let result:Vec<Card>=[]
+    let repeats=Map.new<str,u64>()
+    let n=0u64
+    while n<rows.len() {
+        if n+1==rows.len() && rows[n]=="" {break}
+        if result.len()>=100000 || n+2>=rows.len() || rows[n]!="BEGIN:VCARD" || rows[n+1]!="VERSION:2.1" {return .None}
+        n+=2
+        let fields:Vec<str>=[]
+        let bytes=0u64
+        while n<rows.len() && rows[n]!="END:VCARD" {
+            let line=rows[n].clone()
+            n+=1
+            let qp=std.text.upper(std.text.splitn(line,":",2)[0]).contains("ENCODING=QUOTED-PRINTABLE")
+            while n<rows.len() {
+                if line.len()>262144 {return .None}
+                if qp && line.ends_with("=") {
+                    line=line[0..line.len()-1].clone()
+                    line.push(rows[n])
+                } else if rows[n].starts_with(" ") || rows[n].starts_with("\t") {
+                    line.push(rows[n][1..rows[n].len()])
+                } else {break}
+                n+=1
+            }
+            bytes+=line.len()
+            if bytes>262144 || fields.len()>=4090 {return .None}
+            let .Some(field)=android_property(line) else {return .None}
+            fields.push(move field)
+        }
+        if n>=rows.len() {return .None}
+        n+=1
+        let uid=android_uid(fields,mut repeats)
+        let .Some(body)=android_body(fields,uid) else {return .None}
+        result.push(Card {body:move body,uid:move uid})
+    }
+    if result.is_empty() {return .None}
+    .Some(move result)
+}
+
+test "Android quoted printable cannot introduce hidden fields" {
+    assert android_property("FN;ENCODING=QUOTED-PRINTABLE:Jo=C3=AB")==.Some("FN:Joë")
+    assert android_property("NOTE;ENCODING=QUOTED-PRINTABLE:ok=0AUID:bad").is_none()
+    assert android_property("UID:unexpected").is_none()
+    assert android_property("TEL;CELL:+01 (20) 509;ext=03")==.Some("TEL;TYPE=CELL:+01 (20) 509;ext=03")
+}

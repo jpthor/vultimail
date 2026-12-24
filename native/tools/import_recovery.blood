@@ -1,0 +1,191 @@
+namespace vmtools
+
+// Replay is limited to transient errors and explicit unconfirmed chunks.
+// The owner sends at most ten contacts per provider request.
+struct Recovery { delay:u64=0, chunks:Vec<u64>=[] }
+
+fn recovery_policy(message:str,count:u64) -> Option<Recovery> {
+    let prefix="Contact write unconfirmed ("
+    let suffix="). Inspect before retrying."
+    if count==0 || count>100 || !message.starts_with(prefix) || !message.ends_with(suffix) ||
+        message.len()<=prefix.len()+suffix.len() {return .None}
+    let parts=message[prefix.len()..message.len()-suffix.len()].clone().split(", ")
+    let result=Recovery {}
+    let i=1u64
+    if parts[0]=="APIError" {
+        if parts.len()<3 || parts[1]!="HTTP 429" {return .None}
+        i=2
+        if parts[i].starts_with("Proton code ") {
+            let _=std.num.parse_u64(parts[i][12..parts[i].len()]) ?? return .None
+            i+=1
+        }
+        if i>=parts.len() || !parts[i].starts_with("retry after ") || !parts[i].ends_with("s") || parts[i].len()<=13 {return .None}
+        result.delay=std.num.parse_u64(parts[i][12..parts[i].len()-1]) ?? return .None
+        if result.delay>300 {return .None}
+        i+=1
+    } else {
+        let transient:Vec<str>=["ReadTimeout","SocketTimeout","ConnectTimeout","ConnectionError","Deadline"]
+        if !transient.contains(parts[0]) {return .None}
+    }
+    let total=(count+9)/10
+    if i==parts.len() {
+        for n in 1..total+1 {result.chunks.push(n)}
+        return .Some(move result)
+    }
+    if i+2!=parts.len() || !parts[i+1].starts_with("unconfirmed ") {return .None}
+    let first=parts[i].split("/")
+    if first.len()!=2 || first[1]!="$total requests acknowledged" {return .None}
+    let acknowledged=std.num.parse_u64(first[0]) ?? return .None
+    if acknowledged>=total {return .None}
+    for raw in parts[i+1][12..parts[i+1].len()].clone().split("/") {
+        let chunk=std.num.parse_u64(raw) ?? return .None
+        if chunk==0 || chunk>total || result.chunks.contains(chunk) {return .None}
+        result.chunks.push(chunk)
+    }
+    if result.chunks.len()!=total-acknowledged {return .None}
+    .Some(move result)
+}
+
+fn signature(raw:str) -> str {
+    let lines=raw.replace("\r\n","\n").replace("\n ","").replace("\n\t","").trim().split("\n")
+    lines.sort()
+    std.enc.hex_32(std.crypto.sha256(std.json.encode(lines)))
+}
+
+struct BatchLog {
+    // Match returned handles to their group, without assuming response order.
+    handles:Map<str,u64>=Map.new<str,u64>(),
+    members:Map<str,u64>=Map.new<str,u64>(),
+    next:u64=1,
+}
+
+fn import_plan(sources:Vec<Card>,current:Vec<Card>,log:BatchLog) -> Option<Vec<u64>> {
+    let keys=Map.new<str,u64>()
+    for n in 0..sources.len() {
+        if keys.lookup(sources[n].uid).is_some() {return .None}
+        keys.insert(sources[n].uid.clone(),n)
+    }
+    let seen=Set.new<str>()
+    let confirmed=Set.new<str>()
+    for card in current {
+        if card.uid=="" || !seen.insert(card.uid.clone()) {return .None}
+        if log.handles.lookup(card.path) is .Some(group) {
+            if (log.members.get(card.uid) ?? 0)!=group || !confirmed.insert(card.path.clone()) {return .None}
+        }
+        if keys.lookup(card.uid) is .Some(n) && signature(card.body)!=signature(sources[n].body) {return .None}
+    }
+    if confirmed.len()!=log.handles.len() {return .None}
+    let missing:Vec<u64>=[]
+    for n in 0..sources.len() {
+        if !seen.contains(sources[n].uid) {missing.push(n)}
+    }
+    .Some(move missing)
+}
+
+fn import_pin(mut c:Client,account:str) -> str needs {ToolIPC,std.os.Libc} {
+    let .Some(raw)=read_contacts(mut c,"check_contact_account","{\"address\":${std.json.encode(account)}}") else {return ""}
+    let doc=ipc_object(raw)
+    let .Some(matches)=doc.root().get("matches") else {return ""}
+    if !(matches.as_bool() ?? false) {return ""}
+    let pin=text_value(doc.root(),"account_identity")
+    if pin.len()!=64 {return ""}
+    for x in std.bytes.of_str(pin) {if nibble(x)>15 {return ""}}
+    pin
+}
+
+fn scan_missing(mut c:Client,cards:Vec<Card>,log:BatchLog,account:str,pin:str) -> Option<Vec<u64>> needs {ToolIPC,std.os.Libc} {
+    if pin=="" || import_pin(mut c,account)!=pin {return .None}
+    let .Some(current)=contacts(mut c) else {return .None}
+    if import_pin(mut c,account)!=pin {return .None}
+    import_plan(cards,current,log)
+}
+
+// Missing IDs are sorted source positions. Accept no change outside this
+// particular request and no disappearance of a previously observed record.
+fn unresolved(missing:Vec<u64>,group:Vec<u64>,later:Vec<u64>,prior:Vec<u64>) -> Option<Vec<u64>> {
+    let subset:Vec<u64>=[]
+    let pos=0u64
+    for id in missing {
+        if group.contains(id) {
+            if !prior.contains(id) {return .None}
+            subset.push(id)
+        } else {
+            if pos>=later.len() || later[pos]!=id {return .None}
+            pos+=1
+        }
+    }
+    if pos!=later.len() {return .None}
+    .Some(move subset)
+}
+
+fn reconcile(mut c:Client,cards:Vec<Card>,log:BatchLog,account:str,pin:str,group:Vec<u64>,later:Vec<u64>,policy:Recovery) -> Option<Vec<u64>> needs {ToolIPC,std.os.Libc} {
+    let prior=group.clone()
+    for scan in 0..4 {
+        let _=ToolIPC.wait([policy.delay,5,10,20][scan])
+        let .Some(missing)=scan_missing(mut c,cards,log,account,pin) else {return .None}
+        let .Some(next)=unresolved(missing,group,later,prior) else {return .None}
+        if next.is_empty() {return .Some(move next)}
+        if scan>0 && next==prior {
+            let eligible=true
+            for i in 0..group.len() {
+                if next.contains(group[i]) && !policy.chunks.contains(1+i/10) {eligible=false}
+            }
+            if eligible {return .Some(move next)}
+        }
+        prior=move next
+    }
+    .None
+}
+
+fn commit_import(mut c:Client,cards:Vec<Card>,mut log:BatchLog,account:str,pin:str,batch:Vec<u64>,later:Vec<u64>) -> bool needs {ToolIPC,std.os.Libc} {
+    let group=batch.clone()
+    for attempt in 0..4 {
+        if import_pin(mut c,account)!=pin {return false}
+        let values:Vec<str>=[]
+        for n in group {values.push(cards[n].body.clone())}
+        let args="{\"vcards\":${std.json.encode(values)}}"
+        if call(mut c,"create_contacts",args) is .Some(raw) {
+            let doc=ipc_object(raw)
+            let .Some(row)=doc.root().get("paths") else {return false}
+            let handles=std.json.decode<Vec<str>>(row.encode()) ?? return false
+            if handles.len()!=group.len() {return false}
+            for path in handles {
+                if path=="" || log.handles.lookup(path).is_some() {return false}
+                log.handles.insert(path.clone(),log.next)
+            }
+            for n in group {log.members.insert(cards[n].uid.clone(),log.next)}
+            log.next+=1
+            return true
+        }
+        let .Some(policy)=recovery_policy(c.diagnostic,group.len()) else {return false}
+        policy.delay=std.num.max(policy.delay,[5u64,10,20,40][attempt])
+        let .Some(next)=reconcile(mut c,cards,log,account,pin,group,later,policy) else {return false}
+        if next.is_empty() {return true}
+        group=move next
+    }
+    false
+}
+
+test "throttled writes can only retry the explicitly missing chunks" {
+    let msg="Contact write unconfirmed (APIError, HTTP 429, retry after 38s, 9/10 requests acknowledged, unconfirmed 4). Inspect before retrying."
+    let p=recovery_policy(msg,100) ?? {assert false;return}
+    assert p.delay==38 && p.chunks==[4u64]
+    assert recovery_policy(msg,90).is_none()
+    assert recovery_policy(msg.replace("38s","301s"),100).is_none()
+    assert recovery_policy(msg.replace("429","403"),100).is_none()
+    assert recovery_policy(msg.replace("unconfirmed 4","unconfirmed 4/4"),100).is_none()
+    assert recovery_policy("Contact write unconfirmed (SocketTimeout). Inspect before retrying.",3).is_some()
+}
+
+test "late commits only reduce a group's remaining writes" (seed:u64) {
+    let tape=std.tape.fresh(seed)
+    let missing=tape.pick(100)
+    let group:Vec<u64>=[]
+    for i in 0..100 {group.push(i)}
+    let current:Vec<u64>=[missing,101u64]
+    let .Some(remaining)=unresolved(current,group,[101u64],group) else {assert false;return}
+    assert remaining==[missing]
+    assert unresolved(current,group,[101u64],[]).is_none()
+    assert unresolved(current,group,[],group).is_none()
+    assert unresolved([],group,[101u64],group).is_none()
+}

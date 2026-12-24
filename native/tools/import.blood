@@ -1,0 +1,118 @@
+namespace vmtools
+
+struct ImportArgs {
+    path:str,account:str="",expected:u64=0,digest:str="",offline:bool=false,apply:bool=false,
+    limit:u64=100000,batch:u64=100,
+}
+
+fn parse_import(args:Vec<str>) -> Option<ImportArgs> {
+    if args.len()<7 || !args[0].starts_with("/") {return .None}
+    let opts=ImportArgs {path:args[0].clone()}
+    let seen=Set.new<str>()
+    let i=1u64
+    while i<args.len() {
+        let flag=args[i]
+        if !seen.insert(flag.clone()) {return .None}
+        i+=1
+        if flag=="--offline" {opts.offline=true;continue}
+        if flag=="--apply" {opts.apply=true;continue}
+        if i>=args.len() {return .None}
+        let value=args[i]
+        if flag=="--account" {opts.account=value.clone()}
+        else if flag=="--sha256" {opts.digest=std.text.ascii_lower_str(value)}
+        else if flag=="--expected" {opts.expected=std.num.parse_u64(value) ?? return .None}
+        else if flag=="--limit" {opts.limit=std.num.parse_u64(value) ?? return .None}
+        else if flag=="--batch-size" {opts.batch=std.num.parse_u64(value) ?? return .None}
+        else {return .None}
+        i+=1
+    }
+    if opts.expected==0 || opts.expected>100000 || opts.digest.len()!=64 || !opts.account.contains("@") ||
+        opts.limit==0 || opts.batch==0 || opts.batch>100 || (opts.offline && opts.apply) ||
+        (seen.contains("--limit") && !opts.apply) {return .None}
+    .Some(move opts)
+}
+
+fn import_file(path:str) -> str needs {std.os.Libc} fails {std.os.Errno} {
+    let .Some(uid)=std.os.current_euid() else {return ""}
+    let fd=std.os.open(path,std.os.O_RDONLY | std.os.O_CLOEXEC | std.os.o_nofollow() | std.os.O_NONBLOCK,0)?
+    defer std.os.close(move fd)?
+    let st=fd.fstat()?
+    let mode=std.sys.stat_mode(st)
+    if std.sys.stat_uid(st)!=uid || (mode!=0o100600 && mode!=0o100400) || std.sys.stat_nlink(st)!=1 ||
+        std.sys.stat_size(st)<=0 || std.sys.stat_size(st)>67108864 {return ""}
+    std.os.flock(fd,.ExclusiveNonBlocking)?
+    let buf=std.bytes.Bytes.new()
+    while buf.len()<=67108864 {
+        if buf.read_from_fd_upto(fd,67108865-buf.len())?==0 {break}
+    }
+    if buf.len()!=std.sys.stat_size(st).to_u64() {return ""}
+    buf.to_str() ?? ""
+}
+
+fn import_run(opts:ImportArgs,cards:Vec<Card>) -> bool needs {ToolIPC,std.os.Libc,std.sys.Stdio} {
+    let .Some(c)=connect() else {return false}
+    defer disconnect(mut c)
+    if !available(c,"contacts") || !c.tools.contains("create_contacts") {return false}
+    let pin=import_pin(mut c,opts.account)
+    let log=BatchLog {}
+    let .Some(missing)=scan_missing(mut c,cards,log,opts.account,pin) else {return false}
+    std.sys.Stdio.write_out("Already verified ${cards.len()-missing.len()}, remaining ${missing.len()}.\n") ?? return false
+    if !opts.apply || missing.is_empty() {return true}
+    let count=std.num.min(opts.limit,missing.len())
+    let pos=0u64
+    while pos<count {
+        let group:Vec<u64>=[]
+        let size=0u64
+        while pos<count && group.len()<opts.batch {
+            let n=missing[pos]
+            let cost=std.json.encode(cards[n].body).len()+2
+            if size+cost>2097152 {break}
+            size+=cost
+            group.push(n)
+            pos+=1
+        }
+        if group.is_empty() {return false}
+        let later:Vec<u64>=[]
+        for i in pos..missing.len() {later.push(missing[i])}
+        if !commit_import(mut c,cards,mut log,opts.account,pin,group,later) {return false}
+        std.sys.Stdio.write_out("Processed $pos of $count. Final readback pending.\n") ?? return false
+    }
+    let .Some(remaining)=scan_missing(mut c,cards,log,opts.account,pin) else {return false}
+    if remaining.len()+count!=missing.len() {return false}
+    for i in 0..remaining.len() {if remaining[i]!=missing[i+count] {return false}}
+    std.sys.Stdio.write_out("Verified ${cards.len()-remaining.len()} of ${cards.len()}, remaining ${remaining.len()}.\n") ?? return false
+    true
+}
+
+fn import_main(args:Vec<str>) -> u8 needs {ToolIPC,std.os.Libc,std.sys.Stdio} {
+    let .Some(opts)=parse_import(args) else {
+        std.sys.Stdio.eprintln("Usage: vultimail-tools import /absolute/path.vcf --account EMAIL --expected COUNT --sha256 DIGEST [--offline | --apply [--limit N]] [--batch-size 1-100]")
+        return 2
+    }
+    let raw=import_file(opts.path) ?? ""
+    if raw=="" || std.enc.hex_32(std.crypto.sha256(raw))!=opts.digest {
+        std.sys.Stdio.eprintln("Private input or digest invalid. No connector calls made.")
+        return 2
+    }
+    let cards=android_cards(raw) ?? []
+    if cards.len()!=opts.expected {
+        std.sys.Stdio.eprintln("Invalid Android export or unexpected count. No connector calls made.")
+        return 2
+    }
+    let phones=0u64
+    for card in cards {if !card.body.contains(".EMAIL;") {phones+=1}}
+    std.sys.Stdio.write_out("Validated ${cards.len()} contacts, $phones without email.\n") ?? return 2
+    if opts.offline || import_run(opts,cards) {return 0}
+    std.sys.Stdio.eprintln("Stopped. Check the connector, account and grants. Inspect the last change and preview again before resuming.")
+    3
+}
+
+test "an import pilot cannot accidentally become a full write" {
+    let args:Vec<str>=["/tmp/example","--account","example@example.invalid","--sha256",std.text.repeat("a",64),"--expected","200","--limit","5"]
+    assert parse_import(args).is_none()
+    args.push("--apply")
+    let .Some(opts)=parse_import(args) else {assert false;return}
+    assert opts.apply && opts.limit==5
+    args.push("--offline")
+    assert parse_import(args).is_none()
+}

@@ -1,0 +1,15 @@
+namespace vmtools
+
+pub fn main() -> u8 needs {std.sys.Env,std.os.Libc,std.sys.Process,std.sys.Stdio,std.sys.Clock,std.sys.Random} {
+    provide {ToolIPC,BackupIO} {
+        let args=std.os.args()
+        if !args.is_empty() {
+            let sub:Vec<str>=[]
+            for i in 1..args.len() {sub.push(args[i].clone())}
+            if args[0]=="import" {return import_main(sub)}
+            if args[0]=="backup" {return backup_main(sub)}
+        }
+        std.sys.Stdio.eprintln("Usage: vultimail-tools import|backup ...")
+        2
+    }
+}

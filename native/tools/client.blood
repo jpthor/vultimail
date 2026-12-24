@@ -1,0 +1,115 @@
+namespace vmtools
+
+extern service ToolIPC {
+    fn start() -> i32 = "vm_tool_open";
+    fn stop() -> i32 = "vm_tool_close";
+    fn send(data:[u8]) -> i32 = "vm_tool_write";
+    fn recv(mut out:[u8]) -> u64 = "vm_tool_read";
+    fn wait(seconds:u64) -> i32 = "vm_tool_pause";
+    fn uid(name:[u8],mut out:[u8]) -> i32 = "vm_tool_uid";
+}
+
+struct Client {
+    sequence:u64=0, tools:Vec<str>=[], capabilities:str="", diagnostic:str="", active:bool=true,
+}
+
+fn text_value(node:std.json.DocNode,key:str) -> str {
+    let .Some(v)=node.get(key) else {return ""}
+    v.as_str() ?? ""
+}
+
+priv fn rpc(mut c:Client,method:str,params:str) -> Option<str> needs {ToolIPC} {
+    if !c.active {return .None}
+    c.active=false
+    c.sequence+=1
+    let id=c.sequence
+    let req="{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"$method\",\"params\":$params}\n"
+    if req.len()>4194304 || ToolIPC.send(std.bytes.of_str(req))!=1 {return .None}
+    let data=std.bytes.Bytes.new()
+    let used=0u64
+    while used<33554432 {
+        data.resize(used+65536,0)
+        let n=ToolIPC.recv(mut data.slice_mut(used,data.len()))
+        if n==0 || n>65536 {return .None}
+        used+=n
+        let end=std.bytes.find_byte(data,used-n,used,'\n')
+        if end==used {continue}
+        if end+1!=used {return .None}
+        let raw=data.to_str_range(0,end) ?? return .None
+        let doc=ipc_object(raw)
+        if doc.is_empty() {return .None}
+        let root=doc.root()
+        let .Some(seq)=root.get("id") else {return .None}
+        let .Some(result)=root.get("result") else {return .None}
+        if !result.is_object() || (seq.as_u64() ?? 0)!=id || text_value(root,"jsonrpc")!="2.0" || root.get("error").is_some() {return .None}
+        c.active=true
+        return .Some(move raw)
+    }
+    .None
+}
+
+fn disconnect(mut c:Client) needs {ToolIPC} {
+    c.active=false
+    let _=ToolIPC.stop()
+}
+
+fn connect() -> Option<Client> needs {ToolIPC,std.os.Libc} {
+    if ToolIPC.start()!=1 {return .None}
+    let c=Client {}
+    if !handshake(mut c) {disconnect(mut c);return .None}
+    .Some(move c)
+}
+
+priv fn handshake(mut c:Client) -> bool needs {ToolIPC,std.os.Libc} {
+    let .Some(hello)=rpc(mut c,"initialize",r#"{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"vultimail-tools","version":"1.0"}}"#) else {return false}
+    let hello_doc=ipc_object(hello)
+    let .Some(result)=hello_doc.root().get("result") else {return false}
+    if text_value(result,"protocolVersion")!="2025-06-18" || ToolIPC.send(std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n"))!=1 {return false}
+    let .Some(discovery)=rpc(mut c,"tools/list","{}") else {return false}
+    let tool_doc=ipc_object(discovery)
+    let .Some(list)=tool_doc.root().get("result") else {return false}
+    let .Some(rows)=list.get("tools") else {return false}
+    if !rows.is_array() || rows.len()>512 {return false}
+    let iter=rows.elems()
+    while iter.next(rows) is .Some(node) {
+        let name=text_value(node,"name")
+        if name=="" || c.tools.contains(name) {return false}
+        c.tools.push(move name)
+    }
+    let .Some(info)=call(mut c,"capabilities",r#"{"check_services":true}"#) else {return false}
+    let caps=ipc_object(info)
+    if text_value(caps.root(),"backend")!="protonlite" {return false}
+    c.capabilities=move info
+    true
+}
+
+fn available(c:Client,service:str) -> bool {
+    let info=std.json.Doc.parse(c.capabilities) ?? return false
+    let .Some(status)=info.root().get("status") else {return false}
+    text_value(status,service)=="connected"
+}
+
+fn call(mut c:Client,name:str,args:str) -> Option<str> needs {ToolIPC,std.os.Libc} {
+    c.diagnostic=""
+    if !c.tools.contains(name) {return .None}
+    let doc=std.json.Doc.parse(args) ?? return .None
+    if !doc.root().is_object() {return .None}
+    let params="{\"name\":${std.json.encode(name)},\"arguments\":${doc.root().encode()}}"
+    let .Some(answer)=rpc(mut c,"tools/call",params) else {return .None}
+    let resp=ipc_object(answer)
+    let .Some(result)=resp.root().get("result") else {return .None}
+    let .Some(error)=result.get("isError") else {return .None}
+    if error.as_bool() ?? true {
+        if result.get("content") is .Some(items) && items.at(0) is .Some(first) {
+            c.diagnostic=text_value(first,"text")
+        }
+        return .None
+    }
+    let .Some(data)=result.get("structuredContent") else {return .None}
+    if !data.is_object() {return .None}
+    .Some(data.encode())
+}
+
+fn ipc_object(raw:str) -> std.json.Doc {
+    std.json.Doc.parse_with(raw,std.json.ParseOptions {surrogates:.Reject}) ?? std.json.Doc.new()
+}

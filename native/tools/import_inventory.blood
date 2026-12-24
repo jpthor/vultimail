@@ -1,0 +1,134 @@
+namespace vmtools
+
+struct Card { path:str="", body:str, uid:str }
+
+fn card_uid(body:str) -> str {
+    let uid=""
+    let lines=body.replace("\r\n","\n").replace("\n ","").replace("\n\t","").trim().split("\n")
+    if lines.len()<5 || lines[0]!="BEGIN:VCARD" || lines[lines.len()-1]!="END:VCARD" {return ""}
+    for i in 1..lines.len()-1 {
+        let pair=std.text.splitn(lines[i],":",2)
+        if pair.len()!=2 {return ""}
+        let key=std.text.upper(pair[0].split(";")[0])
+        if key=="BEGIN" || key=="END" {return ""}
+        if key=="UID" {
+            if uid!="" || pair[0]!="UID" || pair[1].trim()=="" || pair[1].len()>512 {return ""}
+            uid=pair[1].clone()
+        }
+    }
+    uid
+}
+
+fn throttle_seconds(text:str) -> Option<u64> {
+    let prefix="Contact read throttled (retry after "
+    if !text.starts_with(prefix) || !text.ends_with("s).") || text.len()<=prefix.len()+3 {return .None}
+    let seconds=std.num.parse_u64(text[prefix.len()..text.len()-3]) ?? return .None
+    if seconds>300 || text!="${prefix}${seconds}s)." {return .None}
+    .Some(seconds)
+}
+
+// Retry only the throttled page. The owner and worker remain free during sleep.
+fn read_contacts(mut c:Client,op:str,args:str) -> Option<str> needs {ToolIPC,std.os.Libc} {
+    let delay=2u64
+    for attempt in 0..6 {
+        if call(mut c,op,args) is .Some(reply) {return .Some(move reply)}
+        let .Some(wait)=throttle_seconds(c.diagnostic) else {return .None}
+        if attempt==5 {return .None}
+        let _=ToolIPC.wait(std.num.max(wait,delay))
+        delay*=2
+    }
+    .None
+}
+
+struct ContactIndex {ids:Vec<str>,revisions:Map<str,str>,seen:Set<str>}
+
+fn contact_index(mut c:Client) -> Option<ContactIndex> needs {ToolIPC,std.os.Libc} {
+    if !available(c,"contacts") || !c.tools.contains("list_contact_records") || !c.tools.contains("read_contact") {return .None}
+    let ids:Vec<str>=[]
+    let revisions=Map.new<str,str>()
+    let seen=Set.new<str>()
+    let total=0u64
+    for page in 0..200 {
+        let .Some(raw)=read_contacts(mut c,"list_contact_records","{\"page\":$page}") else {return .None}
+        let doc=ipc_object(raw)
+        let .Some(items)=doc.root().get("items") else {return .None}
+        let .Some(count)=doc.root().get("total") else {return .None}
+        let .Some(more)=doc.root().get("more") else {return .None}
+        let n=count.as_u64() ?? return .None
+        if n>100000 || (page>0 && n!=total) || !items.is_array() || n<ids.len() ||
+            items.len()!=std.num.min(500,n-ids.len()) {return .None}
+        total=n
+        let it=items.elems()
+        while it.next(items) is .Some(row) {
+            let id=text_value(row,"contact_id")
+            if id=="" || !seen.insert(id.clone()) {return .None}
+            revisions.insert(id.clone(),text_value(row,"revision"))
+            ids.push(move id)
+        }
+        if (more.as_bool() ?? return .None)!=(ids.len()<total) {return .None}
+        if ids.len()==total {break}
+    }
+    if ids.len()!=total {return .None}
+    .Some(ContactIndex {ids:move ids,revisions:move revisions,seen:move seen})
+}
+
+fn contacts(mut c:Client) -> Option<Vec<Card>> needs {ToolIPC,std.os.Libc} {
+    let .Some(index)=contact_index(mut c) else {return .None}
+    read_inventory(mut c,index)
+}
+
+fn verified_contacts(mut c:Client) -> Option<Vec<Card>> needs {ToolIPC,std.os.Libc} {
+    let .Some(index)=contact_index(mut c) else {return .None}
+    let .Some(cards)=read_inventory(mut c,index) else {return .None}
+    let .Some(after)=contact_index(mut c) else {return .None}
+    if after.ids.len()!=index.ids.len() {return .None}
+    for id in index.ids {
+        if !after.seen.contains(id) || (after.revisions.get(id) ?? "")!=(index.revisions.get(id) ?? "") {return .None}
+    }
+    .Some(move cards)
+}
+
+fn read_inventory(mut c:Client,index:ContactIndex) -> Option<Vec<Card>> needs {ToolIPC,std.os.Libc} {
+    let total=index.ids.len()
+    let by_id=Map.new<str,str>()
+    let bytes=0u64
+    for page in 0..(total+49)/50 {
+        let .Some(raw)=read_contacts(mut c,"list_contact_records","{\"page\":$page,\"export\":true}") else {return .None}
+        let doc=ipc_object(raw)
+        let .Some(items)=doc.root().get("items") else {return .None}
+        if !items.is_array() || items.len()>50 {return .None}
+        let it=items.elems()
+        while it.next(items) is .Some(row) {
+            let id=text_value(row,"contact_id")
+            let body=text_value(row,"content")
+            if !index.seen.contains(id) || body=="" || (by_id.get(id) ?? body)!=body {return .None}
+            if by_id.lookup(id).is_none() {bytes+=body.len()}
+            if bytes>67108864 {return .None}
+            by_id.insert(move id,move body)
+        }
+        if items.len()<50 {break}
+    }
+    let cards:Vec<Card>=[]
+    let uids=Set.new<str>()
+    for id in index.ids {
+        let body=by_id.get(id) ?? ""
+        if body=="" {
+            let .Some(raw)=read_contacts(mut c,"read_contact","{\"path\":${std.json.encode(id)}}") else {return .None}
+            let doc=ipc_object(raw)
+            if text_value(doc.root(),"path")!=id {return .None}
+            body=text_value(doc.root(),"content")
+            bytes+=body.len()
+            if bytes>67108864 {return .None}
+        }
+        let uid=card_uid(body)
+        if uid=="" || !uids.insert(uid.clone()) {return .None}
+        cards.push(Card {path:id.clone(),body:move body,uid:move uid})
+    }
+    .Some(move cards)
+}
+
+test "only bounded read throttles are retryable" {
+    assert throttle_seconds("Contact read throttled (retry after 16s).")==.Some(16)
+    assert throttle_seconds("Contact read throttled (retry after 301s).").is_none()
+    assert throttle_seconds("Contact read throttled (retry after 16s). extra").is_none()
+}
