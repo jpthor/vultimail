@@ -121,7 +121,7 @@ fn submit_event(conn: Connection, cfg: Config, snapshot: Store, req: Request,
         if req.content_type != "" && req.content_type != "text/calendar" {
             return error_reply("415 Unsupported Media Type")
         }
-        let .Some(event) = configured_resource(body,false,true) else { return error_reply("400 Bad Request") }
+        let .Some(event) = configured_event(body,false) else { return error_reply("400 Bad Request") }
         if (!creating && uid != event.uid) || !valid_reservation("/vulti/${cfg.selected}/",digest(event.uid),req.path) ||
            event.window.all_day || event.window.end == "" ||
            !event_visible(event.window,cfg.start,cfg.end) { return error_reply("409 Conflict") }
@@ -149,6 +149,10 @@ fn submit_event(conn: Connection, cfg: Config, snapshot: Store, req: Request,
 }
 
 fn event_visible(event: Window, start: str, end: str) -> bool {
+    if event.zone is .Some(zone) && event.months==0 && event.step==0 {
+        let .Some((lo,hi))=resolved_range(zone,event.start,event.end) else {return false}
+        return utc_text(lo)>=start && utc_text(hi)<=end
+    }
     if event.months==0 && event.step==0 { return event.start>=start && event.end<=end }
     overlaps(Window { start:start.clone(), end:end.clone() },event)
 }

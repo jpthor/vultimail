@@ -21,6 +21,9 @@ fn seconds(stamp: str) -> Option<i64> {
 }
 
 struct Window {
+    // For a TZID, start/end are local civil coordinates with a synthetic Z
+    // used only for date arithmetic. Resolve each occurrence separately.
+    zone: Option<ZoneRules> = .None,
     start: str = "",
     end: str = "",
     step: i64 = 0,
@@ -37,7 +40,7 @@ fn overlaps(range: Window, event: Window) -> bool {
     for child in event.replacements {
         if (range.end=="" || child.start<range.end) && (range.start=="" || child.end>range.start) {return true}
     }
-    if event.step > 0 || event.months > 0 || event.all_day { return periodic(range,event) }
+    if event.step > 0 || event.months > 0 || event.all_day || event.zone.is_some() { return periodic(range,event) }
     if range.end != "" && event.start >= range.end { return false }
     if range.start == "" { return true }
     if event.end == "" { return event.start >= range.start }
@@ -96,7 +99,7 @@ fn recurrence(mut event: Window, rule: str, date_only: bool) -> bool {
             }
             "UNTIL" => {
                 let bound = event_stamp(value,date_only)
-                if bound.is_empty() || bound < event.start { return false }
+                if bound.is_empty() || (event.zone.is_none() && bound < event.start) { return false }
                 event.until = seconds(bound) ?? return false
             }
             _ => return false,
@@ -127,12 +130,23 @@ priv fn periodic(range: Window, event: Window) -> bool {
     let first = seconds(event.start) ?? return false
     let finish = if event.end != "" { seconds(event.end) ?? return false }
         else if event.all_day { first + 86400 } else { first + 1 }
-    let lo = if range.start == "" { first } else { seconds(range.start) ?? return false }
+    let lo = if range.start == "" { first-86400 } else { seconds(range.start) ?? return false }
     let hi = if range.end == "" { std.i64.MAX } else { seconds(range.end) ?? return false }
     series_between(event,first,finish,lo,hi)
 }
 
+priv fn occurs(event:Window, start:i64, end:i64, lo:i64, hi:i64) -> bool {
+    let a=start
+    let b=end
+    if event.zone is .Some(zone) {
+        a=zone_instant(zone,start) ?? return false
+        b=zone_instant(zone,end) ?? return false
+    }
+    a<=event.until && a<hi && b>lo && b>a && !event.except.contains(start)
+}
+
 fn series_between(event: Window, first: i64, finish: i64, lo: i64, hi: i64) -> bool {
+    let margin=if event.zone.is_some() {86400i64} else {0i64}
     if event.months > 0 {
         // An invalid day (31 February or a non-leap 29 February) must
         // neither clamp to month end nor consume an occurrence count.
@@ -145,24 +159,24 @@ fn series_between(event: Window, first: i64, finish: i64, lo: i64, hi: i64) -> b
             if date.year > 2262 { return false }
             if date.day != anchor.day { continue }
             let delta = (std.time.days_from_civil(date)-base)*86400
-            if (event.count>0 && ordinal>=event.count) || first+delta>=hi || first+delta>event.until { return false }
-            if finish+delta>lo && !event.except.contains(first+delta) { return true }
+            if (event.count>0 && ordinal>=event.count) || first+delta-margin>=hi || first+delta-margin>event.until { return false }
+            if occurs(event,first+delta,finish+delta,lo,hi) { return true }
             ordinal += 1
         }
         return false
     }
-    if event.step == 0 { return first < hi && finish > lo }
-    let cycle = if finish > lo { 0i64 } else { (lo - finish) / event.step }
+    if event.step == 0 { return occurs(event,first,finish,lo,hi) }
+    let cycle = if finish+margin > lo { 0i64 } else { (lo - finish - margin) / event.step }
     let size = event.offsets.len()
     // At most one partial cycle, one check per excluded occurrence and
     // one final candidate. No expansion from an arbitrarily old date.
-    for _ in 0..(event.except.len() + 2) {
+    for _ in 0..(event.except.len() + 5) {
         for i in 0..size {
             if event.count > 0 && cycle.to_u64()*size+i >= event.count { return false }
             let delta = cycle * event.step + event.offsets[i]
             let instant = first + delta
-            if instant >= hi || instant > event.until { return false }
-            if finish+delta > lo && !event.except.contains(instant) { return true }
+            if instant-margin >= hi || instant-margin > event.until { return false }
+            if occurs(event,instant,finish+delta,lo,hi) { return true }
         }
         cycle += 1
     }

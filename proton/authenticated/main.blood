@@ -94,7 +94,7 @@ priv fn account_client(fd: std.os.Fd, uid: u32, mut state: Account) -> bool
     }
 }
 
-fn account_frame(raw: [u8], mut a: Account, worker: bool) -> str needs { std.sys.Clock, Vault, ProtonCurl, std.sys.Random } {
+fn account_frame(raw: [u8], mut a: Account, worker: bool) -> str needs { std.os.Libc, std.sys.Clock, Vault, ProtonCurl, std.sys.Random } {
     let doc = std.json.Doc.parse_bytes_with(raw, std.json.ParseOptions { surrogates: .Reject }) ?? std.json.Doc.new()
     if doc.is_empty() { return "null" }
     let env = doc.root()
@@ -114,7 +114,7 @@ fn account_frame(raw: [u8], mut a: Account, worker: bool) -> str needs { std.sys
     result
 }
 
-fn selected_request(mut a: Account,op:str,args:std.json.DocNode,worker:bool) -> str needs { std.sys.Clock, Vault, ProtonCurl, std.sys.Random } {
+fn selected_request(mut a: Account,op:str,args:std.json.DocNode,worker:bool) -> str needs { std.os.Libc, std.sys.Clock, Vault, ProtonCurl, std.sys.Random } {
     let policy = Access { mail: a.mail, content: a.content, organize: a.organize, calendar: !worker && !a.calendar.is_empty(), contacts: !worker && a.contact_access,
         bound: !a.failed && !a.users.is_empty() && !a.addresses.is_empty() }
     if args.is_object() && policy.bound {

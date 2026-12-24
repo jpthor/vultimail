@@ -12,6 +12,28 @@ fn resource(body: str, card: bool) -> Option<Metadata> {
     configured_resource(body,card,false)
 }
 
+// Keep the original wire bytes in the store. The projection below is used
+// only for the collection window and REPORT queries, never for submission.
+fn configured_event(body:str,reading:bool) -> Option<Metadata> needs {std.os.Libc} {
+    if body.len()>65536 {return .None}
+    for c in body.chars() {
+        if (c<32 && c!=9 && c!=10 && c!=13) || c==65534 || c==65535 {return .None}
+    }
+    let text=body.clone()
+    if reading && body.contains("ATTENDEE") {
+        text=""
+        for line in body.replace("\r\n","\n").replace("\n ","").replace("\n\t","").split("\n") {
+            if line.starts_with("ATTENDEE;") || line.starts_with("ATTENDEE:") {continue}
+            text.push("$line\r\n")
+        }
+    }
+    if !civil_time(text) {return configured_resource(text,false,true)}
+    let civil=local_times(text) ?? return .None
+    let meta=configured_resource(civil.normalized,false,true) ?? return .None
+    meta.window.zone=.Some(civil.zone.clone())
+    .Some(move meta)
+}
+
 fn configured_resource(body: str, card: bool, own_event: bool) -> Option<Metadata> {
     if card || !body.contains("RECURRENCE-ID") { return one_resource(body,card,own_event) }
     let pieces=split_calendar(body) ?? return .None
@@ -129,4 +151,19 @@ priv fn one_resource(body:str,card:bool,own_event:bool) -> Option<Metadata> {
         result.window.except.push(at)
     }
     .Some(move result)
+}
+
+test "local recurring windows follow the New York spring clock change" {
+    provide {std.os.Libc} {
+        let event="BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:x\r\nDTSTART;TZID=America/New_York:20240309T100000\r\nDTEND;TZID=America/New_York:20240309T110000\r\nRRULE:FREQ=DAILY;COUNT=2\r\nSUMMARY:Private\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        let .Some(meta)=configured_event(event,false) else {assert false;return}
+        assert overlaps(Window {start:"20240309T150000Z",end:"20240309T160000Z"},meta.window)
+        assert overlaps(Window {start:"20240310T140000Z",end:"20240310T150000Z"},meta.window)
+        assert !overlaps(Window {start:"20240310T150000Z",end:"20240310T160000Z"},meta.window)
+        assert !overlaps(Window {start:"20240311T140000Z",end:"20240311T150000Z"},meta.window)
+        assert configured_event(event.replace("DTEND;TZID=America/New_York","DTEND;TZID=Europe/Paris"),false).is_none()
+        let meeting=event.replace("SUMMARY:","ATTENDEE:mailto:user@example.invalid\r\nSUMMARY:")
+        assert configured_event(meeting,true).is_some()
+        assert configured_event(meeting,false).is_none()
+    }
 }

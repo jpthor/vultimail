@@ -39,6 +39,7 @@ done
 cp input.c response.h ../blood/package.lock https*.blood ../authenticated/*.blood "$stage/"
 # Share the pure UTC recurrence parser and interval arithmetic with DAV.
 sed "1s/namespace davpilot/namespace proton/" ../../dav-blood/calendar.blood > "$stage/calendar.blood"
+sed "1s/namespace davpilot/namespace proton/" ../../dav-blood/timezone.blood > "$stage/timezone.blood"
 sources='"https.c", "input.c"'
 shopt -s nullglob
 for file in ../authenticated/*.c; do

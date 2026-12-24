@@ -32,6 +32,17 @@ func TestCalendarInvitations(t *testing.T) {
 	submit := func(op string, fields record) record {
 		return call("calendar_invitation", record{"action": op, "fields": fields})
 	}
+	local := record{"calendar": "default", "sender": sender, "attendees": []string{guest}, "title": "Early meeting", "timezone": "America/New_York", "start": "20240310T023000", "end": "20240310T040000"}
+	if submit("create_event", local) != nil {
+		t.Fatal("nonexistent local time accepted")
+	}
+	local["start"] = "20240310T033000"
+	local["rrule"] = "FREQ=WEEKLY;BYDAY=SU;COUNT=2"
+	previewLocal := submit("create_event", local)
+	view, ok := previewLocal["preview"].(record)
+	if !ok || view["timezone"] != "America/New_York" || view["start"] != "20240310T073000Z" || view["end"] != "20240310T080000Z" {
+		t.Fatalf("invalid local preview %+v", view)
+	}
 	capture := filepath.Join(dir, "event_sync.request")
 	clean := func() {
 		t.Helper()

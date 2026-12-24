@@ -1,6 +1,6 @@
 namespace proton
 
-fn event_ops(mut a:Account,op:str,args:std.json.DocNode) -> str needs {std.sys.Clock,Vault,ProtonCurl,std.sys.Random} {
+fn event_ops(mut a:Account,op:str,args:std.json.DocNode) -> str needs {std.os.Libc,std.sys.Clock,Vault,ProtonCurl,std.sys.Random} {
     if !a.worker_calendar || a.calendar=="" {return "null"}
     if op=="check_availability" && a.worker_rsvp {return busy_report(mut a,args)}
     if !a.worker_event_edit && !(op=="create_event" && a.worker_event_create) {return "null"}

@@ -18,15 +18,19 @@ fn typed_create(fields: std.json.DocNode, uid: str) -> Option<str> needs { std.s
     let it = fields.fields()
     while it.next(fields) is .Some(field) { if !field.value.is_str() { return .None } }
     let zone = provider_string(fields,"timezone")
-    if zone!="" && zone!="UTC" { return .None }
     let start = provider_string(fields,"start")
     let finish = provider_string(fields,"end")
-    if !utc_stamp(start) || !utc_stamp(finish) || finish<=start { return .None }
+    let suffix=""
+    if zone!="" && !(zone=="UTC" && utc_stamp(start)) {
+        if !zone_name(zone) || !utc_stamp("${start}Z") || !utc_stamp("${finish}Z") {return .None}
+        suffix=";TZID=$zone"
+    } else if !utc_stamp(start) || !utc_stamp(finish) {return .None}
+    if finish<=start {return .None}
     let rule = provider_string(fields,"rrule")
-    let body = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:$uid\r\nDTSTAMP:${event_clock()}\r\nDTSTART:$start\r\nDTEND:$finish\r\n"
+    let body = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:$uid\r\nDTSTAMP:${event_clock()}\r\n${sdk_fold("DTSTART$suffix:$start")}\r\n${sdk_fold("DTEND$suffix:$finish")}\r\n"
     if rule!="" {
-        let window = Window { start:start.clone(),end:finish.clone() }
-        if !recurrence(mut window,rule,false) { return .None }
+        // master_parts validates the rule with the original local weekday.
+        if rule.contains("\r") || rule.contains("\n") || rule.len()>1024 {return .None}
         body.push(sdk_fold("RRULE:$rule"))
         body.push("\r\n")
     }
@@ -67,7 +71,7 @@ fn typed_edit(fields: std.json.DocNode, previous: str) -> Option<str> needs { st
     let flat = previous.replace("\r\n ","").replace("\r\n\t","")
     for line in flat.split("\r\n") {
         if line=="" { continue }
-        let key = line.split(":")[0]
+        let key = line.split(":")[0].split(";")[0]
         if key=="RRULE" && replacements.lookup("DTSTART").is_some() { return .None }
         if replacements.lookup(key).is_some() { continue }
         if line=="END:VEVENT" {

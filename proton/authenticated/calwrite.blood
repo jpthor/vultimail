@@ -5,6 +5,7 @@ priv const CAL_STALE: str = r#"{"error":"conflict"}"#
 priv const CAL_LOST: str = r#"{"error":"unavailable"}"#
 
 struct CalParts {
+    timezone:str = "UTC",
     timing: str,
     details: str,
     sequence: u64,
@@ -15,6 +16,24 @@ struct CalParts {
 
 priv fn cal_parts(text: str, uid: str, address: str, previous: bool, sequence: u64) -> Option<CalParts> {
     cal_component(text,uid,address,previous,sequence,"")
+}
+
+// Validate recurrence against the civil date (including its weekday), then
+// expose real UTC instants for previews, cancellations and owner handles.
+fn master_parts(text:str,uid:str,address:str,previous:bool,sequence:u64) -> Option<CalParts> needs {std.os.Libc} {
+    if !civil_time(text) {return cal_parts(text,uid,address,previous,sequence)}
+    let civil=local_times(text) ?? return .None
+    let parts=cal_parts(civil.normalized,uid,address,previous,sequence) ?? return .None
+    let at=seconds(civil.utc_start) ?? return .None
+    if parts.window.until<at {return .None}
+    let start=sdk_fold("DTSTART;TZID=${civil.zone.name}:${civil.start[0..15]}")
+    let finish=sdk_fold("DTEND;TZID=${civil.zone.name}:${civil.finish[0..15]}")
+    parts.timing=parts.timing.replace("\r\nDTSTART:${civil.start}\r\n","\r\n$start\r\n")
+        .replace("\r\nDTEND:${civil.finish}\r\n","\r\n$finish\r\n")
+    parts.window.start=civil.utc_start.clone()
+    parts.window.end=civil.utc_end.clone()
+    parts.timezone=civil.zone.name.clone()
+    .Some(move parts)
 }
 
 fn cal_component(text:str,uid:str,address:str,previous:bool,sequence:u64,at:str) -> Option<CalParts> {
@@ -206,11 +225,11 @@ priv fn accepted_id(row:std.json.DocNode,id:str) -> Option<str> {
     if id=="" {.None} else {.Some(id.clone())}
 }
 
-fn calwrite(mut a: Account, args: std.json.DocNode) -> str needs { Vault, ProtonCurl, std.sys.Random } {
+fn calwrite(mut a: Account, args: std.json.DocNode) -> str needs {std.os.Libc, Vault, ProtonCurl, std.sys.Random } {
     calendar_commit(mut a,args,false,.None)
 }
 
-fn calendar_commit(mut a: Account, args: std.json.DocNode, worker: bool, invitation:Option<InvitePlan>) -> str needs { Vault, ProtonCurl, std.sys.Random } {
+fn calendar_commit(mut a: Account, args: std.json.DocNode, worker: bool, invitation:Option<InvitePlan>) -> str needs {std.os.Libc, Vault, ProtonCurl, std.sys.Random } {
     if args.len()!=6 || !owner_fields(args,["account_identity","calendar_identity","uid","path","expected","content"]) ||
        !std.crypto.ct_eq(binding(a,false),provider_string(args,"account_identity")) ||
        !std.crypto.ct_eq(binding(a,true),provider_string(args,"calendar_identity")) { return CAL_INVALID }
@@ -267,7 +286,8 @@ fn calendar_commit(mut a: Account, args: std.json.DocNode, worker: bool, invitat
             if !snapshot.children.is_empty() {return CAL_INVALID}
             body=without_guests(body,plan,true) ?? return CAL_INVALID
         }
-        let .Some(old) = cal_parts(body,uid,a.address,true,0) else { return CAL_INVALID }
+        let .Some(old) = master_parts(body,uid,a.address,true,0) else { return CAL_INVALID }
+        if old.timezone!="UTC" && !snapshot.children.is_empty() {return CAL_INVALID}
         if !series_matches(event,old) { return CAL_INVALID }
         recurring = old.rule!=""
         let .Some(cards) = event.get("SharedEvents") else { return CAL_INVALID }
@@ -287,7 +307,8 @@ fn calendar_commit(mut a: Account, args: std.json.DocNode, worker: bool, invitat
     if !deleting {
         entries=split_calendar(content) ?? return CAL_INVALID
         if entries.is_empty() {return CAL_INVALID}
-        let .Some(parts) = cal_parts(entries[0],uid,a.address,false,sequence) else { return CAL_INVALID }
+        let .Some(parts) = master_parts(entries[0],uid,a.address,false,sequence) else { return CAL_INVALID }
+        if parts.timezone!="UTC" && (entries.len()>1 || !snapshot.children.is_empty()) {return CAL_INVALID}
         master=parts.window.clone()
         if recurring && parts.rule=="" { return CAL_INVALID }
         fields = ",\"Clear\":${quoted(parts.timing)},\"Private\":${quoted(parts.details)}"
@@ -419,7 +440,7 @@ fn submitted_uid(ics: str) -> str {
     uid
 }
 
-fn calendar_mcp(mut a: Account, args: std.json.DocNode) -> str needs { std.sys.Clock, Vault, ProtonCurl, std.sys.Random } {
+fn calendar_mcp(mut a: Account, args: std.json.DocNode) -> str needs {std.os.Libc, std.sys.Clock, Vault, ProtonCurl, std.sys.Random } {
     if !a.worker_calendar || a.calendar=="" ||
        !owner_fields(args,["action","identity","fields"]) ||
        !std.crypto.ct_eq(binding(a,true),provider_string(args,"identity")) { return "null" }

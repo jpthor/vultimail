@@ -132,7 +132,7 @@ priv fn cancel_ics(p:InvitePlan,old:CalParts,seq:u64,stamp:str) -> str {
 }
 
 priv fn prepare_invitation(mut a:Account,mut p:InvitePlan,fields:std.json.DocNode)
-        -> bool needs {std.sys.Clock,Vault,ProtonCurl,std.sys.Random} {
+        -> bool needs {std.os.Libc,std.sys.Clock,Vault,ProtonCurl,std.sys.Random} {
     if p.sender!=a.address || !a.senders.contains(p.sender) || !a.worker_calendar || !a.mail ||
         !a.grants.contains("send") || a.calendar=="" || a.failed || signing_identity(a,p.sender).is_none() {return false}
     let op=p.action
@@ -161,6 +161,7 @@ priv fn prepare_invitation(mut a:Account,mut p:InvitePlan,fields:std.json.DocNod
     let seq=0u64
     let cancellation=""
     let oldrule=""
+    let oldzone=""
     let lo=""
     let hi=""
     if p.path=="" {
@@ -177,9 +178,10 @@ priv fn prepare_invitation(mut a:Account,mut p:InvitePlan,fields:std.json.DocNod
         let uid=submitted_uid(existing)
         if op=="save_event" && uid!=p.uid {return false}
         p.uid=uid.clone()
-        let old=cal_component(existing,uid,p.sender,true,0,"") ?? return false
+        let old=master_parts(existing,uid,p.sender,true,0) ?? return false
         seq=old.sequence+1
         oldrule=old.rule.clone()
+        oldzone=old.timezone.clone()
         lo=old.window.start.clone()
         hi=old.window.end.clone()
         if !p.removed.is_empty() {
@@ -197,14 +199,14 @@ priv fn prepare_invitation(mut a:Account,mut p:InvitePlan,fields:std.json.DocNod
         }
     }
     if !checked_uid(p.uid) {return false}
-    let parts=cal_component(p.content,p.uid,p.sender,false,seq,"") ?? return false
-    if p.path!="" && (parts.rule!=oldrule || (oldrule!="" && (parts.window.start!=lo || parts.window.end!=hi))) {return false}
+    let parts=master_parts(p.content,p.uid,p.sender,false,seq) ?? return false
+    if p.path!="" && (parts.rule!=oldrule || (oldrule!="" && (parts.timezone!=oldzone || parts.window.start!=lo || parts.window.end!=hi))) {return false}
     let loc=invite_value(parts.details,"LOCATION")
     let description=invite_value(parts.details,"DESCRIPTION")
     p.title=invite_value(parts.details,"SUMMARY")
     if p.title=="" || p.title.len()>388 || p.title!=clean_text(p.title,388) || loc.len()>400 || description.len()>4000 {return false}
     let scope=if parts.rule=="" {"\"scope\":\"single_event\""} else {
-        "\"scope\":\"entire_series\",\"rrule\":${quoted(parts.rule)},\"timezone\":\"UTC\""
+        "\"scope\":\"entire_series\",\"rrule\":${quoted(parts.rule)},\"timezone\":${quoted(parts.timezone)}"
     }
     let recipients=if deleting {p.removed.clone()} else {p.attending.clone()}
     p.preview="{\"action\":${quoted(op)},\"calendar\":${quoted(a.calendar_alias)},\"sender\":${quoted(p.sender)},\"attendees\":${std.json.encode(recipients)},\"uid\":${quoted(p.uid)},\"title\":${quoted(p.title)},\"location\":${quoted(loc)},\"description\":${quoted(description)},\"start\":\"${parts.window.start}\",\"end\":\"${parts.window.end}\",$scope$cancellation}"
@@ -264,7 +266,7 @@ priv fn invitation_message(mut a:Account,p:InvitePlan,cancel:bool) -> bool needs
     !reply.is_empty() && provider_bool(reply.root(),"sent")
 }
 
-fn calendar_invitation(mut a:Account,args:std.json.DocNode) -> str needs {std.sys.Clock,Vault,ProtonCurl,std.sys.Random} {
+fn calendar_invitation(mut a:Account,args:std.json.DocNode) -> str needs {std.os.Libc,std.sys.Clock,Vault,ProtonCurl,std.sys.Random} {
     if !owner_fields(args,["action","fields"]) {return "null"}
     let fields=args.get("fields") ?? return "null"
     if !fields.is_object() {return "null"}

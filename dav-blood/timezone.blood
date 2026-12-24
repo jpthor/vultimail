@@ -1,0 +1,193 @@
+namespace davpilot
+
+struct ZoneRules {
+    name:str,
+    instants:Vec<i64> = [],
+    shifts:Vec<i64> = [],
+    offsets:Vec<i64> = [],
+    limited:bool = false,
+}
+
+fn zone_name(value:str) -> bool {
+    if value=="" || value.len()>96 || value.starts_with("/") || value.ends_with("/") ||
+        value.contains("//") || value.starts_with("right/") || value.starts_with("posix/") {return false}
+    for b in std.bytes.of_str(value) {
+        if !std.text.is_ascii_alnum(b) && b!='-' && b!='_' && b!='+' && b!='/' {return false}
+    }
+    true
+}
+
+priv fn tz_word(raw:[u8],pos:u64) -> u64 {
+    let n=0u64
+    for i in pos..pos+4 {n=n*256+raw[i].to_u64()}
+    n
+}
+
+priv fn zone_bytes(name:str) -> std.bytes.Bytes needs {std.os.Libc} fails {std.os.Errno} {
+    let data=std.bytes.Bytes.new()
+    let fd=std.os.open("/usr/share/zoneinfo/$name",std.os.O_RDONLY | std.os.O_CLOEXEC,0)?
+    defer std.os.close(move fd)?
+    while data.len()<65536 {
+        if data.read_from_fd_upto(fd,65536-data.len())?==0 {break}
+    }
+    move data
+}
+
+fn zone_rules(name:str) -> Option<ZoneRules> needs {std.os.Libc} {
+    if !zone_name(name) {return .None}
+    if name=="UTC" {return .Some(ZoneRules {name:"UTC",shifts:[0],offsets:[0]})}
+    let data=zone_bytes(name) ?? return .None
+    decode_zone(name,data.view_of())
+}
+
+// Read the 64-bit block when available, including slim TZif distributions.
+// Offsets outside the supported interval never silently become UTC.
+priv fn decode_zone(name:str,raw:[u8]) -> Option<ZoneRules> {
+    if raw.len()<44 || raw.len()>=65536 || tz_word(raw,0)!=0x545a6966 {return .None}
+    let base=0u64
+    let width=4u64
+    if raw[4]=='2' || raw[4]=='3' || raw[4]=='4' {
+        base=44+tz_word(raw,20)+tz_word(raw,24)+tz_word(raw,28)*8+
+            tz_word(raw,32)*5+tz_word(raw,36)*6+tz_word(raw,40)
+        if base+44>raw.len() || tz_word(raw,base)!=0x545a6966 {return .None}
+        width=8
+    } else if raw[4]!=0 {return .None}
+    let n=tz_word(raw,base+32)
+    let count=tz_word(raw,base+36)
+    let times=base+44
+    let index=times+width*n
+    let info=index+n
+    let tail=info+6*count+tz_word(raw,base+40)+tz_word(raw,base+24)+tz_word(raw,base+20)
+    if tz_word(raw,base+28)!=0 || n>4096 || count==0 || count>256 || tail>raw.len() {return .None}
+    let table:Vec<i64> = []
+    let zone=ZoneRules {name:name.clone()}
+    for i in 0..count {
+        let shift=tz_word(raw,info+6*i).to_i64()
+        if shift>=2147483648 {shift-=4294967296}
+        if shift < -86400 || shift>86400 {return .None}
+        table.push(shift)
+    }
+    zone.shifts.push(table[0])
+    for i in 0..n {
+        let pos=times+i*width
+        let id=raw[index+i].to_u64()
+        if id>=count {return .None}
+        if raw[pos]>=128 {zone.shifts[0]=table[id]; continue}
+        let seconds=tz_word(raw,pos+width-4)
+        if width==8 {
+            let high=tz_word(raw,pos)
+            if high>2 {break}
+            seconds+=high*4294967296
+        }
+        if !zone.instants.is_empty() && zone.instants[zone.instants.len()-1]>=seconds.to_i64() {return .None}
+        zone.instants.push(seconds.to_i64())
+        zone.shifts.push(table[id])
+    }
+    for shift in zone.shifts {
+        if !zone.offsets.contains(shift) {zone.offsets.push(shift)}
+    }
+    for i in tail..raw.len() {
+        if raw[i]==',' {zone.limited=true}
+    }
+    if width==4 && zone.offsets.len()>1 {zone.limited=true}
+    .Some(move zone)
+}
+
+priv fn active_shift(zone:ZoneRules,at:i64) -> Option<i64> {
+    if at<0 || at>9223372036 || zone.shifts.len()!=zone.instants.len()+1 {return .None}
+    let hi=zone.instants.len()
+    if zone.limited && (hi==0 || at>=zone.instants[hi-1]) {return .None}
+    let lo=0u64
+    while lo<hi {
+        let mid=(lo+hi)/2
+        if zone.instants[mid]<=at {lo=mid+1} else {hi=mid}
+    }
+    .Some(zone.shifts[lo])
+}
+
+// Gaps have no inverse. For ambiguous fall-back instants choose the first
+// occurrence, matching the original fold=0 policy.
+fn zone_instant(zone:ZoneRules,local:i64) -> Option<i64> {
+    let chosen=std.i64.MAX
+    for shift in zone.offsets {
+        let candidate=local-shift
+        if candidate<chosen && active_shift(zone,candidate)==.Some(shift) {chosen=candidate}
+    }
+    if chosen==std.i64.MAX {.None} else {.Some(chosen)}
+}
+
+fn resolved_range(zone:ZoneRules,start:str,finish:str) -> Option<(i64,i64)> {
+    let lo=zone_instant(zone,seconds(start) ?? return .None) ?? return .None
+    let hi=zone_instant(zone,seconds(finish) ?? return .None) ?? return .None
+    if hi<=lo || hi-lo>2678400 {return .None}
+    .Some((lo,hi))
+}
+
+fn utc_text(at:i64) -> str {
+    if at<0 || at>9223372036 {return ""}
+    std.time.format_rfc3339(std.time.Timestamp {ns:at*1000000000}).replace("-","").replace(":","")
+}
+
+test "IANA local times reject gaps and resolve the first fold" {
+    provide {std.os.Libc} {
+        let .Some(ny)=zone_rules("America/New_York") else {assert false;return}
+        let .Some(gap)=seconds("20240310T023000Z") else {assert false;return}
+        assert zone_instant(ny,gap).is_none()
+        let .Some(fold)=seconds("20241103T013000Z") else {assert false;return}
+        assert zone_instant(ny,fold)==seconds("20241103T053000Z")
+        let .Some(kathmandu)=zone_rules("Asia/Kathmandu") else {assert false;return}
+        assert zone_instant(kathmandu,fold)==seconds("20241102T194500Z")
+        assert zone_rules("../etc/passwd").is_none()
+        assert zone_rules("America//New_York").is_none()
+    }
+}
+
+struct CivilEvent {
+    zone:ZoneRules,
+    normalized:str,
+    start:str,
+    finish:str,
+    utc_start:str,
+    utc_end:str,
+}
+
+fn local_times(text:str) -> Option<CivilEvent> needs {std.os.Libc} {
+    if text.len()>65536 || text.contains("\x00") {return .None}
+    let source=text.replace("\r\n","\n").replace("\n ","").replace("\n\t","")
+    if source.contains("\r") {return .None}
+    let zone=""
+    let start=""
+    let finish=""
+    let normalized=""
+    for line in source.split("\n") {
+        if line.starts_with("EXDATE") || line.starts_with("RECURRENCE-ID") {return .None}
+        if line.starts_with("DTSTART;") || line.starts_with("DTEND;") {
+            let pair=std.text.splitn(line,":",2)
+            if pair.len()!=2 || !utc_stamp("${pair[1]}Z") {return .None}
+            let fields=pair[0].split(";")
+            if fields.len()!=2 || !fields[1].starts_with("TZID=") {return .None}
+            let name=fields[1][5..fields[1].len()]
+            if !zone_name(name) || (zone!="" && name!=zone) {return .None}
+            zone=name.clone()
+            if fields[0]=="DTSTART" {
+                if start!="" {return .None}
+                start="${pair[1]}Z"
+            } else {
+                if finish!="" {return .None}
+                finish="${pair[1]}Z"
+            }
+            normalized.push("${fields[0]}:${pair[1]}Z\r\n")
+        } else {
+            if line.starts_with("DTSTART:") || line.starts_with("DTEND:") {return .None}
+            normalized.push("$line\r\n")
+        }
+    }
+    if start=="" || finish=="" || finish<=start {return .None}
+    let rules=zone_rules(zone) ?? return .None
+    let .Some((lo,hi))=resolved_range(rules,start,finish) else {return .None}
+    .Some(CivilEvent {zone:move rules,normalized:move normalized,start:move start,finish:move finish,utc_start:utc_text(lo),utc_end:utc_text(hi)})
+}
+
+fn civil_time(card:str) -> bool {
+    card.contains("DTSTART;") && card.replace("\r\n ","").replace("\r\n\t","").contains("DTSTART;TZID=")
+}

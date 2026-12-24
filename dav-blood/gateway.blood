@@ -24,7 +24,10 @@ priv fn read_record(conn: Connection, cfg: Config, card: bool, handle: str) -> O
     if doc.is_empty() || field(doc.root(), "path") != handle || !pin(field(doc.root(), "etag")) {
         return .None
     }
-    let .Some(item) = record_item(field(doc.root(), "content"), card) else { return .None }
+    let body=field(doc.root(),"content")
+    let meta=if card {configured_resource(body,true,true)} else {configured_event(body,true)}
+    let .Some(parsed)=meta else {return .None}
+    let item=record_item(body,card,parsed)
     item.owner_handle = handle.clone()
     if !card {
         item.parent="/vulti/${cfg.selected}/"
@@ -33,17 +36,16 @@ priv fn read_record(conn: Connection, cfg: Config, card: bool, handle: str) -> O
     .Some(move item)
 }
 
-priv fn record_item(body: str, card: bool) -> Option<Item> {
-    let .Some(meta) = configured_resource(body, card, true) else { return .None }
+priv fn record_item(body: str, card: bool,meta:Metadata) -> Item {
     let parent = if card { "/vulti/contacts/" } else { "/vulti/default/" }
     let suffix = if card { "vcf" } else { "ics" }
     let href = "$parent${digest(meta.uid)}.$suffix"
-    .Some(Item {
+    Item {
         href: move href, parent: move parent, kind: if card { "card" } else { "event" },
         mime: if card { "text/vcard; charset=utf-8" } else { "text/calendar; charset=utf-8" },
         uid: meta.uid.clone(), window: meta.window.clone(), title: meta.title.clone(),
         etag: "\"${digest(body)}\"", body: body.clone(),
-    })
+    }
 }
 
 // A duplicate UID is ambiguous for writes. Keep unrelated resources usable.
@@ -89,7 +91,8 @@ fn snapshot_cards(raw: str, identity: str, mut snapshot: Store) -> bool {
         let body = row.as_str() ?? return false
         size += body.len()
         if size > 1048576 { return false }
-        let .Some(item) = record_item(body,true) else { return false }
+        let meta=configured_resource(body,true,true) ?? return false
+        let item=record_item(body,true,meta)
         if !collect_item(mut snapshot,item) {return false}
     }
     true
@@ -265,7 +268,8 @@ fn gateway_request(mut index: Store, request: Request, body: str) -> str needs {
         if writing {
             let creating=req.method=="PUT" && find_index(snapshot.items,req.path)==snapshot.items.len()
             if creating {
-                let .Some(meta)=configured_resource(body,card,true) else {return error_reply("400 Bad Request")}
+                let parsed=if card {configured_resource(body,true,true)} else {configured_event(body,false)}
+                let .Some(meta)=parsed else {return error_reply("400 Bad Request")}
                 if !client_name(mut history,snapshot,parent,req.path,meta.uid) {return error_reply("409 Conflict")}
             }
             let reply=if event_write {submit_event(conn,cfg,snapshot,req,body,index.config_dir,raw)}
