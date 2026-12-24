@@ -1,8 +1,8 @@
 # What would help Grok next
 
-These are proposed improvements based on the connector tools and family setup workflow. The first two would let the agent diagnose a failed invitation without sending another one or asking the owner to open Proton.
+Items 4–7 are implemented in the [reviewed workflows](WORKFLOWS.md). Items 1–3 remain proposed improvements. The first two would let the agent diagnose a failed invitation without sending another one or asking the owner to open Proton.
 
-| Priority | Question Grok should answer | What is missing | Where to build it |
+| Priority | Question Grok should answer | Scope | Where to build it |
 | --- | --- | --- | --- |
 | 1 | Can I send an invitation that will work? | Check one requested sender against active addresses and approved senders. Report whether invitations are configured, the expected reply folder exists, the setup host serves the right page and DAV discovery reaches the gateway. Distinguish a parked domain, TLS error, proxy error and unknown status. | VultiMail and VultiDAV. Expose the existing owner-side sender check through a narrow permission. Probe only configured hosts. |
 | 2 | Where is this invitation stuck? | List pending invitations, expiry and the last completed step. Distinguish awaiting reply, reply verified locally, registration accepted, Proton connected and first device sync. Resume delivery of the existing signed receipt after a temporary outage. | VultiMail invitation records plus limited status from VultiDAV. Keep existing direct-reply checks and duplicate suppression. |
@@ -12,7 +12,7 @@ These are proposed improvements based on the connector tools and family setup wo
 | 6 | Can both family members edit the right calendar? | Report the owning address, default calendar, share acceptance, effective access and display colour for each selected calendar. Verify each side separately. Require explicit approval for sharing changes. | ProtonLite for calendar metadata and sharing APIs. VultiMail for permission checks and reconciliation. |
 | 7 | Can I undo a contact cleanup? | Build a reviewed batch from existing duplicate candidates, show per-field changes, save a recovery snapshot and report skipped conflicts. Preserve phone numbers exactly as entered. | VultiMail over existing contact and backup tools. |
 
-## First delivery
+## Next delivery
 
 Start with a read-only `dav_readiness(sender)` check. [Invitation setup](DAV-INVITES.md) already provides the template and verification key. [Sender refresh](PROTONLITE.md#refresh-approved-senders-without-resetting) already enumerates addresses privately. Reuse those checks and return only the status for the requested sender. Keep the owner in control of changing approvals.
 

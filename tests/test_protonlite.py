@@ -1018,6 +1018,9 @@ class Pilot(unittest.TestCase):
                 ("GET", ""),
                 ("POST", ""),
                 ("PUT", "/check"),
+                ("PUT", "/order"),
+                ("PUT", "/id/enable"),
+                ("PUT", "/id/disable"),
                 ("PUT", "/id"),
                 ("DELETE", "/id"),
             ):
@@ -1028,14 +1031,269 @@ class Pilot(unittest.TestCase):
                         http.request(verb, base + suffix)
             for verb, suffix in (
                 ("POST", "/apply"),
-                ("PUT", "/order"),
-                ("PUT", "/id/enable"),
                 ("DELETE", "/check"),
                 ("PUT", "/../messages"),
                 ("DELETE", ""),
             ):
                 with self.assertRaises(PermissionError):
                     http.request(verb, base + suffix)
+
+    def workflow_header(self, key="id1", sender="a@github.com", labels=("0",)):
+        row = message(sender, labels)
+        row.id = key
+        row.to = [Row(address="owner@example.org"), Row(address="team@example.org")]
+        row.cc = [Row(address="other@example.org"), Row(address="team@example.org")]
+        row.bcc = [Row(address="private@example.org")]
+        row.conversation_id = "conv"
+        row.num_attachments = 1
+        row.headers = {"Reply-To": "Help <help@example.org>"}
+        return row
+
+    def test_workflow_backfill_scopes_and_rechecks_every_match(self):
+        api, rows, _, args = self.filter_fixture()
+        rows[1]["Sieve"] = "stop;"
+        visible = self.workflow_header()
+        self.client.list_messages.return_value = [
+            visible,
+            self.workflow_header("id2", "blocked@example.org"),
+            self.workflow_header("id3", "user@sub.github.com"),
+        ]
+        del args["name"]
+        result = self.call("preview_filter_matches", **args)
+        self.assertEqual(result["count_on_page"], 1)
+        self.assertTrue(result["enabled_rules_in_order"][0]["may_stop"])
+        self.assertNotIn("private@example.org", str(result))
+        token = self.call("backfill_filter", **args)["confirmation"]
+        self.client.apply_label.assert_not_called()
+        visible.subject = "changed"
+        with self.assertRaises(ToolError):
+            self.call("backfill_filter", **args, confirmation=token)
+        self.client.apply_label.return_value = 1
+        token = self.call("backfill_filter", **args)["confirmation"]
+        self.assertTrue(
+            self.call("backfill_filter", **args, confirmation=token)["complete"]
+        )
+        self.client.apply_label.assert_called_once_with("folder-1", ["id1"])
+        with self.assertRaises(ToolError):
+            self.call("backfill_filter", **args, confirmation=token)
+        self.policy["grants"].remove("organize")
+        with self.assertRaises(ToolError):
+            self.call("backfill_filter", **args)
+
+    def test_workflow_manage_preserves_scripts_and_checks_order(self):
+        api, rows, _, _ = self.filter_fixture()
+        first, second = [r["filter_id"] for r in self.call("list_filters")["filters"]]
+        for action, handle, path in (
+            ("pause", first, "standard/disable"),
+            ("resume", second, "private-filter/enable"),
+        ):
+            args = {"action": action, "filter_id": handle}
+            review = self.call("manage_filter", **args)
+            self.call("manage_filter", **args, confirmation=review["confirmation"])
+            api.put.assert_called_with("/mail/v4/filters/" + path)
+        with self.assertRaises(ToolError):
+            self.call("manage_filter", action="reorder", order=[first, first])
+        args = {"action": "reorder", "order": [second, first]}
+        token = self.call("manage_filter", **args)["confirmation"]
+        rows[0]["Sieve"] = "modified"
+        with self.assertRaises(ToolError):
+            self.call("manage_filter", **args, confirmation=token)
+        token = self.call("manage_filter", **args)["confirmation"]
+        self.call("manage_filter", **args, confirmation=token)
+        api.put.assert_called_with(
+            "/mail/v4/filters/order",
+            json_body={"FilterIDs": ["private-filter", "standard"]},
+        )
+
+    def test_workflow_search_and_thread_scope(self):
+        self.expanded()
+        incoming = self.workflow_header()
+        outgoing = self.workflow_header("id2", "owner@example.org", ("7",))
+        outgoing.time = 90
+        self.client.list_messages.return_value = [
+            incoming,
+            outgoing,
+            self.workflow_header("id3", "blocked@example.org"),
+        ]
+        result = self.call(
+            "search_mail_headers",
+            sender="a@github.com",
+            recipient="team@example.org",
+            attachments="with",
+        )
+        self.assertEqual(len(result["messages"]), 1)
+        self.assertTrue(self.client.list_messages.call_args.kwargs["has_attachments"])
+        self.assertEqual(
+            self.call("search_mail_headers", recipient="te@example.org")["messages"], []
+        )
+        self.assertEqual(
+            self.call("search_mail_headers", attachments="without")["messages"], []
+        )
+        thread = result["messages"][0]["conversation_id"]
+        self.assertNotEqual(thread, "conv")
+        combined = self.call("read_mail_thread", conversation_id=thread)
+        self.assertEqual([m["folder"] for m in combined["messages"]], ["Sent", "INBOX"])
+        with self.assertRaises(ToolError):
+            self.call("read_mail_thread", conversation_id="conv")
+        self.policy["folders"] = ["INBOX"]
+        with self.assertRaises(ToolError):
+            self.call("read_mail_thread", conversation_id=thread)
+
+    def test_workflow_reply_all_and_delivery(self):
+        self.expanded()
+        self.policy["user_id"] = "owner"
+        row = self.workflow_header()
+        self.client.read_message.return_value = row
+        self.client.addresses.return_value = [{"Email": "owner@example.org"}]
+        args = {
+            "sender": "owner@example.org",
+            "body": "Thanks",
+            "message_id": self.reader.handle("INBOX", row.id),
+        }
+        review = self.call("reply_all", **args)
+        self.assertEqual(review["to"], ["help@example.org", "team@example.org"])
+        self.assertEqual(review["cc"], ["other@example.org"])
+        self.assertNotIn("private@example.org", str(review))
+        row.cc.append(Row(address="new@example.org"))
+        with self.assertRaises(ToolError):
+            self.call("reply_all", **args, confirmation=review["confirmation"])
+        self.client.send.assert_not_called()
+        token = self.call("reply_all", **args)["confirmation"]
+        self.call("reply_all", **args, confirmation=token)
+        self.assertTrue(self.client.send.call_args.kwargs["reply_all"])
+        self.assertEqual(self.client.send.call_args.kwargs["parent_id"], row.id)
+        with self.assertRaises(ToolError):
+            self.call("reply_all", **args, confirmation=token)
+        self.client.send.assert_called_once()
+
+    def test_workflow_scheduling_refuses_ambiguous_or_unauthorized_time(self):
+        self.expanded()
+        self.policy["user_id"] = "owner"
+        args = dict(
+            sender="owner@example.org",
+            recipients=["guest@example.org"],
+            subject="Update",
+            body="Hello",
+            timezone="Asia/Dubai",
+        )
+        for stamp in (
+            "2039-07-02T09:00:00",
+            "2039-07-02T09:00:00+03:00",
+            "2000-07-02T09:00:00+04:00",
+        ):
+            with self.assertRaises(ToolError):
+                self.call("schedule_email", **args, send_at=stamp)
+        args["send_at"] = "2039-07-02T09:00:00+04:00"
+        review = self.call("schedule_email", **args)
+        self.client.send.assert_not_called()
+        self.call("schedule_email", **args, confirmation=review["confirmation"])
+        self.assertEqual(
+            self.client.send.call_args.kwargs["delivery_time"], review["delivery_time"]
+        )
+        self.policy["grants"].remove("schedule")
+        with self.assertRaises(ToolError):
+            self.call("schedule_email", **args)
+
+    def sharing_fixture(self):
+        self.expanded()
+        self.policy["user_id"] = "owner"
+        me = dict(
+            ID="me",
+            AddressID="mine",
+            Email="owner@example.org",
+            Name="Home",
+            Color="#123456",
+            Permissions=127,
+        )
+        guest = dict(ID="member", Email="guest@example.org", Permissions=96)
+        cal = dict(ID="selected", Owner={"Email": me["Email"]}, Members=[me])
+        self.client.addresses.return_value = [{"ID": "mine", "Email": me["Email"]}]
+        self.client.list_calendars.return_value = [cal]
+        data = {
+            "/calendar/v1/user-settings": {
+                "CalendarUserSettings": {"DefaultCalendarID": "other"}
+            },
+            "/calendar/v1/selected/members/all": {"Members": [me, guest]},
+            "/calendar/v1/selected/invitations": {"Invitations": []},
+        }
+        self.client.api.get.side_effect = data.__getitem__
+        return cal, guest, data
+
+    def test_workflow_sharing_checks_both_sides_and_permissions(self):
+        cal, guest, data = self.sharing_fixture()
+        access = self.call("calendar_access")
+        self.assertFalse(access["proton_default"])
+        self.assertTrue(access["connector_default"])
+        self.assertFalse(access["members"][1]["can_edit"])
+        args = dict(
+            calendar="default", recipient=guest["Email"], action="change", access="edit"
+        )
+        token = self.call("manage_calendar_share", **args)["confirmation"]
+        guest["ID"] = "different"
+        with self.assertRaises(ToolError):
+            self.call("manage_calendar_share", **args, confirmation=token)
+        self.client.api.put.assert_not_called()
+        token = self.call("manage_calendar_share", **args)["confirmation"]
+        self.call("manage_calendar_share", **args, confirmation=token)
+        self.client.api.put.assert_called_once_with(
+            "/calendar/v1/selected/members/different/permission",
+            json_body={"Permissions": 112},
+        )
+        cal["Owner"]["Email"] = guest["Email"]
+        cal["Members"][0]["Permissions"] = 112
+        access = self.call("calendar_access")
+        self.assertTrue(access["self"]["can_edit"])
+        self.assertIsNone(access["members"])
+        with self.assertRaises(ToolError):
+            self.call("manage_calendar_share", **args)
+        with self.assertRaises(ToolError):
+            self.call("set_calendar_preference", action="default")
+
+    def test_workflow_preferences_and_revocation(self):
+        _, guest, _ = self.sharing_fixture()
+        for action, value, expected in [
+            ("colour", "2233aa", {"Color": "#2233AA"}),
+            ("name", "Family", {"Name": "Family"}),
+            ("default", "", {"DefaultCalendarID": "selected"}),
+        ]:
+            args = dict(action=action, value=value)
+            token = self.call("set_calendar_preference", **args)["confirmation"]
+            self.call("set_calendar_preference", **args, confirmation=token)
+            self.assertEqual(
+                self.client.api.put.call_args.kwargs["json_body"], expected
+            )
+        args = dict(calendar="default", recipient=guest["Email"], action="revoke")
+        token = self.call("manage_calendar_share", **args)["confirmation"]
+        self.client.api.delete.assert_not_called()
+        self.call("manage_calendar_share", **args, confirmation=token)
+        self.client.api.delete.assert_called_once_with(
+            "/calendar/v1/selected/members/member"
+        )
+        self.policy["grants"].remove("calendar_admin")
+        with self.assertRaises(ToolError):
+            self.call("calendar_access")
+
+    def test_workflow_transport_is_gated(self):
+        for grants in (
+            ["send", "event_edit"],
+            ["send", "calendar_admin", "event_edit", "schedule"],
+        ):
+            http = Mock()
+            http.request.return_value.status_code = 200
+            service.provider.restrict_transport(http, grants)
+            base = "https://mail.proton.me/api/"
+            for method, path, data in [
+                ("PUT", "calendar/v1/user-settings", {}),
+                ("POST", "calendar/v1/selected/members", {}),
+                ("POST", "mail/v4/messages/draft", {"DeliveryTime": 500}),
+            ]:
+                if "schedule" in grants:
+                    http.request(method, base + path, json=data)
+                else:
+                    with self.assertRaises(PermissionError):
+                        http.request(method, base + path, json=data)
+            with self.assertRaises(PermissionError):
+                http.request("DELETE", base + "calendar/v1/selected")
 
     def test_native_transport(self):
         http = Mock()
@@ -1327,6 +1585,7 @@ class SDKIntegration(unittest.TestCase):
                                 "delete_email",
                                 "empty_trash",
                                 "list_filters",
+                                "manage_filter",
                                 "save_filter",
                                 "delete_filter",
                                 "list_contacts",
@@ -1553,7 +1812,7 @@ class PrivateSetup(unittest.TestCase):
             ):
                 owner.setup_lite(read_only=False)
             local, _ = json.loads(run.call_args.kwargs["input"])
-            self.assertEqual(set(local["grants"]), set(lite.GRANTS) - {"filters"})
+            self.assertEqual(set(local["grants"]), set(lite.GRANTS) - set(owner.OPTIONAL_GRANTS))
             self.assertEqual(local["folders"], list(lite.LABELS))
             self.assertEqual(local["senders"], ["owner@example.org"])
             self.assertIn("--activate-lite", run.call_args.args)

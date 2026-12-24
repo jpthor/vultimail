@@ -21,7 +21,7 @@ POLICY = Path("protonlite.json")
 def session_path():
     from protonlite import __version__
 
-    if __version__ not in ("0.4.0+jpthor.12", "0.4.0+jpthor.12.vulti1", "0.4.0+jpthor.12.vulti2", "0.4.0+jpthor.12.vulti3"):
+    if __version__ not in ("0.4.0+jpthor.12", "0.4.0+jpthor.12.vulti1", "0.4.0+jpthor.12.vulti2", "0.4.0+jpthor.12.vulti3", "0.4.0+jpthor.12.vulti4"):
         raise PermissionError(
             "Installed ProtonLite version does not match the service."
         )

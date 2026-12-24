@@ -18,7 +18,7 @@ For an installer running as the bot with a separate, non-admin login owner, foll
 3. Select calendar numbers (first is `default`, others are `calendar-N`), the account's contacts, a Drive folder including descendants and sending addresses by number. Enter shared destinations as `alias=path` for existing dedicated shared folders outside that tree. Press Enter to finish. SimpleLogin uses its own API authorization. It can also be configured later with `vultimail-setup --simplelogin`.
 4. The wizard checks the selected services, saves the approved permissions and restarts the listener. Follow the [bot check](CONNECTOR.md#check-and-connect-the-bot). Run `vultimail-status` as the bot. Configure `/usr/local/bin/vultimail-mcp` without arguments or credentials. Discover tools and inspect `capabilities(check_services=true)`. These checks do not exercise writes.
 
-Under existing read-write grants, you can [refresh approved senders](#refresh-approved-senders-without-resetting) or [refresh calendar selection](#refresh-calendar-selection-without-resetting). [Filter access](#manage-proton-mail-filters) has its own opt-in. Other grant changes require `vultimail-setup --reset`. Never exchange account handles or switch providers on failure.
+Under existing read-write grants, you can [refresh approved senders](#refresh-approved-senders-without-resetting) or [refresh calendar selection](#refresh-calendar-selection-without-resetting). [Filters, scheduled sending and calendar administration](WORKFLOWS.md) each have a private owner opt-in. Other grant changes require `vultimail-setup --reset`. Never exchange account handles or switch providers on failure.
 
 ## Read-write smoke test
 

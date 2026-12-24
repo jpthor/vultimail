@@ -371,7 +371,7 @@ def setup_lite(*, read_only=True):
     if not read_only:
         local["folders"] = list(lite.LABELS)
         local["grants"] = [key for key, (scope, _) in lite.GRANTS.items()
-                           if key != "filters" and (scope == "mail" or scope in local["services"])]
+                           if key not in OPTIONAL_GRANTS and (scope == "mail" or scope in local["services"])]
         addresses = details["senders"]
         if not addresses:
             raise SystemExit("No sending address is available on this account.")
@@ -400,7 +400,7 @@ def setup_lite(*, read_only=True):
         policy["simplelogin"] = bool(aliases)
     activate_account(local, policy, blocked, aliases)
     if not read_only:
-        print("Mail filters remain off. Use vultimail-setup --filters privately to opt in.")
+        print("Optional permissions remain off. Use vultimail-setup --filters, --schedule or --calendar-admin privately.")
 
 
 def activate_account(local, policy, blocked, aliases):
@@ -464,12 +464,13 @@ def main():
                 raise ValueError()
             check_senders(CONFIG, uid, **data)
             switch_config(save_senders, CONFIG, uid, data["expected"], data["senders"])
-        elif action == ["--save-filters"]:
+        elif len(action) == 1 and action[0] in SAVE_OPTIONS:
+            option = SAVE_OPTIONS[action[0]]
             data = json.load(sys.stdin)
             if set(data) != {"expected", "enabled"}:
                 raise ValueError()
-            filter_config(CONFIG, uid, **data)
-            switch_config(save_filters, CONFIG, uid, data["expected"], data["enabled"])
+            option_config(CONFIG, uid, **data, option=option)
+            switch_config(save_option, CONFIG, uid, data["expected"], data["enabled"], option)
         elif action == ["--save-simplelogin"]:
             data = json.load(sys.stdin)
             if isinstance(data, dict) and set(data) == {"expected", "attach"}:
@@ -620,47 +621,59 @@ def refresh_senders():
     print("Approved senders updated. Reconnect clients and verify from_addresses.")
 
 
-def filter_grants(local, uid, enabled):
+OPTIONAL_GRANTS = {
+    "filters": "manage server rules and file reviewed historical messages",
+    "schedule": "schedule future email from approved senders",
+    "calendar_admin": "inspect and change calendar sharing, respond to incoming shares and change preferences",
+}
+OPTIONS = {"--" + key.replace("_", "-"): key for key in OPTIONAL_GRANTS}
+SAVE_OPTIONS = {"--save" + flag[1:]: key for flag, key in OPTIONS.items()}
+
+
+def option_grants(local, uid, enabled, option="filters"):
     lite.validate(local)
     grants = local.get("grants", [])
     if (type(enabled) is not bool or local["uid"] != uid
             or (enabled and not lite.providers.WRITES.intersection(grants))
-            or ("filters" in grants) == enabled):
-        raise ValueError("Expected an existing writable owner and a filter grant change.")
-    return [*grants, "filters"] if enabled else [g for g in grants if g != "filters"]
+            or option not in OPTIONAL_GRANTS
+            or (enabled and option == "schedule" and "send" not in grants)
+            or (enabled and option == "calendar_admin" and
+                ("calendar" not in local["services"] or "event_edit" not in grants))
+            or (option in grants) == enabled):
+        raise ValueError("Expected an existing writable owner and an optional grant change.")
+    return [*grants, option] if enabled else [g for g in grants if g != option]
 
 
-def filter_config(path, uid, expected, enabled):
+def option_config(path, uid, expected, enabled, option):
     # Accept only the requested boolean change against an exact live enrollment.
     cfg = json.loads(path.read_text())
     if cfg.get("backend") != "protonlite" or cfg.get("protonlite") != expected:
         raise ValueError("Connector configuration changed.")
-    cfg["protonlite"]["grants"] = filter_grants(expected, uid, enabled)
+    cfg["protonlite"]["grants"] = option_grants(expected, uid, enabled, option)
     return cfg
 
 
-def save_filters(path, uid, expected, enabled):
-    save(path, json.dumps(filter_config(path, uid, expected, enabled), indent=2) + "\n")
+def save_option(path, uid, expected, enabled, option="filters"):
+    save(path, json.dumps(option_config(path, uid, expected, enabled, option), indent=2) + "\n")
 
 
-def configure_filters():
+def configure_option(option="filters"):
     path = STATE / "protonlite.json"
     original = path.read_text()
     policy = json.loads(original)
     local = {k: policy[k] for k in lite.LOCAL_KEYS if k in policy}
     if not policy.get("user_id"):
         raise SystemExit("Missing enrolled account.")
-    enabled = "filters" not in local.get("grants", [])
-    grants = filter_grants(local, os.getuid(), enabled)
+    enabled = option not in local.get("grants", [])
+    grants = option_grants(local, os.getuid(), enabled, option)
     print("Pause sync and disconnect MCP clients. This restarts ProtonLite.")
-    print("All connector clients can inspect rules, create or replace routing rules and "
-          "delete reviewed rules when enabled. This affects future mail across the account.")
+    print(f"When enabled, all connector clients can {OPTIONAL_GRANTS[option]}.")
     action = "ENABLE" if enabled else "DISABLE"
-    if input(f"Type {action} to {action.lower()} mail filters, or Enter to cancel: ") != action:
+    if input(f"Type {action} to {action.lower()} {option}, or Enter to cancel: ") != action:
         return
     apply_mail_change(path, original, policy, local, {"grants": grants},
-                      "--save-filters", {"enabled": enabled})
-    print("Filter permission updated. Reconnect clients and check capabilities.")
+                      "--save-" + option.replace("_", "-"), {"enabled": enabled})
+    print("Optional permission updated. Reconnect clients and check capabilities.")
 
 
 def apply_mail_change(path, original, policy, local, changes, command, fields):
@@ -673,8 +686,10 @@ def apply_mail_change(path, original, policy, local, changes, command, fields):
         start(names=("protonlite",))
         updated = dict(local, **changes)
         probe_lite(updated)
-        if fields.get("enabled"):
+        if fields.get("enabled") and command == "--save-filters":
             lite.call(updated, "list_filters", offset=0, limit=1)
+        if fields.get("enabled") and command == "--save-calendar-admin":
+            lite.call(updated, "calendar_access", calendar="default")
         run("sudo", "-n", "/usr/local/bin/vultimail-setup", command,
             input=json.dumps({"expected": local, **fields}), text=True)
     except BaseException:
@@ -785,8 +800,8 @@ def owner_action():
         import enrollment
         enrollment.arm(headless=sys.argv[2])
         return
-    if private and sys.argv[1:] == ["--filters"]:
-        configure_filters()
+    if private and len(sys.argv) == 2 and sys.argv[1] in OPTIONS:
+        configure_option(OPTIONS[sys.argv[1]])
         return
     if private and sys.argv[1:] == ["--refresh-senders"]:
         refresh_senders()
@@ -835,7 +850,7 @@ def owner_action():
         save(STATE / "protonlite.json", json.dumps(policy))
         print("SimpleLogin configured. Reconnect MCP clients.")
     else:
-        raise SystemExit("Run vultimail-setup [--arm-agent|--disarm-agent|--start|--simplelogin|--filters|--refresh-senders|--refresh-calendars|--read-only|--reset] in a private terminal.")
+        raise SystemExit("Run vultimail-setup [--arm-agent|--disarm-agent|--start|--simplelogin|--filters|--schedule|--calendar-admin|--refresh-senders|--refresh-calendars|--read-only|--reset] in a private terminal.")
 
 
 if __name__ == "__main__":

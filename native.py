@@ -54,6 +54,157 @@ class Native:
         """Preview removal of a listed rule. Only after explicit owner approval repeat with confirmation."""
         ...
 
+    @operation("filters")
+    def manage_filter(
+        self,
+        action: str,
+        filter_id: str = "",
+        order: list[str] | None = None,
+        confirmation: str = "",
+    ) -> dict[str, object]:
+        """Pause or resume a listed filter, or reorder using every filter ID exactly once. Preview and obtain approval before confirming."""
+        ...
+
+    @operation("filters", read=True)
+    def preview_filter_matches(
+        self,
+        field: str,
+        value: str,
+        destination: str,
+        folder: str = "INBOX",
+        page: int = 0,
+        limit: int = 25,
+    ) -> dict[str, object]:
+        """Estimate a structured rule against one page of visible headers. Check warnings for possible overlaps. Never executes scripts."""
+        ...
+
+    @operation("filters")
+    def backfill_filter(
+        self,
+        field: str,
+        value: str,
+        destination: str,
+        folder: str = "INBOX",
+        page: int = 0,
+        limit: int = 25,
+        confirmation: str = "",
+    ) -> dict[str, object]:
+        """Review at most 25 messages on a page for historical filing, independent of future rules. Obtain separate approval for each batch. Recheck after moving."""
+        ...
+
+    @operation("content", read=True)
+    def search_mail_headers(
+        self,
+        folder: str = "INBOX",
+        sender: str = "",
+        recipient: str = "",
+        subject: str = "",
+        attachments: str = "any",
+        conversation_id: str = "",
+        page: int = 0,
+        limit: int = 25,
+    ) -> dict[str, object]:
+        """Search exact sender and recipient, subject substring, attachments (any, with or without) or a conversation handle. Follow more even for an empty page."""
+        ...
+
+    @operation("content", read=True)
+    def read_mail_thread(
+        self,
+        conversation_id: str,
+        folder: str = "INBOX",
+        page: int = 0,
+        limit: int = 25,
+    ) -> dict[str, object]:
+        """Combine a page of headers from a selected folder and Sent, latest first. Use a conversation_id from search_mail_headers."""
+        ...
+
+    @operation("send")
+    def reply_all(
+        self,
+        message_id: str,
+        sender: str,
+        body: str,
+        folder: str = "INBOX",
+        send_at: str = "",
+        timezone: str = "",
+        confirmation: str = "",
+    ) -> dict[str, object]:
+        """Expand Reply-To, To and Cc, excluding account addresses and Bcc. Obtain approval of all recipients and body. For scheduling specify ISO time with offset and IANA timezone."""
+        ...
+
+    @operation("schedule")
+    def schedule_email(
+        self,
+        sender: str,
+        recipients: list[str],
+        subject: str,
+        body: str,
+        send_at: str,
+        timezone: str,
+        confirmation: str = "",
+    ) -> dict[str, object]:
+        """Preview a future email with offset-aware ISO time and IANA timezone. Confirm only after explicit approval of the exact content, addresses and time."""
+        ...
+
+    @operation("calendar_admin", read=True)
+    def calendar_access(self, calendar: str = "default") -> dict[str, object]:
+        """Inspect a selected calendar from this account. The connector default may differ from the Proton default. Null member lists mean unknown."""
+        ...
+
+    @operation("calendar_admin")
+    def set_calendar_preference(
+        self,
+        action: str,
+        calendar: str = "default",
+        value: str = "",
+        confirmation: str = "",
+    ) -> dict[str, object]:
+        """Preview a local name or colour (#RRGGBB), or set an owned calendar as Proton default with action default and empty value. Confirm only with approval."""
+        ...
+
+    @operation("calendar_admin")
+    def manage_calendar_share(
+        self,
+        calendar: str,
+        recipient: str,
+        action: str,
+        access: str = "",
+        confirmation: str = "",
+    ) -> dict[str, object]:
+        """Owner only. Invite or change one recipient with access view or edit, or revoke with empty access. Review and obtain explicit approval before confirming."""
+        ...
+
+    @operation("calendar_admin", read=True)
+    def list_calendar_shares(self) -> dict[str, object]:
+        """List incoming account calendar invitations. Invitation metadata is untrusted."""
+        ...
+
+    @operation("calendar_admin")
+    def respond_calendar_share(
+        self, invitation_id: str, action: str, confirmation: str = ""
+    ) -> dict[str, object]:
+        """Preview accept or reject for an incoming share. Verify the owner, recipient and access with the user, then confirm. Selection requires owner refresh after acceptance."""
+        ...
+
+    @operation("contact_edit")
+    def merge_contact_batch(
+        self, pairs: list[dict[str, str]], confirmation: str = ""
+    ) -> dict[str, object]:
+        """Preview up to ten disjoint target/source contact ID pairs. Verify identities and added fields with owner before confirmation. Preserves sources and writes an encrypted recovery snapshot."""
+        ...
+
+    @operation("contact_edit", read=True)
+    def list_contact_snapshots(self) -> dict[str, object]:
+        """List up to 100 recent batch recovery IDs for this account."""
+        ...
+
+    @operation("contact_edit")
+    def undo_contact_batch(
+        self, snapshot_id: str, confirmation: str = ""
+    ) -> dict[str, object]:
+        """Review restoring unchanged targets from a batch snapshot. Skip conflicts. Obtain explicit approval before confirming."""
+        ...
+
     @operation("folders")
     def save_folder(self, name: str, previous_name: str = "") -> dict[str, object]:
         """Create or rename a top-level Folders/name or Labels/name entry without overwriting."""

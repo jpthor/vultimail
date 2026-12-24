@@ -340,7 +340,7 @@ def scope(cfg, details, blocked):
             grants=[
                 g
                 for g, (service, _) in lite.GRANTS.items()
-                if service in ["mail", *services] and g not in {"shares", "filters"}
+                if service in ["mail", *services] and g not in {"shares", "filters", "schedule", "calendar_admin"}
             ],
         )
     lite.validate(local)

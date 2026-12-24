@@ -66,7 +66,7 @@ esac
         self.assertEqual(policy["calendar_id"], "cal")
         self.assertEqual(policy["drive_root"], "Team")
         self.assertNotIn("shares", local["grants"])
-        self.assertNotIn("filters", local["grants"])
+        self.assertFalse({"filters", "schedule", "calendar_admin"}.intersection(local["grants"]))
         self.assertNotIn("username", local)
         with self.assertRaises(ValueError):
             e.scope(
@@ -84,7 +84,7 @@ esac
         self.assertEqual(policy["drive_root"], "/")
         self.assertIn("tree", local["grants"])
         self.assertNotIn("shares", local["grants"])
-        self.assertNotIn("filters", local["grants"])
+        self.assertFalse({"filters", "schedule", "calendar_admin"}.intersection(local["grants"]))
         for invalid in ([], rows[:1] * 2):
             with self.assertRaises(ValueError):
                 e.scope(cfg, dict(self.details, calendars=invalid), [])

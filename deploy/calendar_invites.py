@@ -281,7 +281,7 @@ def _submit(client, sender, recipients, method, content, title):
 def schedule(reader, deadline, *, action, fields):
     policy = reader.policy
     if (
-        __version__ not in ("0.4.0+jpthor.12.vulti1", "0.4.0+jpthor.12.vulti2", "0.4.0+jpthor.12.vulti3")
+        __version__ not in ("0.4.0+jpthor.12.vulti1", "0.4.0+jpthor.12.vulti2", "0.4.0+jpthor.12.vulti3", "0.4.0+jpthor.12.vulti4")
         or fields.get("calendar_identity")
         or action not in ("create_event", "update_event", "save_event", "delete_event")
         or not scope.enabled(policy, action)

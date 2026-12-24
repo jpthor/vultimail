@@ -21,6 +21,8 @@ class Provider(Protocol):
 
 SERVICES = ("calendar", "contacts", "drive")
 GRANTS = {
+    "schedule": ("mail", "schedule reviewed outbound messages"),
+    "calendar_admin": ("calendar", "inspect and change sharing, invitations and preferences"),
     "filters": ("mail", "inspect and manage reviewed server-side mail rules"),
     "groups": ("contacts", "manage contact groups"),
     "tree_write": ("drive", "manage directories, recovery and snapshots"),
@@ -51,6 +53,8 @@ GRANTS = {
     "upload": ("drive", "create files and folders directly inside the selected folder"),
 }
 WRITES = {
+    "schedule",
+    "calendar_admin",
     "filters",
     "groups",
     "tree_write",
@@ -115,6 +119,21 @@ def enabled(cfg, name):
     grant = TOOLS[name]
     service = GRANTS[grant][0]
     grants = cfg.get("grants", [])
+    required = {
+        "preview_filter_matches": {"content", "folders"},
+        "backfill_filter": {"content", "organize", "folders"},
+        "reply_all": {"content"},
+        "schedule_email": {"send"},
+        "merge_contact_batch": {"contact_details"},
+        "list_contact_snapshots": {"contact_details"},
+        "undo_contact_batch": {"contact_details"},
+    }
+    if not required.get(name, set()).issubset(grants):
+        return False
+    if name == "read_mail_thread" and "Sent" not in cfg.get("folders", []):
+        return False
+    if grant == "calendar_admin" and "event_edit" not in grants:
+        return False
     if grant in ("tree_write", "shares") and not {
         "tree",
         "file_edit",
@@ -235,6 +254,14 @@ def register(host, provider: Provider, scope: dict, *, aliases=None):
                 and kwargs.get("full_text")
                 and "read_email" not in allowed
             ):
+                raise PermissionError()
+            if operation in ("reply_all", "schedule_email"):
+                if kwargs.get("sender") not in cfg["senders"]:
+                    raise PermissionError()
+                if kwargs.get("send_at") and "schedule_email" not in allowed:
+                    raise PermissionError()
+            if (operation == "manage_calendar_share" and kwargs.get("action") == "invite"
+                    and "send_email" not in allowed):
                 raise PermissionError()
             identity = kwargs.pop("calendar_identity", "")
             if operation in {"create_event", "update_event", "save_event", "delete_event"}:

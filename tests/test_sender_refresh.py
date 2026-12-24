@@ -70,20 +70,53 @@ class SenderRefresh(unittest.TestCase):
         with patch("builtins.input", side_effect=answers):
             owner.refresh_senders()
 
+    def test_private_workflow_grants_are_independent(self):
+        for flag, name in (
+            ("--calendar-admin", "calendar_admin"),
+            ("--schedule", "schedule"),
+        ):
+
+            def commit(*args, **kwargs):
+                self.assertEqual(owner.SAVE_OPTIONS[args[-1]], name)
+                owner.save_option(
+                    self.config, 101, **json.loads(kwargs["input"]), option=name
+                )
+
+            self.run.side_effect = commit
+            with (
+                patch.object(owner.os, "isatty", return_value=True),
+                patch.object(owner.sys, "argv", ["setup", flag]),
+                patch("builtins.input", side_effect=["ENABLE", "DISABLE"]),
+                patch.object(owner.lite, "call", return_value={}) as probe,
+            ):
+                owner.owner_action()
+                active = json.loads(self.config.read_text())["protonlite"]
+                self.assertEqual(active["grants"], [*self.local["grants"], name])
+                if name == "calendar_admin":
+                    probe.assert_called_once_with(
+                        active, "calendar_access", calendar="default"
+                    )
+                else:
+                    probe.assert_not_called()
+                owner.owner_action()
+                self.assertEqual(json.loads(self.config.read_text()), self.cfg)
+            with self.assertRaises(ValueError):
+                owner.option_grants(dict(self.local, grants=["draft"]), 101, True, name)
+
     def test_filter_toggle_is_explicit_and_preserves_all_other_permissions(self):
         def commit(*args, **kwargs):
             self.assertEqual(args[-1], "--save-filters")
-            owner.save_filters(self.config, 101, **json.loads(kwargs["input"]))
+            owner.save_option(self.config, 101, **json.loads(kwargs["input"]))
 
         self.run.side_effect = commit
         with (
             patch("builtins.input", side_effect=["", "ENABLE", "DISABLE"]),
             patch.object(owner.lite, "call", return_value={"filters": []}) as call,
         ):
-            owner.configure_filters()
+            owner.configure_option()
             self.assertEqual(self.path.read_text(), self.original)
             self.run.assert_not_called()
-            owner.configure_filters()
+            owner.configure_option()
             active = dict(self.local, grants=self.local["grants"] + ["filters"])
             self.assertEqual(
                 json.loads(self.config.read_text()), dict(self.cfg, protonlite=active)
@@ -92,7 +125,7 @@ class SenderRefresh(unittest.TestCase):
                 json.loads(self.path.read_text()), dict(self.policy, **active)
             )
             call.assert_called_once_with(active, "list_filters", offset=0, limit=1)
-            owner.configure_filters()
+            owner.configure_option()
             self.assertEqual(json.loads(self.config.read_text()), self.cfg)
             self.assertEqual(json.loads(self.path.read_text()), self.policy)
             call.assert_called_once()
@@ -111,10 +144,10 @@ class SenderRefresh(unittest.TestCase):
             (101, self.local, False),
         ):
             with self.assertRaises(ValueError):
-                owner.save_filters(self.config, uid, local, enabled)
+                owner.save_option(self.config, uid, local, enabled)
         self.assertEqual(json.loads(self.config.read_text()), self.cfg)
         with self.assertRaises(ValueError):
-            owner.filter_grants(dict(self.local, grants=["content"]), 101, True)
+            owner.option_grants(dict(self.local, grants=["content"]), 101, True)
         self.run.assert_not_called()
 
     def test_filter_probe_failure_rolls_back(self):
@@ -123,7 +156,7 @@ class SenderRefresh(unittest.TestCase):
             patch.object(owner.lite, "call", side_effect=ValueError()),
             self.assertRaisesRegex(SystemExit, "restored"),
         ):
-            owner.configure_filters()
+            owner.configure_option()
         self.assertEqual(self.path.read_text(), self.original)
         self.assertEqual(json.loads(self.config.read_text()), self.cfg)
         self.run.assert_not_called()

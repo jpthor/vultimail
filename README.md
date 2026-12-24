@@ -6,6 +6,8 @@ Connect a local agent to Proton Mail, Calendar, Contacts and Drive through one o
 
 [Set up reviewed Proton Mail filters](PROTONLITE.md#manage-proton-mail-filters) to file future mail in folders or apply labels. Filter access requires a separate owner opt-in.
 
+See [reviewed workflows](WORKFLOWS.md) for rule backfills, mail threads, scheduled sending, calendar sharing and reversible contact cleanup.
+
 ## Phone sync
 
 For independent phone sync on a VPS, deploy [VultiDAV](VULTIDAV.md). One pinned Linux executable serves multiple Proton accounts with separate device grants and a shared concurrency limit. Use `vultimail` as the VPS service username and on every phone, with a unique password per pairing. The agent keeps using VultiMail. Configure a separate HTTPS host for [browser pairing](VULTIDAV.md#private-owner-setup) and optionally [invite family members by email](DAV-INVITES.md).
