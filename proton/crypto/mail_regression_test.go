@@ -142,6 +142,21 @@ func syntheticMessage(n int) record {
 	return record{"ID": "m" + strconv.Itoa(n), "Sender": record{"Address": "actor@example.invalid"}, "Time": 1735689600 + n, "Subject": "Subject " + strconv.Itoa(n), "Unread": 1, "LabelIDs": []string{"0"}}
 }
 
+func TestMailSearchMatchesBeyondDisplayLimit(t *testing.T) {
+	_, write, call := startDriveFixture(t, record{"grants": []string{"content"}})
+	message := syntheticMessage(1)
+	prefix := strings.Repeat("ä", 400)
+	message["Subject"] = prefix + "Straße"
+	write("messages.json", record{"Code": 1000, "Messages": []record{message}})
+	for _, full := range []bool{false, true} {
+		result := call("mail", record{"folder": "INBOX", "limit": 10, "unread": false, "query": "STRASSE", "full_text": full})
+		items, ok := result["messages"].([]any)
+		if !ok || len(items) != 1 || items[0].(record)["Subject"] != prefix {
+			t.Fatalf("subject match or display limit failed (full text %t)", full)
+		}
+	}
+}
+
 func TestMailArrivalContinuation(t *testing.T) {
 	_, write, call := startDriveFixture(t, record{"grants": []string{"content"}, "folders": []string{"INBOX", "Archive"}, "blocked_senders": []string{"blocked@example.invalid"}})
 	page := func(fields record) record {

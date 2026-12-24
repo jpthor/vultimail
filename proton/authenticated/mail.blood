@@ -100,14 +100,16 @@ fn metadata(mut a: Account, args: std.json.DocNode) -> str needs { Vault, Proton
         let seen = unsigned_arg(row,"Unread",2)
         let stamp = unsigned_arg(row,"Time",std.u64.MAX)
         if seen > 1 || stamp > 9223372036 || (unread && seen == 0) { continue }
-        let subject = clean_text(provider_string(row,"Subject"),400)
-        if !query.is_empty() && !filter_fold("$from $subject").contains(query) {
+        // Match the entire header before applying the display bound.
+        let header = provider_string(row,"Subject")
+        if !query.is_empty() && !filter_fold("$from $header").contains(query) {
             if !full { continue }
             let message = obj(mail_fetch(mut a,folder,ids[index]))
             if message.is_empty() { return "null" }
             let .Some(body) = mail_text(a,message.root()) else { return "null" }
             if !filter_fold(body).contains(query) { continue }
         }
+        let subject = clean_text(header,400)
         let date = std.time.format_rfc3339(std.time.Timestamp { ns: stamp.to_i64() * 1000000000 }).replace("Z","+00:00")
         let token = ""
         let id_field = ""
