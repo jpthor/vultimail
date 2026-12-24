@@ -38,6 +38,10 @@ fn contact_id(a: Account, handle:str, kind:str) -> str {
 fn contact_mcp(mut a:Account,op:str,args:std.json.DocNode) -> str needs { Vault, ProtonCurl, std.sys.Random } {
     let path=provider_string(args,"path")
     if !a.worker_contacts || !a.contact_access || !contact_allowed(a.contact_grants,op,path=="") {return "null"}
+    // The generic delete tool has its own authorization, independent of
+    // delete_contact. Require both that grant and the contact edit above.
+    if op=="delete_resource" && (!drive_permitted(a.drive_grants,op) ||
+        provider_string(args,"service")!="contacts" || !owner_fields(args,["service","path","etag"])) {return "null"}
     if op=="contacts" {return contact_records(mut a,args)}
     if op=="check_contact_account" {
         let expected=filter_fold(provider_string(args,"address"))
