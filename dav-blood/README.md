@@ -140,19 +140,32 @@ still possible. The gateway never retries a failed write. Read the current
 record after a successful or ambiguous submission.
 
 Use a single timed VEVENT inside VCALENDAR with VERSION 2.0, UID, DTSTAMP,
-DTSTART, DTEND and SUMMARY. Use UTC values inside the configured window.
+DTSTART, DTEND and SUMMARY. Use UTC values. A single event must fit
+inside the configured window. A series must have an occurrence overlapping
+the window. Read the whole series before editing or deleting its master.
 LOCATION and DESCRIPTION are optional. The owner adds the organizer from
 the approved address and increments the sequence on replacement. The
 signed clear section carries the timing and organizer. The signed encrypted
 section carries the title, location and description. Edits retain the
 original shared key packet. Only events matching this canonical signed
 layout are editable. Unsupported inputs include attendees, invitations,
-alarms, recurring changes, all-day writes, alternate time zones and
-additional VEVENT properties.
+alarms, individual occurrence overrides, all-day writes, alternate time
+zones and additional VEVENT properties.
+
+Use RRULE for a series master, for example `FREQ=WEEKLY;BYDAY=MO,TH;COUNT=8`
+starting on Monday or Thursday. Signed EXDATE values must denote distinct
+occurrences. The owner rejects conflicting remote recurrence metadata,
+unsigned exclusions and replacements that remove the rule. Replacing the
+master changes the entire series, including future occurrences. Deleting
+it removes the entire series.
 
 The MCP worker uses separate owner permissions. Pinned `read_event` and
 `save_event` require `worker_calendar` and `worker_event_edit`. Creation
-also requires `worker_event_create`. Pinned `delete_event` requires
+also requires `worker_event_create`. Pinned `create_event` accepts UTC
+bounds and an optional `rrule` with `worker_calendar` and `worker_event_create`.
+Pinned `update_event` accepts series text edits using `worker_event_edit`.
+For changes to a series schedule, submit the complete reviewed master via
+`save_event`. Pinned `delete_event` requires
 `worker_event_delete` in addition to the edit permissions. Use the
 `read_event` ETag as the reviewed snapshot. The
 [calendar tests](../tests/test_authenticated_calendar.py) exercise these
@@ -235,11 +248,13 @@ The server handles requests serially with five-second HTTP read and write deadli
 parser accepts a subset of HTTP, XML, vCard and iCalendar. It rejects
 chunked requests, DTDs, XML entities, scheduling and nested calendar
 components. Calendar resources support a single UTC or all-day event.
-Fixed daily and weekly recurrence supports INTERVAL, COUNT or inclusive
-UNTIL and up to 128 matching-type EXDATE values in the calendar body.
+Daily, weekly, monthly and yearly rules support INTERVAL, COUNT or
+inclusive UNTIL, and up to 128 matching-type EXDATE values. Weekly BYDAY
+uses a Monday week start and must include DTSTART. Monthly and yearly
+rules follow the day of DTSTART, skipping months without that date.
 Time-range queries test occurrences and return the original series.
 For series that begin before the configured window the remote listing
-must include RRule. Overrides, BYDAY, monthly and yearly rules, RDATE
+must include RRule. Overrides, other BY filters, non-default week starts, RDATE
 and local time zones remain unsupported. REPORT
 supports explicit property lists, unfiltered address book queries,
 calendar queries for the full calendar or VEVENT with an optional UTC

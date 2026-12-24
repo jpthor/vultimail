@@ -51,13 +51,6 @@ priv fn unique_keys(node: std.json.DocNode, count: u64) -> bool {
     true
 }
 
-fn seconds(stamp: str) -> Option<i64> {
-    if !utc_stamp(stamp) { return .None }
-    let text = "${stamp[0..4]}-${stamp[4..6]}-${stamp[6..11]}:${stamp[11..13]}:${stamp[13..16]}"
-    let ts = std.time.parse_rfc3339(text) ?? return .None
-    .Some(ts.ns / 1000000000)
-}
-
 fn parse_config(raw: str) -> Option<Config> {
     let doc = std.json.Doc.parse(raw) ?? return .None
     if doc.is_empty() || !unique_keys(doc.root(), 9) { return .None }

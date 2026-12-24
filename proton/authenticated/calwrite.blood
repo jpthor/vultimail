@@ -8,12 +8,15 @@ struct CalParts {
     timing: str,
     details: str,
     sequence: u64,
+    rule: str,
+    excluded: Vec<i64>,
 }
 
 priv fn cal_parts(text: str, uid: str, address: str, previous: bool, sequence: u64) -> Option<CalParts> {
     if text.len()>65536 || uid.is_empty() || uid.len()>512 || !address_allowed(address) { return .None }
     let flat = text.replace("\r\n","\n").replace("\n ","").replace("\n\t","")
     if flat.contains("\r") || flat.contains("\x00") { return .None }
+    let exceptions: Vec<str> = []
     let fields = Map.new<str,str>()
     let seen = Set.new<str>()
     let lines = flat.split("\n")
@@ -28,10 +31,18 @@ priv fn cal_parts(text: str, uid: str, address: str, previous: bool, sequence: u
         if phase==5 && line=="" { continue }
         if phase!=3 { return .None }
         let pair = std.text.splitn(line,":",2)
-        if pair.len()!=2 || !seen.insert(pair[0].clone()) || clean_text(pair[1],16384)!=pair[1] { return .None }
+        if pair.len()!=2 || clean_text(pair[1],16384)!=pair[1] { return .None }
+        if pair[0]=="EXDATE" || pair[0]=="EXDATE;VALUE=DATE-TIME" {
+            for stamp in pair[1].split(",") {
+                if exceptions.len()>=128 || stamp.len()!=16 { return .None }
+                exceptions.push(stamp.clone())
+            }
+            continue
+        }
+        if !seen.insert(pair[0].clone()) { return .None }
         match pair[0] {
             "UID" | "DTSTAMP" | "DTSTART" | "DTEND" | "SEQUENCE" | "ORGANIZER" |
-            "SUMMARY" | "DESCRIPTION" | "LOCATION" => fields.insert(pair[0].clone(),pair[1].clone()),
+            "SUMMARY" | "DESCRIPTION" | "LOCATION" | "RRULE" => fields.insert(pair[0].clone(),pair[1].clone()),
             _ => { return .None },
         }
     }
@@ -44,6 +55,21 @@ priv fn cal_parts(text: str, uid: str, address: str, previous: bool, sequence: u
     if title.trim()=="" || owner_epoch(stamp).is_none() || owner_epoch(start).is_none() ||
         owner_epoch(end).is_none() || start>=end || (organizer!="" && filter_fold(organizer)!=filter_fold("mailto:$address")) ||
         (previous && organizer=="") { return .None }
+    let rule = fields.get("RRULE") ?? ""
+    let series = Window { start:start.clone(), end:end.clone() }
+    let recurrence_lines = ""
+    if seen.contains("RRULE") {
+        if !recurrence(mut series,rule,false) { return .None }
+        recurrence_lines.push(sdk_fold("RRULE:$rule"))
+        recurrence_lines.push("\r\n")
+        let first = seconds(start) ?? return .None
+        for stamp in exceptions {
+            let at = seconds(stamp) ?? return .None
+            if !series_between(series,first,first+1,at,at+1) { return .None }
+            series.except.push(at)
+            recurrence_lines.push("EXDATE:$stamp\r\n")
+        }
+    } else if !exceptions.is_empty() { return .None }
     let prior = fields.get("SEQUENCE") ?? "0"
     if prior.len()>9 || prior.is_empty() { return .None }
     let count = 0u64
@@ -56,13 +82,13 @@ priv fn cal_parts(text: str, uid: str, address: str, previous: bool, sequence: u
     let begin = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\n${sdk_fold("UID:$uid")}\r\n"
     let finish = "END:VEVENT\r\nEND:VCALENDAR\r\n"
     let org = sdk_fold("ORGANIZER:mailto:$address")
-    let timing = "${begin}DTSTAMP:$stamp\r\nDTSTART:$start\r\nDTEND:$end\r\nSEQUENCE:$next\r\n$org\r\n$finish"
+    let timing = "${begin}DTSTAMP:$stamp\r\nDTSTART:$start\r\nDTEND:$end\r\n${recurrence_lines}SEQUENCE:$next\r\n$org\r\n$finish"
     let details = begin.clone()
     for key in ["SUMMARY","LOCATION","DESCRIPTION"] {
         if seen.contains(key) { let v = fields.get(key) ?? ""; details.push(sdk_fold("$key:$v")); details.push("\r\n") }
     }
     details.push(finish)
-    .Some(CalParts { timing: move timing, details: move details, sequence: count })
+    .Some(CalParts { timing: move timing, details: move details, sequence: count, rule:move rule, excluded:series.except.clone() })
 }
 
 priv fn cal_keys(a: Account, bootstrap: std.json.DocNode) -> Option<(str,str)> needs { Vault } {
@@ -115,9 +141,29 @@ priv fn cal_keys(a: Account, bootstrap: std.json.DocNode) -> Option<(str,str)> n
 priv fn solo_event(event: std.json.DocNode, cal: str, id: str) -> bool {
     if provider_string(event,"ID")!=id || provider_string(event,"CalendarID")!=cal ||
        unsigned_arg(event,"IsOrganizer",0)!=1 || provider_string(event,"SharedKeyPacket")=="" { return false }
-    for key in ["AttendeesEvents","Attendees","Exdates","Notifications","RRule","RecurrenceID","MoreAttendees","AttendeesInfo","ParentID"] {
+    if event.get("RecurrenceID") is .Some(value) && !value.is_null() { return false }
+    for key in ["AttendeesEvents","Attendees","Notifications","MoreAttendees","AttendeesInfo","ParentID"] {
         if event.get(key) is .Some(v) && !v.is_null() && v.encode()!="[]" && v.encode()!="{}" &&
             v.encode()!="0" && v.encode()!="false" && v.encode()!="\"\"" { return false }
+    }
+    true
+}
+
+// Mirror metadata must agree with the signed master. Never change an
+// occurrence override or silently discard cancellations stored separately.
+priv fn series_matches(event: std.json.DocNode, old: CalParts) -> bool {
+    if event.get("RRule") is .Some(v) && !v.is_null() {
+        let rule = v.as_str() ?? return false
+        if rule!=old.rule && rule!="RRULE:${old.rule}" { return false }
+    }
+    if event.get("Exdates") is .Some(values) && !values.is_null() {
+        if !values.is_array() || values.len()!=old.excluded.len() { return false }
+        let seen = Set.new<i64>()
+        let it = values.elems()
+        while it.next(values) is .Some(value) {
+            let at = value.as_i64() ?? return false
+            if !seen.insert(at) || !old.excluded.contains(at) { return false }
+        }
     }
     true
 }
@@ -157,7 +203,7 @@ priv fn calendar_commit(mut a: Account, args: std.json.DocNode, worker: bool) ->
     let expected = provider_string(args,"expected")
     let deleting = content==""
     let create = path==""
-    let write = if worker { a.worker_event_edit && (!create || a.worker_event_create) } else { a.calendar_write }
+    let write = if worker { if create { a.worker_event_create } else { a.worker_event_edit } } else { a.calendar_write }
     let remove = if worker { a.worker_event_edit && a.worker_event_delete } else { a.calendar_delete }
     if !calendar_permission(write,remove,deleting,create) ||
        (create && expected!="") || (!create && expected.len()!=64) { return CAL_INVALID }
@@ -173,6 +219,7 @@ priv fn calendar_commit(mut a: Account, args: std.json.DocNode, worker: bool) ->
     let color = "null"
     let sequence = 0u64
     let prior = ""
+    let recurring = false
     if !create {
         let parts = (a.handles.get(path) ?? "").split(":")
         if parts.len()!=2 || parts[0]!="event" || !valid_handle(parts[1]) { return CAL_STALE }
@@ -185,6 +232,8 @@ priv fn calendar_commit(mut a: Account, args: std.json.DocNode, worker: bool) ->
         let body = opened_resource(mut a,raw,id,true)
         if body=="" || fixture_digest(body)!=expected { return CAL_STALE }
         let .Some(old) = cal_parts(body,uid,a.address,true,0) else { return CAL_INVALID }
+        if !series_matches(event,old) { return CAL_INVALID }
+        recurring = old.rule!=""
         let .Some(cards) = event.get("SharedEvents") else { return CAL_INVALID }
         if !cards.is_array() || cards.len()!=2 { return CAL_INVALID }
         let .Some(first) = cards.at(0) else { return CAL_INVALID }
@@ -201,6 +250,7 @@ priv fn calendar_commit(mut a: Account, args: std.json.DocNode, worker: bool) ->
     let fields = ""
     if !deleting {
         let .Some(parts) = cal_parts(content,uid,a.address,false,sequence) else { return CAL_INVALID }
+        if recurring && parts.rule=="" { return CAL_INVALID }
         fields = ",\"Clear\":${quoted(parts.timing)},\"Private\":${quoted(parts.details)}"
     }
     let data = "{$auth,\"Delete\":$deleting$previous$fields}"
@@ -295,7 +345,7 @@ test "calendar update and removal remain independent under changes of input or p
 // the separate same-UID DAV mutation or submit arbitrary event-sync JSON.
 fn calendar_mcp_op(args: std.json.DocNode, worker: bool) -> bool {
     let action = provider_string(args,"action")
-    action=="save_event" || action=="delete_event" || (worker && action=="read_event")
+    action=="create_event" || action=="update_event" || action=="save_event" || action=="delete_event" || (worker && action=="read_event")
 }
 
 priv fn submitted_uid(ics: str) -> str {
@@ -310,18 +360,31 @@ priv fn submitted_uid(ics: str) -> str {
     uid
 }
 
-fn calendar_mcp(mut a: Account, args: std.json.DocNode) -> str needs { Vault, ProtonCurl, std.sys.Random } {
-    if !a.worker_calendar || !a.worker_event_edit || a.calendar=="" ||
+fn calendar_mcp(mut a: Account, args: std.json.DocNode) -> str needs { std.sys.Clock, Vault, ProtonCurl, std.sys.Random } {
+    if !a.worker_calendar || a.calendar=="" ||
        !owner_fields(args,["action","identity","fields"]) ||
        !std.crypto.ct_eq(binding(a,true),provider_string(args,"identity")) { return "null" }
     let .Some(fields) = args.get("fields") else { return "null" }
     let op = provider_string(args,"action")
+    if op!="create_event" && !a.worker_event_edit { return "null" }
     if op=="read_event" { return read_resource(mut a,fields,true) }
     let path = ""
     let expected = ""
     let content = ""
     let uid = ""
-    if op=="save_event" && owner_fields(fields,["calendar","path","etag","icalendar"]) {
+    if op=="create_event" && a.worker_event_create {
+        uid = owner_nonce() ?? return "null"
+        content = typed_create(fields,uid) ?? return "null"
+    } else if op=="update_event" {
+        path = provider_string(fields,"event_id")
+        expected = provider_string(fields,"snapshot")
+        if path=="" || expected.len()!=64 { return "null" }
+        let query = obj("{\"path\":${quoted(path)}}")
+        let previous = obj(read_resource(mut a,query.root(),true))
+        if previous.is_empty() || provider_string(previous.root(),"etag")!=expected { return "null" }
+        content = typed_edit(fields,provider_string(previous.root(),"content")) ?? return "null"
+        uid = submitted_uid(content)
+    } else if op=="save_event" && owner_fields(fields,["calendar","path","etag","icalendar"]) {
         if provider_string(fields,"calendar")!="default" { return "null" }
         let entries = fields.fields()
         while entries.next(fields) is .Some(field) { if !field.value.is_str() { return "null" } }
@@ -346,6 +409,13 @@ fn calendar_mcp(mut a: Account, args: std.json.DocNode) -> str needs { Vault, Pr
     if change.is_empty() { return "null" }
     let result = calendar_commit(mut a,change.root(),true)
     if result==CAL_INVALID || result==CAL_LOST || result==CAL_STALE { return "null" }
+    if op=="create_event" || op=="update_event" {
+        let saved = obj(result)
+        if saved.is_empty() { return "null" }
+        let handle = provider_string(saved.root(),"path")
+        if handle=="" { return "null" }
+        return "{\"event_id\":${quoted(handle)},\"path\":${quoted(handle)}}"
+    }
     result
 }
 

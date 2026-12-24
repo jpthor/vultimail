@@ -108,7 +108,7 @@ fn submit_event(conn: Connection, cfg: Config, snapshot: Store, req: Request,
     let handle = ""
     if !creating {
         let old = snapshot.items[index]
-        if old.kind != "event" || old.owner_handle == "" || old.window.step != 0 || old.window.all_day {
+        if old.kind != "event" || old.owner_handle == "" || old.window.all_day {
             return error_reply("409 Conflict")
         }
         uid = old.uid.clone()
@@ -123,8 +123,8 @@ fn submit_event(conn: Connection, cfg: Config, snapshot: Store, req: Request,
         }
         let .Some(event) = configured_resource(body,false,true) else { return error_reply("400 Bad Request") }
         if (!creating && uid != event.uid) || req.path != "/vulti/default/${digest(event.uid)}.ics" ||
-           event.window.step != 0 || event.window.all_day || event.window.end == "" ||
-           event.window.start < cfg.start || event.window.end > cfg.end { return error_reply("409 Conflict") }
+           event.window.all_day || event.window.end == "" ||
+           !event_visible(event.window,cfg.start,cfg.end) { return error_reply("409 Conflict") }
         uid = event.uid.clone()
         let total = body.len()
         let count = 1u64
@@ -137,4 +137,9 @@ fn submit_event(conn: Connection, cfg: Config, snapshot: Store, req: Request,
     let current = private_config(dir) ?? return error_reply("503 Service Unavailable")
     if current != raw { return error_reply("403 Forbidden") }
     submission_reply(call(conn,"write_event",args),creating)
+}
+
+fn event_visible(event: Window, start: str, end: str) -> bool {
+    if event.months==0 && event.step==0 { return event.start>=start && event.end<=end }
+    overlaps(Window { start:start.clone(), end:end.clone() },event)
 }

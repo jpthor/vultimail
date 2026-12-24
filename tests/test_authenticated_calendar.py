@@ -236,3 +236,82 @@ class CalendarWrites(unittest.TestCase):
         )
         self.assertTrue(removed["structuredContent"]["deleted"])
         self.assertEqual(self.captured(), {"ID": "e1", "DeletionReason": 0})
+
+    def test_recurring_master_roundtrip_and_mismatched_exceptions(self):
+        self.start()
+        rule = b"FREQ=WEEKLY;BYDAY=MO,TH;COUNT=8"
+
+        def make(rule):
+            return EVENT.replace(b"SUMMARY:", b"RRULE:" + rule + b"\r\nSUMMARY:")
+
+        for bad in (
+            b"FREQ=WEEKLY;BYDAY=MO",
+            b"FREQ=DAILY;COUNT=2;UNTIL=20261224T100000Z",
+            b"FREQ=DAILY;INTERVAL=0",
+            b"FREQ=DAILY\r\nEXDATE:20261224T110000Z",
+            b"FREQ=DAILY\r\nRECURRENCE-ID:20261224T100000Z",
+        ):
+            self.assertEqual(self.create(make(bad)), 400)
+            self.assertFalse(self.capture.exists())
+        body = make(rule + b"\r\nEXDATE:20261228T100000Z")
+        self.assertEqual(self.create(body), 201)
+        record = self.publish(self.captured())
+        self.assertIn("RRULE:" + rule.decode(), record["SharedEvents"][0]["Data"])
+        record.update(RRule=rule.decode(), Exdates=[1798452000])
+        self.save("event", {"Code": 1000, "Event": record})
+        status, headers, content = self.request(dav.EVENT)
+        self.assertEqual(status, 200)
+        guard = {"If-Match": headers["ETag"]}
+        self.assertIn(b"EXDATE:20261228T100000Z", content)
+        for mismatch in (
+            {"Exdates": []},
+            {"RRule": "FREQ=DAILY"},
+            {"RecurrenceID": 0},
+        ):
+            self.save("event", {"Code": 1000, "Event": dict(record, **mismatch)})
+            self.assertEqual(self.request(dav.EVENT, "DELETE", **guard)[0], 400)
+            self.assertFalse(self.capture.exists())
+        self.save("event", {"Code": 1000, "Event": record})
+        self.assertEqual(self.request(dav.EVENT, "PUT", EVENT, **guard)[0], 400)
+        changed = content.replace(b"COUNT=8", b"COUNT=7")
+        self.assertEqual(self.request(dav.EVENT, "PUT", changed, **guard)[0], 204)
+        self.publish(self.captured(), record["SharedKeyPacket"])
+        _, headers, updated = self.request(dav.EVENT)
+        self.assertIn(b"COUNT=7", updated)
+        self.assertIn(b"SEQUENCE:1", updated)
+        self.assertEqual(self.request(dav.EVENT, "DELETE", **guard)[0], 412)
+        self.assertEqual(
+            self.request(dav.EVENT, "DELETE", **{"If-Match": headers["ETag"]})[0],
+            204,
+        )
+
+    @unittest.skipUnless(os.environ.get("VULTIMAIL_BLOOD_BIN"), "requires Blood worker")
+    def test_typed_series_creation_and_edit(self):
+        self.start(write=False, delete=False, mcp=True)
+        ident = {"calendar_identity": dav.CALENDAR}
+        args = dict(
+            title="Meet; at noon",
+            start="20261224T100000Z",
+            end="20261224T110000Z",
+            rrule="FREQ=MONTHLY;COUNT=6",
+            **ident,
+        )
+        self.assertTrue(self.mcp("create_event", timezone="Unknown", **args)["isError"])
+        self.assertFalse(self.capture.exists())
+        result = self.mcp("create_event", **args)
+        handle = result["structuredContent"]["event_id"]
+        record = self.publish(self.captured())
+        saved = self.mcp("read_event", path=handle, **ident)["structuredContent"]
+        self.assertIn(r"SUMMARY:Meet\; at noon", saved["content"])
+        edit = dict(event_id=handle, snapshot=saved["etag"], **ident)
+        self.assertTrue(
+            self.mcp(
+                "update_event", start="20261225T100000Z", end="20261225T110000Z", **edit
+            )["isError"]
+        )
+        self.assertFalse(self.capture.exists())
+        self.assertFalse(self.mcp("update_event", title="Updated", **edit)["isError"])
+        self.publish(self.captured(), record["SharedKeyPacket"])
+        saved = self.mcp("read_event", path=handle, **ident)["structuredContent"]
+        self.assertIn("SUMMARY:Updated", saved["content"])
+        self.assertIn("RRULE:FREQ=MONTHLY;COUNT=6", saved["content"])

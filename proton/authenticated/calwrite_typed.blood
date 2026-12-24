@@ -1,0 +1,85 @@
+namespace proton
+
+priv fn event_clock() -> str needs { std.sys.Clock } {
+    let now = std.time.wall_ns()
+    let stamp = std.time.format_rfc3339(std.time.Timestamp { ns:now-now%1000000000 })
+    stamp.replace("-","").replace(":","")
+}
+
+priv fn event_string(raw: str) -> Option<str> {
+    let text = raw.replace("\r\n","\n")
+    if clean_text(text.replace("\n",""),16384)!=text.replace("\n","") { return .None }
+    .Some(text.replace("\\","\\\\").replace("\n","\\n").replace(",","\\,").replace(";","\\;"))
+}
+
+fn typed_create(fields: std.json.DocNode, uid: str) -> Option<str> needs { std.sys.Clock } {
+    if !owner_fields(fields,["calendar","title","start","end","location","description","timezone","rrule"]) ||
+        provider_string(fields,"calendar")!="default" { return .None }
+    let it = fields.fields()
+    while it.next(fields) is .Some(field) { if !field.value.is_str() { return .None } }
+    let zone = provider_string(fields,"timezone")
+    if zone!="" && zone!="UTC" { return .None }
+    let start = provider_string(fields,"start")
+    let finish = provider_string(fields,"end")
+    if !utc_stamp(start) || !utc_stamp(finish) || finish<=start { return .None }
+    let rule = provider_string(fields,"rrule")
+    let body = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:$uid\r\nDTSTAMP:${event_clock()}\r\nDTSTART:$start\r\nDTEND:$finish\r\n"
+    if rule!="" {
+        let window = Window { start:start.clone(),end:finish.clone() }
+        if !recurrence(mut window,rule,false) { return .None }
+        body.push(sdk_fold("RRULE:$rule"))
+        body.push("\r\n")
+    }
+    for key in ["title","location","description"] {
+        let value = event_string(provider_string(fields,key)) ?? return .None
+        if value.trim()=="" {
+            if key=="title" { return .None }
+            continue
+        }
+        let name = if key=="title" { "SUMMARY" } else { std.text.upper(key) }
+        body.push(sdk_fold("$name:$value"))
+        body.push("\r\n")
+    }
+    body.push("END:VEVENT\r\nEND:VCALENDAR\r\n")
+    .Some(move body)
+}
+
+fn typed_edit(fields: std.json.DocNode, previous: str) -> Option<str> needs { std.sys.Clock } {
+    if !owner_fields(fields,["event_id","snapshot","title","start","end","location","description"]) { return .None }
+    let replacements = Map.new<str,str>()
+    let it = fields.fields()
+    while it.next(fields) is .Some(field) {
+        let key = field.key_str()
+        if key=="event_id" || key=="snapshot" || field.value.is_null() { continue }
+        let raw = field.value.as_str() ?? return .None
+        if key=="start" || key=="end" {
+            if !utc_stamp(raw) { return .None }
+            replacements.insert(if key=="start" { "DTSTART" } else { "DTEND" },raw.clone())
+        } else {
+            let escaped = event_string(raw) ?? return .None
+            if key=="title" && escaped.trim()=="" { return .None }
+            replacements.insert(if key=="title" { "SUMMARY" } else { std.text.upper(key) },move escaped)
+        }
+    }
+    if replacements.is_empty() || replacements.lookup("DTSTART").is_some()!=replacements.lookup("DTEND").is_some() { return .None }
+    let body = ""
+    let flat = previous.replace("\r\n ","").replace("\r\n\t","")
+    for line in flat.split("\r\n") {
+        if line=="" { continue }
+        let key = line.split(":")[0]
+        if key=="RRULE" && replacements.lookup("DTSTART").is_some() { return .None }
+        if replacements.lookup(key).is_some() { continue }
+        if line=="END:VEVENT" {
+            for name in ["DTSTART","DTEND","SUMMARY","LOCATION","DESCRIPTION"] {
+                if replacements.lookup(name) is .Some(value) && value!="" {
+                    body.push(sdk_fold("$name:$value"))
+                    body.push("\r\n")
+                }
+            }
+        }
+        if key=="DTSTAMP" { body.push("DTSTAMP:${event_clock()}") }
+        else { body.push(sdk_fold(line)) }
+        body.push("\r\n")
+    }
+    .Some(move body)
+}

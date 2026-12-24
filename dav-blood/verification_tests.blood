@@ -187,7 +187,7 @@ test "UTC all-day and weekly events preserve exclusive boundaries and cancellati
     assert overlaps(Window { start: "20240229T105959Z" },limit.window)
     assert !overlaps(Window { start: "20240229T110000Z" },limit.window)
     for rule in ["FREQ=DAILY;COUNT=0","FREQ=WEEKLY;INTERVAL=0","FREQ=WEEKLY;BYDAY=MO","FREQ=DAILY;FREQ=DAILY",
-        "FREQ=DAILY;COUNT=1;UNTIL=20240229T100000Z", "FREQ=MONTHLY"] {
+        "FREQ=DAILY;COUNT=1;UNTIL=20240229T100000Z", "FREQ=SECONDLY"] {
         assert series("$start\r\nRRULE:$rule").is_none()
     }
     assert series("$start\r\nEXDATE:20240229T100000Z").is_none()
