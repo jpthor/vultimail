@@ -104,7 +104,10 @@ key before creating the GPG-protected session. Existing sessions cannot be
 overwritten with this command. To intentionally replace a native login for
 the pinned account, stop the owner service and use
 `"$owner" --renew-login` instead. A rejected proof, second factor or wrong
-identity leaves the old encrypted record in place. Replacement does not
+identity leaves the old encrypted record in place. The candidate also has
+to see every selected calendar and every approved sender with sending
+enabled and an address key. A failed check leaves the old record in place.
+Replacement does not
 revoke independent sessions on other devices.
 
 Exit status 0 means success. Status 2 means setup, policy, permissions or
@@ -113,10 +116,54 @@ or protected persistence failed. Unsupported CAPTCHA and hardware-key
 challenges stop login. Stop on failure and resolve it privately before any
 further attempt.
 
+Before handing off, run `"$owner" --check-access` privately. It checks
+that the owner-generated `worker.json` still matches the reviewed policy,
+binds the session to the expected account and verifies any selected sender
+and calendar IDs. A successful check prints nothing. A mismatch stops with
+status 2 or 3. This check does not exercise a running worker or inspect
+mail, event contents, contact records or Drive files.
+
 Have the administrator provision only `worker.json` via the native
 installer's `--configure` input. Never grant the worker access to the
 owner directory. Restart the service only after confirming the intended
 socket and permissions on the host.
+
+## Private identity and calendar review
+
+These one-shot commands require the owner service to be stopped. Keep
+their output private. Only the login owner should run them.
+
+| Owner option | Result |
+| --- | --- |
+| `--unlock` | Opens the local protected session without contacting the provider or printing its contents |
+| `--identity` | Account ID and active send-capable addresses |
+| `--calendars` | Same fields plus calendar IDs and names |
+| `--calendar-inventory` | Account ID and calendar IDs, names and owner addresses where available |
+
+To change an existing editable calendar selection, pause device sync
+and review `"$owner" --calendar-inventory`. Prepare a private mode-0600
+JSON file containing the reviewed account ID, the complete existing
+alias-to-ID mapping and the complete ordered list of desired IDs.
+For example, this promotes a shared calendar and retains the former
+default as a secondary calendar.
+
+```json
+{
+  "user_id": "REPLACE_WITH_VERIFIED_ACCOUNT_ID",
+  "previous": {"default": "ORIGINAL_ID", "calendar-2": "SHARED_ID"},
+  "selected": ["SHARED_ID", "ORIGINAL_ID"]
+}
+```
+
+After approval, run `"$owner" --select-calendars "$HOME/selection.json"`.
+The first ID becomes the default. Omitted calendars lose access, surviving
+secondary calendars keep their aliases and new aliases never reuse removed
+slots. A missing ID, duplicate ID, stale previous mapping or mismatched
+account prevents the change. The owner atomically updates its calendar
+pins while preserving other settings and the worker token. Run
+`--check-access` again before restarting. Review the separate DAV calendar
+and device pins before resuming sync. No device gains a new grant from
+this command.
 
 ## Offline checks
 

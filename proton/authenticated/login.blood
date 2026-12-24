@@ -104,7 +104,10 @@ priv fn login_finish(mut a: Account, auth: std.json.DocNode, fields: std.json.Do
     let mode = if auth.get("PasswordMode").is_some() { unsigned_arg(auth, "PasswordMode", 0) } else { 1 }
     let field = match mode { 1 => "password", 2 => "mailbox_password", _ => return false }
     passed.key = login_unlock(mut a, provider_string(fields, field))
-    enrollment_complete(passed) && session_save(a, if renew { "persist" } else { "enroll" })
+    // Probe the candidate before replacing a working session. Do not
+    // refresh or persist it after a missing sender or calendar binding.
+    enrollment_complete(passed) && approved_inventory(a) &&
+        session_save(a, if renew { "persist" } else { "enroll" })
 }
 
 fn enroll(mut a: Account, interactive: bool, renew: bool) -> bool needs { Vault, ProtonCurl, PrivateOwner, std.sys.Stdio } {

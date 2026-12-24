@@ -174,7 +174,7 @@ uint64_t vm_proton_https(const uint8_t *uid, size_t uid_len,
     }
     if (!file) return 0;
     const char *enroll = getenv("VM_ENROLL_FIXTURE");
-    if (enroll && !strcmp(enroll, "1")) {
+    if (enroll && !strcmp(enroll, "1") && strcmp(file,"calendars")) {
         const char *steps[] = {"info", "login", "totp", "users", "addresses", "salts"};
         for (size_t i = 0; i < sizeof(steps)/sizeof(steps[0]); i++) {
             if (strcmp(file,steps[i])) continue;

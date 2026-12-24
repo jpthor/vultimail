@@ -127,6 +127,12 @@ fn enrollment_files(raw:str,old:str,uid:u64,nonce:str) -> Option<OwnerFiles> {
        ((a.worker_event_create || a.worker_event_edit || a.worker_rsvp) && !a.worker_calendar) ||
        ((a.calendar_write || a.calendar_delete || a.worker_calendar) && a.calendar=="") ||
        ((a.worker_contacts || a.contact_write || a.contact_delete) && !a.contact_access) {return .None}
+    let worker=worker_handoff(a,uid)
+    .Some(OwnerFiles {policy:move policy,worker:move worker})
+}
+
+fn worker_handoff(a:Account,uid:u64) -> str {
+    let nonce=a.token
     let services:Vec<str>=[]
     let grants=a.grants.clone()
     if a.worker_contacts {services.push("contacts")
@@ -141,7 +147,7 @@ fn enrollment_files(raw:str,old:str,uid:u64,nonce:str) -> Option<OwnerFiles> {
         for grant in a.drive_grants {grants.push(grant.clone())}
     }
     let worker="{\"backend\":\"protonlite\",\"protonlite\":{\"uid\":$uid,\"token\":${quoted(nonce)},\"services\":${std.json.encode(services)},\"grants\":${std.json.encode(grants)},\"senders\":${std.json.encode(a.senders)},\"folders\":${std.json.encode(a.folders)}}}"
-    .Some(OwnerFiles {policy:move policy,worker:move worker})
+    worker
 }
 
 fn prepare_owner(args:Vec<str>,dir:str) -> bool needs { std.os.Libc, std.sys.Random, PrivateOwner } {

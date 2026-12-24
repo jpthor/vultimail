@@ -4,15 +4,20 @@ pub fn main() -> u8 needs { std.sys.Clock, std.os.Libc, std.sys.Env, std.sys.Ran
         let args=std.os.args()
         if args.len()==1 && args[0]=="--family-join" { return family_receiver() ?? 3 }
         let login=args.len()==1 && (args[0]=="--login" || args[0]=="--renew-login")
+        let inspect=owner_inspection(args)
         if !args.is_empty() {
             if PrivateOwner.private_process()!=1 || std.sys.Env.var("VULTIMAIL_AUTH_ENROLL").is_some() { return 2 }
-            if !login {
+            if !login && !inspect {
                 let dir=std.sys.Env.var("VULTIMAIL_AUTH_DIR") ?? ""
                 return if prepare_owner(args,dir) { 0 } else { 2 }
             }
         }
         let raw = vault_call(r#"{"op":"config"}"#,65536)
         let .Some(account) = account_config(raw) else { return 2 }
+        if inspect {
+            let dir=std.sys.Env.var("VULTIMAIL_AUTH_DIR") ?? ""
+            return owner_inspect(mut account,dir,raw,args)
+        }
         if login || std.sys.Env.var("VULTIMAIL_AUTH_ENROLL") == .Some("1") {
             let renew=login && args[0]=="--renew-login"
             if login {

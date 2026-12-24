@@ -83,11 +83,15 @@ fn account_config(raw: str) -> Option<Account> {
     let doc = obj(raw)
     if doc.is_empty() { return .None }
     let cfg = doc.root()
-    if !owner_fields(cfg, ["fingerprint","token","user_id","calendar_id","calendars","worker_rsvp","worker_calendar_admin","address","contacts","contact_grants","contact_write","contact_delete","mail","blocked_senders","worker_uid","worker_contacts","worker_calendar","grants","folders","senders","drive_root","drive_grants","drive_shares","calendar_write","calendar_delete","worker_event_create","worker_event_edit","worker_event_delete"]) { return .None }
+    if !owner_fields(cfg, ["fingerprint","token","user_id","calendar_id","calendars","calendar_high_water","worker_rsvp","worker_calendar_admin","address","contacts","contact_grants","contact_write","contact_delete","mail","blocked_senders","worker_uid","worker_contacts","worker_calendar","grants","folders","senders","drive_root","drive_grants","drive_shares","calendar_write","calendar_delete","worker_event_create","worker_event_edit","worker_event_delete"]) { return .None }
     let peer = unsigned_arg(cfg,"worker_uid",0)
     if cfg.get("worker_uid").is_some() && (peer == 0 || peer >= 4294967295 || !provider_bool(cfg,"mail")) { return .None }
     let id = provider_string(cfg,"user_id")
     let cal = provider_string(cfg,"calendar_id")
+    if cfg.get("calendar_high_water") is .Some(water) {
+        let high=water.as_u64() ?? return .None
+        if cal=="" || high<1 || high>99999999999 {return .None}
+    }
     let ids:Vec<str>=[cal.clone()]
     let names:Vec<str>=["default"]
     if cfg.get("calendars") is .Some(table) {

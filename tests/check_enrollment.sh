@@ -12,7 +12,8 @@ mkdir "$work/new" "$work/imported"
 uid=$(id -u)
 fp=FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF
 pin="{\"user_id\":\"fixture-owner\",\"fingerprint\":\"$fp\",\"address\":\"fixture@example.invalid\",\"worker_uid\":$((uid+1)),\"mail\":true,\"blocked_senders\":[\"@blocked.invalid\"]"
-printf '%s}\n' "$pin" > "$work/profile"
+printf '%s,"calendar_id":"original","worker_calendar":true,"worker_event_edit":true}\n' "$pin" > "$work/profile"
+printf '%s\n' '{"Code":1000,"Calendars":[{"ID":"original","Name":"Mine","Owner":{"Email":"fixture@example.invalid"},"Members":["Private"]},{"ID":"team","Name":"Team","Owner":"admin@example.invalid"}]}' > "$work/calendars.json"
 printf '{"backend":"protonlite","protonlite":{"uid":%s,"token":"%064d","services":[],"grants":["content"],"folders":["INBOX","Archive"]}}\n' "$uid" 0 > "$work/legacy"
 deny() {
     if "$bin" "$@" > "$work/out" 2>&1; then exit 1; fi
@@ -38,9 +39,41 @@ if login 123456 --login; then exit 1; fi
 before=$(ls -di "$target")
 if login 654321 --renew-login; then exit 1; fi
 [[ ! -s $work/out && $(ls -di "$target") == "$before" ]]
+mv "$work/calendars.json" "$work/missing"
+if login 123456 --renew-login; then exit 1; fi
+[[ ! -s $work/out && $(ls -di "$target") == "$before" ]]
+mv "$work/missing" "$work/calendars.json"
 login 123456 --renew-login
 [[ ! -s $work/out && $(ls -di "$target") != "$before" ]]
+unset VM_ENROLL_FIXTURE
+printf '%s\n' '{"Code":1000,"User":{"ID":"fixture-owner"}}' > "$work/users.json"
+printf '%s\n' '{"Code":1000,"Addresses":[{"Email":"fixture@example.invalid","Status":1,"Send":1,"Keys":[{"ID":"private-key-id"}]}]}' > "$work/addresses.json"
+"$bin" --unlock
+"$bin" --check-access
+"$bin" --identity > "$work/out"
+grep -Fq '"senders":["fixture@example.invalid"],"calendars":[]' "$work/out"
+"$bin" --calendars > "$work/out"
+grep -Fq '"name":"Team"' "$work/out"
+if grep -Eq 'admin@|private-key-id|Members|Private' "$work/out"; then exit 1; fi
+"$bin" --calendar-inventory > "$work/out"
+grep -Fq '"owner":"admin@example.invalid"' "$work/out"
+if grep -Eq 'senders|private-key-id|Members|Private' "$work/out"; then exit 1; fi
+printf '%s\n' '{"user_id":"fixture-owner","previous":{"default":"original"},"selected":["team","original"]}' > "$work/pins"
+"$bin" --select-calendars "$work/pins"
+grep -Fq '"calendar_id":"team"' "$work/new/policy.json"
+grep -Fq '"calendar-2":"original"' "$work/new/policy.json"
+deny --select-calendars "$work/pins"
+printf '%s\n' '{"user_id":"fixture-owner","previous":{"default":"team","calendar-2":"original"},"selected":["team"]}' > "$work/pins"
+"$bin" --select-calendars "$work/pins"
+printf '%s\n' '{"user_id":"fixture-owner","previous":{"default":"team"},"selected":["team","original"]}' > "$work/pins"
+"$bin" --select-calendars "$work/pins"
+grep -Fq '"calendar-3":"original"' "$work/new/policy.json"
+"$bin" --check-access
+printf '%s\n' '{}' > "$work/new/worker.json"
+deny --check-access
+deny --calendar-inventory extra
 export VULTIMAIL_AUTH_DIR="$work/imported"
+printf '%s}\n' "$pin" > "$work/profile"
 printf '%s,"grants":["send"],"senders":["fixture@example.invalid"]}\n' "$pin" > "$work/over"
 deny --migrate "$work/over" "$work/legacy"
 deny --migrate "$work/profile" "$work/absent"
