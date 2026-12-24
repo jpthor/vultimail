@@ -1,0 +1,97 @@
+namespace davpilot
+
+// RFC 4791 section 9.6.5. Resolve civil instants per occurrence, with
+// separate UTC conversions for the start and finish across a DST change.
+fn expanded_stamp(event:Window,instant:i64) -> Option<str> {
+    let at=instant
+    if event.zone is .Some(zone) {at=zone_instant(zone,instant) ?? return .None}
+    if at < -9223372036 || at>9223372036 {return .None}
+    let text=std.time.format_rfc3339(std.time.Timestamp {ns:at*1000000000}).replace("-","").replace(":","")
+    if !utc_stamp(text) {return .None}
+    if event.all_day {return .Some(text[0..8].clone())}
+    .Some(move text)
+}
+
+fn expanded_event(template:Vec<str>,start:str,end:str,at:str,day:bool) -> str {
+    let output="BEGIN:VEVENT\r\n"
+    let suffix=if day {";VALUE=DATE"} else {""}
+    if at!="" {output.push("RECURRENCE-ID$suffix:$at\r\n")}
+    let depth=0u64
+    for line in template {
+        let key=std.text.upper(line.split(":")[0].split(";")[0])
+        if key=="BEGIN" {depth+=1}
+        if depth==0 {
+            if key=="RRULE" || key=="EXRULE" || key=="RDATE" || key=="EXDATE" || key=="RECURRENCE-ID" {continue}
+            if key=="DTSTART" {output.push("DTSTART$suffix:$start\r\n");continue}
+            if key=="DTEND" {output.push("DTEND$suffix:$end\r\n");continue}
+        }
+        if key=="END" && depth>0 {depth-=1}
+        output.push("$line\r\n")
+    }
+    output.push("END:VEVENT\r\n")
+    output
+}
+
+fn expansion_template(text:str) -> Option<Vec<str>> {
+    let lines:Vec<str>=[]
+    let active=false
+    for line in text.replace("\r\n","\n").replace("\n ","").replace("\n\t","").split("\n") {
+        if line=="BEGIN:VEVENT" {active=true;continue}
+        if line=="END:VEVENT" && active {return .Some(move lines)}
+        if active {lines.push(line.clone())}
+    }
+    .None
+}
+
+fn expand_series(item:Item,plan:Projection) -> Option<str> {
+    let event=item.window
+    let first=seconds(event.start) ?? return .None
+    let length=if event.end=="" {0i64} else {(seconds(event.end) ?? return .None)-first}
+    let starts=occurrences(event,plan.lo,plan.hi,4096) ?? return .None
+    let template=expansion_template(item.body) ?? return .None
+    let out="BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//VultiMail//DAV//EN\r\n"
+    for instant in starts {
+        let start=expanded_stamp(event,instant) ?? return .None
+        let end=expanded_stamp(event,instant+length) ?? return .None
+        let id=if instant==first {""} else {start.clone()}
+        out.push(expanded_event(template,start,end,id,event.all_day))
+        if out.len()>8388608 {return .None}
+    }
+    for child in event.replacements {
+        let start=seconds(child.start) ?? return .None
+        let end=seconds(child.end) ?? return .None
+        if start>=plan.hi || end<=plan.lo {continue}
+        let moved=expansion_template(child.card) ?? return .None
+        out.push(expanded_event(moved,child.start,child.end,child.at,false))
+        if out.len()>8388608 {return .None}
+    }
+    out.push("END:VCALENDAR\r\n")
+    .Some(move out)
+}
+
+test "expanding calendar reports honors exceptions and keeps the stored resource intact" {
+    let req=Request {method:"REPORT",path:"/vulti/default/",access:"calendar",depth:"1"}
+    let store=initial_store(2)
+    store.items[5].body=store.items[5].body.replace("END:VEVENT","RRULE:FREQ=DAILY;COUNT=4\r\nEXDATE:20261225T100000Z\r\nEND:VEVENT")
+    let .Some(meta)=resource(store.items[5].body,false) else {assert false;return}
+    store.items[5].window=meta.window.clone()
+    let query=r#"<C:calendar-query xmlns:C="urn:ietf:params:xml:ns:caldav" xmlns:D="DAV:"><D:prop><D:getetag/><C:calendar-data><C:expand start="20261224T000000Z" end="20261227T100000Z"/></C:calendar-data></D:prop></C:calendar-query>"#
+    let result=dispatch(mut store,req,query)
+    assert result.contains("207 Multi-Status") && result.contains("DTSTART:20261224T100000Z")
+    assert result.contains("RECURRENCE-ID:20261226T100000Z") && !result.contains("RECURRENCE-ID:20261224")
+    assert !result.contains("20261225") && !result.contains("20261227") && !result.contains("RRULE")
+    assert store.items[5].body.contains("RRULE")
+    assert dispatch(mut store,req,query.replace("20261227","20261223")).contains("400 Bad Request")
+}
+
+test "IANA civil expansion converts each event through daylight transitions" {
+    provide {std.os.Libc} {
+        let body="BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:test\r\nDTSTART;TZID=America/New_York:20240309T100000\r\nDTEND;TZID=America/New_York:20240309T110000\r\nRRULE:FREQ=DAILY;COUNT=2\r\nSUMMARY:Demo\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        let .Some(meta)=configured_event(body,true) else {assert false;return}
+        let item=Item {kind:"event",href:"demo",parent:"",title:"",body:move body,window:meta.window.clone()}
+        let plan=Projection {expand:true,lo:1709900000,hi:1710200000}
+        let .Some(text)=expand_series(item,plan) else {assert false;return}
+        assert text.contains("DTSTART:20240309T150000Z") && text.contains("DTSTART:20240310T140000Z")
+        assert !text.contains("TZID") && !text.contains("RRULE")
+    }
+}

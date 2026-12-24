@@ -27,6 +27,7 @@ fn query_attribute(raw:str) -> str {
 }
 
 fn query_predicate(mut result:Selection,depth:u64,parent:str,name:str,attr:Map<str,str>,single:bool) -> bool {
+    if attr.contains("novalue") || attr.contains("content-type") || attr.contains("version") {return false}
     let card=result.operation=="A:addressbook-query"
     if !card && result.operation!="C:calendar-query" {return false}
     let ns=if card {"A:"} else {"C:"}

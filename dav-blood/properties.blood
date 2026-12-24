@@ -31,6 +31,7 @@ struct Selection {
     level: str = "",
     ranged: bool = false,
     window: Window = Window {},
+    projection: Projection = Projection {},
 }
 
 priv fn qualified(name: str, ns: Map<str, str>) -> str {
@@ -70,6 +71,7 @@ priv fn namespace_attr(mut ns: Map<str, str>, attr: str) -> bool {
 }
 
 struct Element {
+    scope:str = "",
     raw: str,
     name: str,
     ns: Map<str, str>,
@@ -184,7 +186,7 @@ fn properties(raw: str) -> Selection {
             if words[i] == "" { continue }
             let attr = std.text.splitn(words[i], "=", 2)
             if attr.len() != 2 || !declared.insert(attr[0].clone()) { return Selection {} }
-            if attr[0]=="name" || attr[0]=="test" || attr[0]=="collation" || attr[0]=="negate-condition" || attr[0]=="match-type" {
+            if attr[0]=="novalue" || attr[0]=="content-type" || attr[0]=="version" || attr[0]=="name" || attr[0]=="test" || attr[0]=="collation" || attr[0]=="negate-condition" || attr[0]=="match-type" {
                 let value=query_attribute(attr[1])
                 if value=="" {return Selection {}}
                 attrs.insert(attr[0].clone(),move value)
@@ -205,7 +207,15 @@ fn properties(raw: str) -> Selection {
         let predicate=parent!="D:prop" && parent!="D:include" && (name=="A:filter" || name=="A:prop-filter" || name=="A:text-match" ||
             name=="A:is-not-defined" || name=="A:param-filter" || name=="C:prop-filter" || name=="C:text-match" ||
             name=="C:is-not-defined" || name=="C:param-filter")
-        if predicate {
+        let data_scope=""
+        let parent_scope=if stack.is_empty() {""} else {stack[depth-1].scope.clone()}
+        if parent_scope!="" {
+            if !select_data(mut result.projection,depth,parent_scope,name,attrs,range) {return Selection {}}
+            data_scope=if name=="C:comp" {std.text.upper(attrs.get("name") ?? "")} else {"leaf"}
+        } else if depth==2 && parent=="D:prop" && (name=="A:address-data" || name=="C:calendar-data") && result.operation!="D:propfind" {
+            if range.start!="" || range.end!="" || !data_format(name,attrs) || !accept_element(mut result,depth,parent,name,"") {return Selection {}}
+            data_scope=name.clone()
+        } else if predicate {
             if range.start!="" || range.end!="" || !query_predicate(mut result,depth,parent,name,attrs,single) {return Selection {}}
         } else if attrs.len()!=0 && component=="" {return Selection {}}
         else if range.start != "" || range.end != "" {
@@ -216,7 +226,7 @@ fn properties(raw: str) -> Selection {
             result.window = move range
         } else if name == "" || (single && (depth == 0 || (depth == 1 && name == "D:href"))) ||
             !accept_element(mut result, depth, parent, name, component) { return Selection {} }
-        if !single { stack.push(Element { raw: words[0].clone(), name: move name, ns: move local }) }
+        if !single { stack.push(Element { raw: words[0].clone(), name: move name, ns: move local, scope:move data_scope }) }
     }
     if !done || !stack.is_empty() || (result.operation.ends_with("-multiget") && result.hrefs.is_empty()) ||
         (result.operation == "C:calendar-query" && result.filter && !result.whole) { return Selection {} }

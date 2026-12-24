@@ -1,0 +1,121 @@
+namespace davpilot
+
+// Selectors describe the response only. The original bytes and ETag in Item
+// remain untouched, even when a report requests an expanded series.
+struct Projection {
+    card:bool = false,
+    calendar:bool = false,
+    names:Map<str,str> = Map.new<str,str>(),
+    children:Vec<str> = [],
+    fields:Vec<str> = [],
+    expand:bool = false,
+    lo:i64 = 0,
+    hi:i64 = 0,
+}
+
+fn data_format(name:str,attrs:Map<str,str>) -> bool {
+    if attrs.len()>2 {return false}
+    let mime=attrs.get("content-type") ?? ""
+    let version=attrs.get("version") ?? ""
+    if (if mime=="" {0u64} else {1u64})+(if version=="" {0u64} else {1u64})!=attrs.len() {return false}
+    if name=="A:address-data" {
+        return (mime=="" || mime=="text/vcard") && (version=="" || version=="3.0" || version=="4.0")
+    }
+    name=="C:calendar-data" && (mime=="" || mime=="text/calendar") && (version=="" || version=="2.0")
+}
+
+fn select_data(mut plan:Projection,depth:u64,scope:str,name:str,attrs:Map<str,str>,range:Window) -> bool {
+    if plan.names.len()>128 {return false}
+    if scope=="C:calendar-data" && depth==3 && name=="C:expand" {
+        if attrs.len()!=0 || plan.expand {return false}
+        plan.lo=seconds(range.start) ?? return false
+        plan.hi=seconds(range.end) ?? return false
+        plan.expand=true
+        return plan.lo<plan.hi
+    }
+    if range.start!="" || range.end!="" {return false}
+    let key=std.text.upper(attrs.get("name") ?? "")
+    if name=="C:comp" {
+        if attrs.len()!=1 {return false}
+        if scope=="C:calendar-data" && depth==3 && key=="VCALENDAR" && !plan.calendar {
+            plan.calendar=true
+            return true
+        }
+        if !plan.calendar || !((scope=="VCALENDAR" && key=="VEVENT") || (scope=="VEVENT" && key=="VALARM")) {return false}
+        if plan.children.contains(scope) {return false}
+        plan.children.push(scope.clone())
+        plan.names.insert("$scope/$key","yes")
+        return true
+    }
+    if scope=="A:address-data" && depth==3 {
+        if name!="A:prop" && name!="A:allprop" {return false}
+        plan.card=true
+    } else if scope=="VCALENDAR" || scope=="VEVENT" || scope=="VALARM" {
+        if !plan.calendar {return false}
+        if name=="C:allcomp" && attrs.len()==0 && !plan.children.contains(scope) {
+            plan.children.push(scope.clone())
+            plan.names.insert("$scope/*","yes")
+            return true
+        }
+        if name!="C:prop" && name!="C:allprop" {return false}
+    } else {return false}
+    if name.ends_with(":allprop") {
+        if plan.fields.contains(scope) || attrs.len()!=0 {return false}
+        plan.names.insert("$scope:*","yes")
+    } else {
+        let omit=attrs.get("novalue") ?? "no"
+        if !xml_name(key) || (omit!="yes" && omit!="no") || (attrs.len()!=1 && !(attrs.len()==2 && attrs.contains("novalue"))) ||
+            plan.names.contains("$scope:*") || plan.names.contains("$scope:$key") {return false}
+        plan.names.insert("$scope:$key",move omit)
+    }
+    if !plan.fields.contains(scope) {plan.fields.push(scope.clone())}
+    true
+}
+
+fn project_fields(body:str,plan:Projection,card:bool) -> str {
+    if (card && !plan.card) || (!card && !plan.calendar) {return body.clone()}
+    let stack:Vec<str>=[]
+    let skip=0u64
+    let out=""
+    for line in body.replace("\r\n","\n").replace("\n ","").replace("\n\t","").split("\n") {
+        if line=="" {continue}
+        let pair=std.text.splitn(line,":",2)
+        if pair.len()!=2 {continue}
+        let name=std.text.upper(pair[0].split(";")[0])
+        let fields=name.split(".")
+        let key=fields[fields.len()-1]
+        let scope=if card {"A:address-data"} else if stack.is_empty() {""} else {stack[stack.len()-1].clone()}
+        if name=="BEGIN" {
+            let component=std.text.upper(pair[1])
+            if skip>0 || (plan.children.contains(scope) && !plan.names.contains("$scope/*") && !plan.names.contains("$scope/$component")) {
+                skip+=1
+                continue
+            }
+            stack.push(move component)
+        } else if name=="END" {
+            if skip>0 {skip-=1;continue}
+            let _=stack.pop() ?? ""
+        } else {
+            if skip>0 {continue}
+            if plan.fields.contains(scope) && !plan.names.contains("$scope:*") {
+                let .Some(novalue)=plan.names.lookup("$scope:$key") else {continue}
+                if novalue=="yes" {out.push("${pair[0]}:\r\n");continue}
+            }
+        }
+        out.push("$line\r\n")
+    }
+    out
+}
+
+test "partial vCard and iCalendar projections omit fields and preserve no-value selectors" {
+    let req=Request {method:"REPORT",path:"/vulti/contacts/",access:"contacts",depth:"1"}
+    let store=initial_store(1)
+    let query=r#"<A:addressbook-query xmlns:A="urn:ietf:params:xml:ns:carddav" xmlns:D="DAV:"><D:prop><A:address-data content-type="text/vcard" version="3.0"><A:prop name="FN"/><A:prop name="EMAIL" novalue="yes"/></A:address-data></D:prop></A:addressbook-query>"#
+    let data=dispatch(mut store,req,query)
+    assert data.contains("FN:Zoë") && data.contains("EMAIL:") && !data.contains("demo@example") && !data.contains("UID:c1")
+    let event=Request {method:"REPORT",path:"/vulti/default/",access:"calendar",depth:"1"}
+    let cal=r#"<C:calendar-multiget xmlns:C="urn:ietf:params:xml:ns:caldav" xmlns:D="DAV:"><D:prop><C:calendar-data><C:comp name="VCALENDAR"><C:comp name="VEVENT"><C:prop name="SUMMARY"/></C:comp></C:comp></C:calendar-data></D:prop><D:href>/vulti/default/e1.ics</D:href></C:calendar-multiget>"#
+    let body=dispatch(mut store,event,cal)
+    assert body.contains("SUMMARY:Fixture meeting") && !body.contains("UID:e1") && !body.contains("DTSTART:")
+    assert dispatch(mut store,event,cal.replace("SUMMARY","invalid name")).contains("400 Bad Request")
+}
