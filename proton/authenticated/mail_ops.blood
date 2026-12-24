@@ -1,0 +1,138 @@
+namespace proton
+
+fn mail_fetch(mut a: Account, folder: str, id: str) -> str needs { Vault, ProtonCurl, std.sys.Random } {
+    if !a.folders.contains(folder) || !valid_message_id(id) { return "" }
+    let doc = obj(fetch(mut a,"/mail/v4/messages/$id"))
+    if doc.is_empty() { return "" }
+    let .Some(row) = doc.root().get("Message") else { return "" }
+    if provider_string(row,"ID") != id || mail_allowed_sender(a,row,mail_label(folder)).is_empty() {
+        return ""
+    }
+    let encoded = row.encode()
+    move encoded
+}
+
+fn mail_text(a: Account, row: std.json.DocNode) -> Option<str> needs { Vault } {
+    if !a.content { return .None }
+    let .Some(value) = row.get("Body") else { return .None }
+    let .Some(body) = value.as_str() else { return .None }
+    if body.is_empty() { return .Some("") }
+    let address = provider_string(row,"AddressID")
+    if !valid_handle(address) { return .None }
+    let addresses = obj(a.addresses)
+    if addresses.is_empty() || !addresses.root().is_array() { return .None }
+    let it = addresses.root().elems()
+    while it.next(addresses.root()) is .Some(addr) {
+        if provider_string(addr,"ID") != address || unsigned_arg(addr,"Status",1) != 1 { continue }
+        let plain = with_address(a,addr,body,"",false)
+        if plain.is_empty() { return .None }
+        let mime = filter_fold(provider_string(row,"MIMEType"))
+        if mime.starts_with("text/html") { return .Some(mail_html(plain)) }
+        return .Some(move plain)
+    }
+    .None
+}
+
+fn mail_view(a: Account, row: std.json.DocNode, label: str) -> str needs { Vault } {
+    let from = mail_allowed_sender(a,row,label)
+    let subject = clean_text(provider_string(row,"Subject"),400)
+    let .Some(text) = mail_text(a,row) else { return "null" }
+    let attachments: Vec<str> = []
+    if row.get("Attachments") is .Some(records) {
+        if !records.is_array() || records.len() > 512 { return "null" }
+        let it = records.elems()
+        while it.next(records) is .Some(file) {
+            if !file.is_object() { return "null" }
+            let name = clean_text(provider_string(file,"Name"),400)
+            let index = attachments.len() + 1
+            attachments.push("{\"number\":$index,\"name\":${quoted(name)}}")
+        }
+    }
+    let rendered = ""
+    let n = 0u64
+    let truncated = false
+    for c in text.chars() {
+        if n == 12000 { truncated = true; break }
+        std.text.push_scalar(mut rendered,c)
+        n += 1
+    }
+    "{\"From\":${quoted(from)},\"Subject\":${quoted(subject)},\"body\":${quoted(rendered)},\"truncated\":$truncated,\"attachments\":[${std.text.join(attachments,",")}]}"
+}
+
+fn mail_counts(mut a: Account) -> str needs { Vault, ProtonCurl, std.sys.Random } {
+    let doc = obj(fetch(mut a,"/mail/v4/messages/count"))
+    if doc.is_empty() { return "null" }
+    let .Some(rows) = doc.root().get("Counts") else { return "null" }
+    if !rows.is_array() || rows.len() > 8192 { return "null" }
+    let folders: Vec<str> = []
+    for folder in a.folders {
+        let label = mail_label(folder)
+        let counts = "{}"
+        let it = rows.elems()
+        while it.next(rows) is .Some(row) {
+            if provider_string(row,"LabelID") != label { continue }
+            let total = unsigned_arg(row,"Total",std.u64.MAX)
+            let unread = unsigned_arg(row,"Unread",std.u64.MAX)
+            if counts != "{}" || total == std.u64.MAX || unread > total { return "null" }
+            counts = "{\"MESSAGES\":\"$total\",\"UNSEEN\":\"$unread\"}"
+        }
+        folders.push("{\"folder\":${quoted(folder)},\"counts\":$counts}")
+    }
+    "{\"folders\":[${std.text.join(folders,",")}]}"
+}
+
+fn mail_committed(reply: HttpReply, id: str) -> bool {
+    if reply.status < 200 || reply.status >= 300 { return false }
+    let doc = obj(reply.body)
+    if doc.is_empty() { return false }
+    let root = doc.root()
+    let code = unsigned_arg(root,"Code",0)
+    if code != 1000 && code != 1001 { return false }
+    let .Some(rows) = root.get("Responses") else { return code == 1000 }
+    if !rows.is_array() || rows.len() != 1 { return false }
+    let .Some(row) = rows.at(0) else { return false }
+    if row.get("ID").is_some() && provider_string(row,"ID") != id { return false }
+    let .Some(result) = row.get("Response") else { return false }
+    unsigned_arg(result,"Code",0) == 1000
+}
+
+fn mail_action(mut a: Account, op: str, args: std.json.DocNode) -> str needs { Vault, ProtonCurl, std.sys.Random } {
+    if op == "list_folders" && args.len() == 0 && a.content { return mail_counts(mut a) }
+    if op == "organize_email" {
+        if !owner_fields(args,["folder","message_id","action","destination"]) { return "null" }
+    } else if !owner_fields(args,["folder","message_id"]) { return "null" }
+    let folder = provider_string(args,"folder")
+    let token = provider_string(args,"message_id")
+    let id = mail_id(a,folder,token,false)
+    if id == "" { return "null" }
+    if op == "read_email" && a.content {
+        let doc = obj(mail_fetch(mut a,folder,id))
+        if doc.is_empty() { return "null" }
+        return mail_view(a,doc.root(),mail_label(folder))
+    }
+    if !mail_mutation(op) || !a.organize { return "null" }
+    let action = if op == "organize_email" { provider_string(args,"action") } else { "move" }
+    let target = match op {
+        "delete_email" => "Trash",
+        "move_to_spam" => "Spam",
+        "archive_email" => "Archive",
+        _ => provider_string(args,"destination"),
+    }
+    let label = ""
+    let command = action.clone()
+    if action == "move" {
+        if target == folder || !a.folders.contains(target) || target == "Sent" || target == "Drafts" { return "null" }
+        label = mail_label(target)
+        command = "label"
+    } else if target != "" { return "null" }
+    else if action == "flag" || action == "unflag" {
+        label = "10"
+        command = if action == "flag" { "label" } else { "unlabel" }
+    } else if action != "read" && action != "unread" { return "null" }
+    if mail_fetch(mut a,folder,id).is_empty() { return "null" }
+    // No retries after the PUT. Invalidate a move's handle on ambiguous failure too.
+    if action == "move" { let _ = a.handles.remove(token) }
+    let reply = proton_organize(a.uid,a.access,id,command,label)
+    if !mail_committed(reply,id) { return "null" }
+    "{\"accepted\":true}"
+}

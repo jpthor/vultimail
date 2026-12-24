@@ -1,0 +1,127 @@
+namespace proton
+
+fn mail_label(folder: str) -> str {
+    match folder {
+        "INBOX" => "0", "Archive" => "6", "Trash" => "3",
+        "Spam" => "4", "Sent" => "7", "Drafts" => "8", _ => "",
+    }
+}
+
+fn mail_mutation(op: str) -> bool {
+    op == "organize_email" || op == "archive_email" || op == "move_to_spam" || op == "delete_email"
+}
+
+// A mutable handle retrieved from the owner is scoped to the source folder.
+// The provider must independently confirm the sender and label on every fetch.
+fn mail_allowed_sender(a: Account, row: std.json.DocNode, label: str) -> str {
+    if label.is_empty() || !strings(row,"LabelIDs").contains(label) { return "" }
+    let .Some(sender) = row.get("Sender") else { return "" }
+    let from = provider_string(sender,"Address")
+    if !address_allowed(from) { return "" }
+    let folded = filter_fold(from)
+    let pieces = folded.split("@")
+    if pieces.len() != 2 { return "" }
+    for entry in a.blocked {
+        let blocked = filter_fold(entry)
+        if blocked == folded || blocked == "@${pieces[1]}" { return "" }
+    }
+    from
+}
+
+fn mail_id(a: Account, folder: str, token: str, allow_cursor: bool) -> str {
+    if !a.folders.contains(folder) || token.len() != 64 { return "" }
+    let fields = (a.handles.get(token) ?? "").split(":")
+    if fields.len() != 2 || !valid_message_id(fields[1]) { return "" }
+    if fields[0] != "mail-$folder" && (!allow_cursor || fields[0] != "arrival-$folder") { return "" }
+    fields[1].clone()
+}
+
+fn metadata(mut a: Account, args: std.json.DocNode) -> str needs { Vault, ProtonCurl, std.sys.Random } {
+    if !owner_fields(args, ["folder","limit","unread","query","page","offset","full_text","after_id"]) { return "null" }
+    let folder = provider_string(args,"folder")
+    if !a.folders.contains(folder) { return "null" }
+    let label = mail_label(folder)
+    let .Some(flag) = args.get("unread") else { return "null" }
+    let .Some(unread) = flag.as_bool() else { return "null" }
+    let limit = unsigned_arg(args,"limit",0)
+    if limit == 0 || limit > 50 { return "null" }
+    for key in ["page","offset"] {
+        if args.get(key) is .Some(x) && x.as_u64().is_none() { return "null" }
+    }
+    for key in ["query","after_id"] {
+        if args.get(key) is .Some(x) && !x.is_str() { return "null" }
+    }
+    if args.get("full_text") is .Some(x) && !x.is_bool() { return "null" }
+    let query = filter_fold(provider_string(args,"query"))
+    let after = provider_string(args,"after_id")
+    let page = unsigned_arg(args,"page",0)
+    let offset = unsigned_arg(args,"offset",0)
+    let full = provider_bool(args,"full_text")
+    let search = "\"page\":$page,\"offset\":$offset,\"unread\":$unread,\"content\":${a.content},\"full_text\":$full,\"has_query\":${!query.is_empty()},\"after\":${!after.is_empty()}"
+    if std.text.char_count(query) > 160 || !valid_search(obj("{$search}").root()) { return "null" }
+    let anchor = if after == "" { "" } else { mail_id(a,folder,after,true) }
+    if after != "" && anchor.is_empty() { return "null" }
+    let suffix = if unread { "&Unread=1" } else { "" }
+    let doc = obj(fetch(mut a,"/mail/v4/messages?LabelID=$label&Page=$page&PageSize=100&Sort=Time&Desc=1$suffix"))
+    if doc.is_empty() { return "null" }
+    let .Some(rows) = doc.root().get("Messages") else { return "null" }
+    if !rows.is_array() || rows.len() > 100 { return "null" }
+    let ids: Vec<str> = []
+    let it = rows.elems()
+    while it.next(rows) is .Some(row) {
+        let id = provider_string(row,"ID")
+        if !valid_message_id(id) || ids.contains(id) { return "null" }
+        ids.push(move id)
+    }
+    let empty = anchor == "EMPTY" && (a.handles.get(after) ?? "") == "arrival-$folder:EMPTY"
+    let plan_args = obj("{$search,\"ids\":${std.json.encode(ids)},\"count\":${ids.len()},\"anchor\":${quoted(anchor)},\"empty_anchor\":$empty}")
+    let plan = obj(arrival_call("arrival.plan",plan_args.root()))
+    if plan.is_empty() { return "null" }
+    let end = unsigned_arg(plan.root(),"end",101)
+    let stop = unsigned_arg(plan.root(),"stop",101)
+    if stop > end || end > rows.len() { return "null" }
+    let more_pages = provider_bool(plan.root(),"more_pages")
+    let cursor = ""
+    if provider_bool(plan.root(),"cursor") {
+        let head = if ids.is_empty() { "EMPTY" } else { ids[0].clone() }
+        let token = issue_handle(mut a,"arrival-$folder",head)
+        if token == "" { return "null" }
+        cursor = ",\"cursor\":${quoted(token)}"
+    }
+    let next = if stop < end { ",\"next_offset\":$stop" } else { "" }
+    let items: Vec<str> = []
+    for position in offset..stop {
+        let index = if after != "" { end - 1 - position } else { position }
+        let .Some(row) = rows.at(index) else { return "null" }
+        let from = mail_allowed_sender(a,row,label)
+        if from.is_empty() { continue }
+        let seen = unsigned_arg(row,"Unread",2)
+        let stamp = unsigned_arg(row,"Time",std.u64.MAX)
+        if seen > 1 || stamp > 9223372036 || (unread && seen == 0) { continue }
+        let subject = clean_text(provider_string(row,"Subject"),400)
+        if !query.is_empty() && !filter_fold("$from $subject").contains(query) {
+            if !full { continue }
+            let message = obj(mail_fetch(mut a,folder,ids[index]))
+            if message.is_empty() { return "null" }
+            let .Some(body) = mail_text(a,message.root()) else { return "null" }
+            if !filter_fold(body).contains(query) { continue }
+        }
+        let date = std.time.format_rfc3339(std.time.Timestamp { ns: stamp.to_i64() * 1000000000 }).replace("Z","+00:00")
+        let token = ""
+        let id_field = ""
+        if a.content || a.organize {
+            token = issue_handle(mut a,"mail-$folder",ids[index])
+            if token == "" { return "null" }
+            id_field = ",\"message_id\":${quoted(token)}"
+        }
+        items.push("{\"From\":${quoted(from)},\"Subject\":${quoted(subject)},\"Date\":${quoted(date)},\"unread\":${seen == 1}$id_field}")
+        if items.len() == limit {
+            if a.content && position + 1 < end {
+                if after != "" { cursor = ",\"cursor\":${quoted(token)},\"more_new\":true" }
+                else { next = ",\"next_offset\":${position + 1}" }
+            }
+            break
+        }
+    }
+    "{\"recent_only\":true,\"page\":$page,\"more_pages\":$more_pages,\"messages\":[${std.text.join(items,",")}]$cursor$next}"
+}

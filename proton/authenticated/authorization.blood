@@ -2,26 +2,28 @@ namespace proton
 
 @derive(Copy, Eq, Hash)
 struct Access {
-    mail: bool = false,
+    mail: bool = false, content: bool = false, organize: bool = false,
     calendar: bool = false,
     contacts: bool = false,
     bound: bool = false,
 }
 
 // The owner never delegates a raw URL, method, or generic SDK operation.
-fn can_read(policy: Access, op: str) -> bool {
+fn can_request(policy: Access, op: str) -> bool {
     if !policy.bound { return false }
     match op {
         "mail" => policy.mail,
+        "list_folders" | "read_email" => policy.mail && policy.content,
+        "organize_email" | "archive_email" | "move_to_spam" | "delete_email" => policy.mail && policy.organize,
         "list_calendars" | "bound_calendar" => policy.calendar,
-        "check_contact_account" | "contacts" | "read_contact" => policy.contacts,
+        "check_contact_account" | "contact_snapshot" | "contacts" | "read_contact" => policy.contacts,
         _ => false,
     }
 }
 
 struct AccessModel {}
 @derive(Copy)
-enum Permission { Inbox, Calendar, Contacts, Binding }
+enum Permission { Inbox, Calendar, Contacts, Binding, Content, Organize }
 impl verify.Model<Access, Permission> for AccessModel {
     fn init(_m: Self, mut out: Vec<Access>) { out.push(Access {}) }
     fn actions(_m: Self, _s: Access, mut out: Vec<Permission>) {
@@ -29,6 +31,8 @@ impl verify.Model<Access, Permission> for AccessModel {
         out.push(.Calendar)
         out.push(.Contacts)
         out.push(.Binding)
+        out.push(.Content)
+        out.push(.Organize)
     }
     fn step(_m: Self, s: Access, p: Permission) -> Option<Access> {
         let next = s
@@ -37,17 +41,22 @@ impl verify.Model<Access, Permission> for AccessModel {
             .Calendar => { next.calendar = !s.calendar }
             .Contacts => { next.contacts = !s.contacts }
             .Binding => { next.bound = !s.bound }
+            .Content => { next.content = !s.content }
+            .Organize => { next.organize = !s.organize }
         }
         .Some(next)
     }
     fn check(_m: Self, s: Access, mut broken: Vec<verify.FailureId>) {
-        if can_read(s,"mail") != (s.mail && s.bound) ||
-           can_read(s,"read_contact") != (s.contacts && s.bound) ||
-           can_read(s,"bound_calendar") != (s.calendar && s.bound) {
+        if can_request(s,"mail") != (s.mail && s.bound) ||
+           can_request(s,"read_email") != (s.mail && s.content && s.bound) ||
+           can_request(s,"delete_email") != (s.mail && s.organize && s.bound) ||
+           can_request(s,"contact_snapshot") != (s.contacts && s.bound) ||
+           can_request(s,"read_contact") != (s.contacts && s.bound) ||
+           can_request(s,"bound_calendar") != (s.calendar && s.bound) {
             broken.push(verify.FailureId.invariant("access", .Custom("different service or inactive session")))
         }
-        for op in ["send_email","delete_email","read_event","save_contact","transport.allowed","api.response","login","refresh"] {
-            if can_read(s,op) {
+        for op in ["send_email","empty_trash","read_event","save_contact","transport.allowed","api.response","login","refresh"] {
+            if can_request(s,op) {
                 broken.push(verify.FailureId.invariant("access", .Custom("unscoped route")))
             }
         }
@@ -57,7 +66,7 @@ impl verify.Model<Access, Permission> for AccessModel {
 test "account access requires a live binding and the matching approval" {
     let spec = verify.spec<AccessModel,Access,Permission>(AccessModel {})
     let graph = spec.explore(verify.ExploreOptions {})
-    assert graph.is_exhausted() && graph.states_len() == 16 && graph.generated_edges() == 64
+    assert graph.is_exhausted() && graph.states_len() == 64 && graph.generated_edges() == 384
 }
 
 test "resource handles cannot cross resource types or server restarts" {

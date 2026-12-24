@@ -63,7 +63,7 @@ fn http_read_route(route: str) -> bool {
     if fields.len() > 2 { return false }
     let plain = fields.len() == 1
     let path = fields[0]
-    if path == "/core/v4/keys/salts" || path == "/core/v4/users" || path == "/core/v4/addresses" || path == "/calendar/v1" {
+    if path == "/mail/v4/messages/count" || path == "/core/v4/keys/salts" || path == "/core/v4/users" || path == "/core/v4/addresses" || path == "/calendar/v1" {
         return plain
     }
     if path == "/mail/v4/messages" { return !plain && http_query("mail", fields[1]) }
@@ -72,7 +72,7 @@ fn http_read_route(route: str) -> bool {
     if parts.len() < 5 || parts[0] != "" { return false }
     if parts[1] == "mail" {
         return plain && parts.len() == 5 && parts[2] == "v4" && parts[3] == "messages"
-            && valid_handle(parts[4]) && parts[4] != "count"
+            && valid_message_id(parts[4])
     }
     if parts[1] == "contacts" {
         return plain && parts.len() == 5 && parts[2] == "v4" && parts[3] == "contacts"
@@ -165,4 +165,25 @@ test "transport query delimiters cannot enter a handle or header" (seed: u64, mu
     assert !http_token("$id${c}tail")
     let page = tape.pick(10002)
     assert http_read_route("/mail/v4/messages?LabelID=$id&Page=$page&PageSize=100&Unread=1") == (page <= 10000)
+}
+
+fn valid_message_id(id: str) -> bool {
+    valid_handle(id) && id != "count" && id != "read" && id != "unread" && id != "label" &&
+        id != "unlabel" && id != "delete" && id != "send" && id != "drafts"
+}
+
+// Exactly one message per PUT. Never send a caller-supplied verb, route,
+// list of IDs, permanent-delete command, or raw JSON through this binding.
+fn proton_organize(uid: str, access: str, id: str, action: str, label: str) -> HttpReply needs { ProtonCurl } {
+    if !valid_handle(uid) || !http_token(access) || !valid_message_id(id) { return HttpReply {} }
+    let payload = "{\"IDs\":[\"$id\"]}"
+    match action {
+        "read" | "unread" => if label != "" { return HttpReply {} },
+        "label" | "unlabel" => {
+            if label != "10" && (action == "unlabel" || (label != "0" && label != "6" && label != "4" && label != "3")) { return HttpReply {} }
+            payload = "{\"LabelID\":\"$label\",\"IDs\":[\"$id\"]}"
+        }
+        _ => return HttpReply {},
+    }
+    http_execute(uid, access, "/mail/v4/messages/$action", payload)
 }

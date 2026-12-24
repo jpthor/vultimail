@@ -34,7 +34,9 @@ uint64_t vm_proton_https(const uint8_t *uid, size_t uid_len,
         if (token_len || !contains(body, body_len, "\"RefreshToken\":\"fixture-refresh\"")) return 0;
         file = "refresh";
     } else {
-        if (!!body_len != !!EQ(route,len,"/auth/v4/2fa")) return 0;
+        int change = EQ(route,len,"/mail/v4/messages/label") || EQ(route,len,"/mail/v4/messages/unlabel") ||
+                     EQ(route,len,"/mail/v4/messages/read") || EQ(route,len,"/mail/v4/messages/unread");
+        if (!!body_len != (EQ(route,len,"/auth/v4/2fa") || change)) return 0;
         if (EQ(token, token_len, "expired-token")) {
             static const char denied[] = "{\"Code\":0}";
             if (capacity < sizeof(denied)-1) return 0;
@@ -45,6 +47,18 @@ uint64_t vm_proton_https(const uint8_t *uid, size_t uid_len,
         if (!EQ(token,token_len,"fixture-access") && !EQ(token,token_len,"fixture-rotated")) return 0;
         if (EQ(route,len,"/auth/v4/2fa")) file = "totp";
         else if (EQ(route,len,"/core/v4/users")) file = "users";
+        else if (EQ(route,len,"/mail/v4/messages/count")) file = "counts";
+        else if (change) {
+            if (!contains(body,body_len,"\"IDs\":[\"m1\"]")) return 0;
+            if (EQ(route,len,"/mail/v4/messages/read")) file = "read";
+            else if (EQ(route,len,"/mail/v4/messages/unread")) file = "unread";
+            else if (EQ(route,len,"/mail/v4/messages/unlabel") && contains(body,body_len,"\"LabelID\":\"10\"")) file = "unflag";
+            else if (contains(body,body_len,"\"LabelID\":\"10\"")) file = "flag";
+            else if (contains(body,body_len,"\"LabelID\":\"3\"")) file = "trash";
+            else if (contains(body,body_len,"\"LabelID\":\"4\"")) file = "spam";
+            else if (contains(body,body_len,"\"LabelID\":\"6\"")) file = "archive";
+            else if (contains(body,body_len,"\"LabelID\":\"0\"")) file = "inbox";
+        }
         else if (contains(route,len,"/mail/v4/messages/")) file = "message";
         else if (EQ(route,len,"/core/v4/addresses")) file = "addresses";
         else if (EQ(route,len,"/core/v4/keys/salts")) file = "salts";

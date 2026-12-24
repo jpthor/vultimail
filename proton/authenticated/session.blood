@@ -24,6 +24,9 @@ struct Account {
     address: str,
     contact_access: bool,
     mail: bool,
+    content: bool = false,
+    organize: bool = false,
+    folders: Vec<str> = ["INBOX"],
     worker_uid: u64 = 0,
     blocked: Vec<str>,
     uid: str = "",
@@ -34,6 +37,7 @@ struct Account {
     users: str = "",
     addresses: str = "",
     bootstrap: str = "",
+    contact_cache: ContactCache = ContactCache {},
     seed: str = "",
     handles: Map<str,str> = Map.new<str,str>(),
     failed: bool = false,
@@ -43,7 +47,7 @@ fn account_config(raw: str) -> Option<Account> {
     let doc = obj(raw)
     if doc.is_empty() { return .None }
     let cfg = doc.root()
-    if !owner_fields(cfg, ["fingerprint","token","user_id","calendar_id","address","contacts","mail","blocked_senders","worker_uid"]) { return .None }
+    if !owner_fields(cfg, ["fingerprint","token","user_id","calendar_id","address","contacts","mail","blocked_senders","worker_uid","grants","folders"]) { return .None }
     let peer = unsigned_arg(cfg,"worker_uid",0)
     if cfg.get("worker_uid").is_some() && (peer == 0 || peer >= 4294967295 || !provider_bool(cfg,"mail")) { return .None }
     let id = provider_string(cfg,"user_id")
@@ -53,7 +57,25 @@ fn account_config(raw: str) -> Option<Account> {
     if !valid_handle(id) || (cal != "" && !valid_handle(cal)) || !address_allowed(address) || token.len() != 64 || !valid_handle(token) { return .None }
     let .Some(list) = cfg.get("blocked_senders") else { return .None }
     let blocked = std.json.decode<Vec<str>>(list.encode()) ?? { return .None }
-    .Some(Account { worker_uid: peer, token: move token, expected: move id, calendar: move cal, address: move address,
+    let grants: Vec<str> = []
+    if cfg.get("grants") is .Some(permissions) {
+        grants = std.json.decode<Vec<str>>(permissions.encode()) ?? { return .None }
+        if !grants.is_empty() && !provider_bool(cfg,"mail") { return .None }
+        for g in grants {
+            if g != "content" && g != "organize" { return .None }
+        }
+    }
+    let folders: Vec<str> = ["INBOX"]
+    if cfg.get("folders") is .Some(selected) {
+        folders = std.json.decode<Vec<str>>(selected.encode()) ?? { return .None }
+        if folders.is_empty() { return .None }
+        let seen = Set.new<str>()
+        for folder in folders {
+            if mail_label(folder) == "" || !seen.insert(folder.clone()) { return .None }
+        }
+    }
+    .Some(Account { content: grants.contains("content"), organize: grants.contains("organize"), folders: move folders,
+        worker_uid: peer, token: move token, expected: move id, calendar: move cal, address: move address,
         contact_access: provider_bool(cfg,"contacts"), mail: provider_bool(cfg,"mail"), blocked: move blocked })
 }
 
@@ -102,6 +124,7 @@ fn bind_identity(mut a: Account, user: HttpReply) -> bool needs { ProtonCurl } {
             a.users = info.encode()
             a.addresses = items.encode()
             a.bootstrap = ""
+            a.contact_cache = ContactCache {}
             return true
         }
     }

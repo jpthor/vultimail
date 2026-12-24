@@ -75,6 +75,10 @@ uint64_t vm_proton_https(const uint8_t *uid, size_t uid_len,
         if (!uid_len || !token_len) goto done;
         SET(CURLOPT_CUSTOMREQUEST, "DELETE");
     } else if (body_len) {
+        if (len >= sizeof("/mail/") - 1 && !memcmp(route, "/mail/", sizeof("/mail/") - 1)) {
+            if (!uid_len || !token_len) goto done;
+            SET(CURLOPT_CUSTOMREQUEST, "PUT");
+        }
         SET(CURLOPT_POSTFIELDSIZE, (long)body_len);
         SET(CURLOPT_POSTFIELDS, (const char *)body);
     }

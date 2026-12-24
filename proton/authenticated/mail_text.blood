@@ -1,0 +1,43 @@
+namespace proton
+
+// A text projection only. Do not follow links, fetch inline parts, or expose
+// script, title and style content through either search or message reads.
+fn mail_html(html: str) -> str {
+    let out = ""
+    let tag = ""
+    let markup = false
+    let attributes = false
+    let delimiter = 0u64
+    let skip = ""
+    for c in html.chars() {
+        if markup {
+            if delimiter != 0 {
+                if c.to_u64() == delimiter { delimiter = 0 }
+            } else if c == 34 || c == 39 { delimiter = c.to_u64() }
+            else if c == 62 {
+                markup = false
+                tag = std.text.ascii_lower_str(tag)
+                if !skip.is_empty() {
+                    if tag == "/$skip" { skip = "" }
+                } else if tag == "style" || tag == "script" || tag == "title" {
+                    skip = tag.clone()
+                } else if tag == "li" { out.push("\n- ") }
+                else if tag == "br" || tag == "br/" || tag == "/p" || tag == "/div" ||
+                        tag == "/tr" || tag == "/li" || tag == "/h1" || tag == "/h2" ||
+                        tag == "/h3" || tag == "/table" || tag == "/blockquote" { out.push("\n") }
+                else if tag == "/td" || tag == "/th" { out.push(" ") }
+            } else if std.text.is_whitespace(c) { attributes = true }
+            else if !attributes && tag.len() < 64 { std.text.push_scalar(mut tag,c) }
+        } else if c == 60 {
+            markup = true
+            attributes = false
+            tag = ""
+        } else if skip.is_empty() { std.text.push_scalar(mut out,c) }
+    }
+    out.replace("&nbsp;"," ").replace("&gt;",">").replace("&lt;","<").replace("&quot;","\"").replace("&#39;","'").replace("&apos;","'").replace("&amp;","&").trim().clone()
+}
+
+test "mail HTML projection keeps text and drops active elements" {
+    assert mail_html("<title>Title</title><p>one<br/>two</p><script>run()</script><div>Zoë &amp; X</div>") == "one\ntwo\nZoë & X"
+    assert mail_html("<div title='a > b'>safe</div><style>hidden") == "safe"
+}

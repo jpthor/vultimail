@@ -15,7 +15,7 @@ priv fn listen_account(mut a: Account, dir: str) -> u8 needs { std.os.Libc, std.
     let shared = a.worker_uid != 0
     let path = "$dir/socket"
     if shared {
-        // Explicit metadata-only bot opt-in. Never take over an existing socket.
+        // Explicit mail-scoped bot opt-in. Never take over an existing socket.
         let base = "/var/lib/vultimail-protonlite"
         let st = std.os.lstat(base)?
         if uid.to_u64() == a.worker_uid || std.sys.stat_uid(st) != uid ||
@@ -86,57 +86,11 @@ fn account_frame(raw: [u8], mut a: Account, worker: bool) -> str needs { Vault, 
     let .Some(name) = env.at(1) else { return "null" }
     let .Some(args) = env.at(2) else { return "null" }
     let op = name.as_str() ?? ""
-    let policy = Access { mail: a.mail, calendar: !worker && !a.calendar.is_empty(), contacts: !worker && a.contact_access,
+    let policy = Access { mail: a.mail, content: a.content, organize: a.organize, calendar: !worker && !a.calendar.is_empty(), contacts: !worker && a.contact_access,
         bound: !a.failed && !a.users.is_empty() && !a.addresses.is_empty() }
-    if !args.is_object() || !can_read(policy,op) { return "null" }
+    if !args.is_object() || !can_request(policy,op) { return "null" }
     if op == "mail" && a.mail { return metadata(mut a, args) }
+    if op == "list_folders" || op == "read_email" || policy.organize && mail_mutation(op) { return mail_action(mut a, op, args) }
     return dav_request(mut a, op, args)
 }
 
-fn metadata(mut a: Account, args: std.json.DocNode) -> str needs { Vault, ProtonCurl, std.sys.Random } {
-    if !owner_fields(args, ["folder","limit","unread","query","page","offset","full_text","after_id"]) ||
-       provider_string(args,"folder") != "INBOX" { return "null" }
-    let .Some(flag) = args.get("unread") else { return "null" }
-    let .Some(unread) = flag.as_bool() else { return "null" }
-    let limit = unsigned_arg(args,"limit",0)
-    if limit == 0 || limit > 50 { return "null" }
-    for key in ["page","offset"] {
-        if args.get(key).is_some() && unsigned_arg(args,key,1) != 0 { return "null" }
-    }
-    for key in ["query","after_id"] {
-        if args.get(key) is .Some(x) && !x.is_str() { return "null" }
-    }
-    if args.get("full_text") is .Some(x) && (x.as_bool() ?? true) { return "null" }
-    let query = filter_fold(provider_string(args,"query"))
-    if std.text.char_count(query) > 160 || provider_string(args,"after_id") != "" { return "null" }
-    let suffix = if unread { "&Unread=1" } else { "" }
-    let doc = obj(fetch(mut a,"/mail/v4/messages?LabelID=0&Page=0&PageSize=100&Sort=Time&Desc=1$suffix"))
-    if doc.is_empty() { return "null" }
-    let .Some(rows) = doc.root().get("Messages") else { return "null" }
-    if !rows.is_array() || rows.len() > 100 { return "null" }
-    let it = rows.elems()
-    let items: Vec<str> = []
-    while it.next(rows) is .Some(row) {
-        if !strings(row,"LabelIDs").contains("0") { continue }
-        let .Some(sender) = row.get("Sender") else { continue }
-        let from = provider_string(sender,"Address")
-        let folded = filter_fold(from)
-        let pieces = folded.split("@")
-        if !address_allowed(from) || pieces.len() != 2 { continue }
-        let denied = false
-        for entry in a.blocked {
-            let blocked = filter_fold(entry)
-            if blocked == folded || blocked == "@${pieces[1]}" { denied = true }
-        }
-        if denied { continue }
-        let subject = clean_text(provider_string(row,"Subject"),400)
-        if !query.is_empty() && !filter_fold("$from $subject").contains(query) { continue }
-        let seen = unsigned_arg(row,"Unread",2)
-        let stamp = unsigned_arg(row,"Time",std.u64.MAX)
-        if seen > 1 || stamp > 9223372036 || (unread && seen == 0) { continue }
-        let date = std.time.format_rfc3339(std.time.Timestamp { ns: stamp.to_i64() * 1000000000 }).replace("Z","+00:00")
-        items.push("{\"From\":${quoted(from)},\"Subject\":${quoted(subject)},\"Date\":${quoted(date)},\"unread\":${seen == 1}}")
-        if items.len() == limit { break }
-    }
-    "{\"recent_only\":true,\"page\":0,\"more_pages\":false,\"messages\":[${std.text.join(items,",")}]}"
-}

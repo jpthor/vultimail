@@ -24,7 +24,7 @@ priv fn with_user(a: Account, data: str, signature: str, secret: bool) -> str ne
     ""
 }
 
-priv fn with_address(a: Account, addr: std.json.DocNode, data: str, sig: str) -> str needs { Vault } {
+fn with_address(a: Account, addr: std.json.DocNode, data: str, sig: str, secret: bool) -> str needs { Vault } {
     let .Some(keys) = addr.get("Keys") else { return "" }
     if !keys.is_array() || keys.len() > 64 { return "" }
     let it = keys.elems()
@@ -34,7 +34,7 @@ priv fn with_address(a: Account, addr: std.json.DocNode, data: str, sig: str) ->
         let pass = if token == "" { a.pass.clone() } else {
             with_user(a,token,provider_string(key,"Signature"),true)
         }
-        let result = open_packet(provider_string(key,"PrivateKey"),pass,token != "",data,sig,"",true)
+        let result = open_packet(provider_string(key,"PrivateKey"),pass,token != "",data,sig,"",secret)
         if result != "" { return result }
     }
     ""
@@ -59,7 +59,7 @@ priv fn calendar_secret(a: Account, bootstrap: std.json.DocNode) -> str needs { 
             let si = secrets.elems()
             while si.next(secrets) is .Some(row) {
                 if provider_string(row,"MemberID") == id {
-                    let result = with_address(a,addr,provider_string(row,"Passphrase"),provider_string(row,"Signature"))
+                    let result = with_address(a,addr,provider_string(row,"Passphrase"),provider_string(row,"Signature"),true)
                     if result != "" { return result }
                 }
             }
