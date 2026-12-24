@@ -1,0 +1,192 @@
+namespace proton
+
+// A fresh traversal is rooted in the selected private share. No client
+// supplies an API identifier, storage endpoint or account credential.
+struct DriveNode {
+    share: str, address_id: str, email: str, signer: str,
+    id: str, key: str, hash_key: str,
+}
+struct DriveRow {
+    id: str, name: str, directory: bool, size: u64, revision: str,
+    raw: str,
+}
+
+fn drive_rpc(kind: str, fields: str) -> str needs { Vault } {
+    let data = "{\"Kind\":${quoted(kind)},$fields}"
+    let small = kind=="open" || kind=="validate"
+    vault_call("{\"op\":\"drive_crypto\",\"Data\":${quoted(data)}}", if small { 16384 } else { 8388608 })
+}
+
+fn drive_api(mut a: Account, path: str, method: str, body: str) -> str needs { Vault, ProtonCurl, std.sys.Random } {
+    if a.failed || a.drive_root=="" || !path.starts_with("/drive/") { return "" }
+    let extra = if body=="" { "" } else { ",\"Body\":$body" }
+    for attempt in 0..2 {
+        let req = "{\"Method\":${quoted(method)},\"Route\":${quoted(path)},\"UID\":${quoted(a.uid)},\"Token\":${quoted(a.access)}$extra}"
+        let raw = vault_call("{\"op\":\"drive_http\",\"Data\":${quoted(req)}}",8388608)
+        if raw=="unauthorized" && method=="GET" && attempt==0 && rotate(mut a) { continue }
+        let doc = obj(raw)
+        if doc.is_empty() { return "" }
+        let code = unsigned_arg(doc.root(),"Code",0)
+        if code==1000 || (method!="GET" && code==1001) { return raw }
+        return ""
+    }
+    ""
+}
+
+fn drive_key(key: str, pass: str) -> str {
+    if key.is_empty() || pass.is_empty() { return "" }
+    "{\"Key\":${quoted(key)},\"Pass\":${quoted(pass)}}"
+}
+
+fn drive_unseal(key: str, data: str) -> str needs { Vault } {
+    if key=="" || data=="" { return "" }
+    drive_rpc("open","\"Node\":$key,\"Data\":${quoted(data)}")
+}
+
+fn drive_filename(name: str) -> bool {
+    safe_path(name) && !name.contains("/") && name==name.trim()
+}
+
+fn drive_path(path: str) -> bool {
+    if path=="" { return true }
+    if !safe_path(path) { return false }
+    let parts = path.split("/")
+    if parts.len()>32 { return false }
+    for part in parts { if !drive_filename(part) { return false } }
+    true
+}
+
+fn drive_join(folder: str,name: str) -> str {
+    if folder=="" { name.clone() } else { "$folder/$name" }
+}
+
+fn drive_root_node(mut a: Account) -> Option<DriveNode> needs { Vault, ProtonCurl, std.sys.Random } {
+    let inventory = obj(drive_api(mut a,"/drive/shares","GET",""))
+    if inventory.is_empty() { return .None }
+    let .Some(rows)=inventory.root().get("Shares") else { return .None }
+    if !rows.is_array() || rows.len()>1024 {return .None}
+    let share=""
+    let it=rows.elems()
+    while it.next(rows) is .Some(row) {
+        if unsigned_arg(row,"Type",0)!=1 {continue}
+        if share!="" {return .None}
+        share=provider_string(row,"ShareID")
+        if !valid_handle(share) {return .None}
+    }
+    if share=="" {return .None}
+    let doc=obj(drive_api(mut a,"/drive/shares/$share","GET",""))
+    if doc.is_empty() || provider_string(doc.root(),"ShareID")!=share {return .None}
+    let root=doc.root()
+    let id=provider_string(root,"LinkID")
+    let address_id=provider_string(root,"AddressID")
+    if !valid_handle(id) || !valid_handle(address_id) {return .None}
+    let link_doc=obj(drive_api(mut a,"/drive/shares/$share/links/$id","GET",""))
+    if link_doc.is_empty() {return .None}
+    let .Some(link)=link_doc.root().get("Link") else {return .None}
+    if provider_string(link,"LinkID")!=id || unsigned_arg(link,"Type",0)!=1 || unsigned_arg(link,"State",1)!=1 {return .None}
+    let addresses=obj(a.addresses)
+    if addresses.is_empty() || !addresses.root().is_array() {return .None}
+    let ai=addresses.root().elems()
+    while ai.next(addresses.root()) is .Some(addr) {
+        if provider_string(addr,"ID")!=address_id || unsigned_arg(addr,"Status",1)!=1 {continue}
+        let email=provider_string(addr,"Email")
+        if !address_allowed(email) {return .None}
+        let .Some(keys)=addr.get("Keys") else {return .None}
+        if !keys.is_array() || keys.len()>64 {return .None}
+        let ki=keys.elems()
+        while ki.next(keys) is .Some(key) {
+            if unsigned_arg(key,"Active",1)!=1 {continue}
+            let token=provider_string(key,"Token")
+            let secret=if token=="" { drive_rpc("encode","\"Data\":${quoted(a.pass)}") } else {
+                with_user(a,token,provider_string(key,"Signature"),true)
+            }
+            let signer=drive_key(provider_string(key,"PrivateKey"),secret)
+            let pass=drive_unseal(signer,provider_string(root,"Passphrase"))
+            if pass=="" {continue}
+            let parent=drive_key(provider_string(root,"Key"),pass)
+            let node=drive_key(provider_string(link,"NodeKey"),drive_unseal(parent,provider_string(link,"NodePassphrase")))
+            if node=="" {return .None}
+            let hash_key=""
+            if link.get("FolderProperties") is .Some(props) { hash_key=provider_string(props,"NodeHashKey") }
+            return .Some(DriveNode {share:move share, address_id:move address_id, email:move email, signer:move signer, id:move id, key:move node, hash_key:move hash_key})
+        }
+    }
+    .None
+}
+
+fn drive_children(mut a: Account, folder: DriveNode) -> Option<Vec<DriveRow>> needs { Vault, ProtonCurl, std.sys.Random } {
+    let rows: Vec<DriveRow> = []
+    let names=Set.new<str>()
+    let ids=Set.new<str>()
+    let size=0u64
+    for page in 0..50 {
+        let raw=drive_api(mut a,"/drive/shares/${folder.share}/folders/${folder.id}/children?Page=$page&PageSize=100","GET","")
+        size+=raw.len()
+        if size>16777216 {return .None}
+        let doc=obj(raw)
+        if doc.is_empty() {return .None}
+        let .Some(links)=doc.root().get("Links") else {return .None}
+        if !links.is_array() || links.len()>100 {return .None}
+        let encrypted:Vec<str> = []
+        let it=links.elems()
+        while it.next(links) is .Some(link) {
+            if unsigned_arg(link,"State",0)!=1 {continue}
+            encrypted.push(provider_string(link,"Name"))
+        }
+        let decoded=drive_rpc("names","\"Node\":${folder.key},\"Names\":${std.json.encode(encrypted)}")
+        let titles=std.json.decode<Vec<str>>(decoded) ?? return .None
+        if titles.len()!=encrypted.len() {return .None}
+        let index=0u64
+        let scan=links.elems()
+        while scan.next(links) is .Some(link) {
+            if unsigned_arg(link,"State",0)!=1 {continue}
+            let name=titles[index].clone()
+            index+=1
+            let id=provider_string(link,"LinkID")
+            let kind=unsigned_arg(link,"Type",0)
+            if !valid_handle(id) || !ids.insert(id.clone()) || !drive_filename(name) || !names.insert(name.clone()) ||
+                (kind!=1 && kind!=2) || (link.get("ParentLinkID").is_some() && provider_string(link,"ParentLinkID")!=folder.id) {return .None}
+            let revision=""
+            if link.get("FileProperties") is .Some(props) && props.get("ActiveRevision") is .Some(active) {
+                revision=provider_string(active,"ID")
+                if !valid_handle(revision) {return .None}
+            }
+            rows.push(DriveRow {id:move id,name:move name,directory:kind==1,size:unsigned_arg(link,"Size",0),revision:move revision,raw:link.encode()})
+        }
+        if links.len()<100 {return .Some(move rows)}
+    }
+    .None
+}
+
+fn drive_child_key(parent: DriveNode, link: std.json.DocNode) -> str needs { Vault } {
+    drive_key(provider_string(link,"NodeKey"),drive_unseal(parent.key,provider_string(link,"NodePassphrase")))
+}
+
+fn drive_folder(mut a: Account, folder: str) -> Option<DriveNode> needs { Vault, ProtonCurl, std.sys.Random } {
+    if a.drive_root=="" || (folder!="" && !a.drive_grants.contains("tree")) || !drive_path(folder) {return .None}
+    let path=if a.drive_root=="/" {folder.clone()} else if folder=="" {a.drive_root.clone()} else {drive_join(a.drive_root,folder)}
+    if !drive_path(path) {return .None}
+    let .Some(node)=drive_root_node(mut a) else {return .None}
+    if path!="" {
+        for part in path.split("/") {
+            let .Some(rows)=drive_children(mut a,node) else {return .None}
+            let found=false
+            for row in rows {
+                if row.name!=part || !row.directory {continue}
+                let doc=obj(row.raw)
+                if doc.is_empty() {return .None}
+                let link=doc.root()
+                let key=drive_child_key(node,link)
+                if key=="" {return .None}
+                node.key=move key
+                node.id=row.id.clone()
+                node.hash_key=""
+                if link.get("FolderProperties") is .Some(props) { node.hash_key=provider_string(props,"NodeHashKey") }
+                found=true
+                break
+            }
+            if !found {return .None}
+        }
+    }
+    .Some(move node)
+}

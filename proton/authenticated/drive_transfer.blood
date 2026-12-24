@@ -1,0 +1,136 @@
+namespace proton
+
+// The storage capability is a separate origin and cannot carry account
+// credentials. The Go binding independently parses and checks the full URL.
+fn drive_block(row: std.json.DocNode, block: str) -> str needs { Vault } {
+    let url=provider_string(row,"BareURL")
+    let token=provider_string(row,"Token")
+    if !url.starts_with("https://") || url.len()>8192 || token=="" || token.len()>8192 {return ""}
+    let host=url[8..url.len()].clone().split("/")[0].split(":")[0]
+    if !storage_host(host) {return ""}
+    let method=if block=="" {"GET"} else {"POST"}
+    let req="{\"Method\":\"$method\",\"Storage\":${quoted(url)},\"Token\":${quoted(token)},\"Block\":${quoted(block)}}"
+    vault_call("{\"op\":\"drive_http\",\"Data\":${quoted(req)}}",if block=="" {5700000} else {32})
+}
+
+fn drive_download(mut a: Account, parent: DriveNode, row: DriveRow) -> str needs { Vault, ProtonCurl, std.sys.Random } {
+    if row.directory || row.revision=="" || row.size>5242880 {return ""}
+    let source=obj(row.raw)
+    if source.is_empty() {return ""}
+    let node=drive_child_key(parent,source.root())
+    if node=="" {return ""}
+    let .Some(props)=source.root().get("FileProperties") else {return ""}
+    let packet=provider_string(props,"ContentKeyPacket")
+    if packet=="" {return ""}
+    let path="/drive/shares/${parent.share}/files/${row.id}/revisions/${row.revision}?FromBlockIndex=1&PageSize=50"
+    let page=obj(drive_api(mut a,path,"GET",""))
+    if page.is_empty() {return ""}
+    let rev=if page.root().get("Revision") is .Some(value) {value} else {page.root()}
+    if rev.get("ID").is_some() && provider_string(rev,"ID")!=row.revision {return ""}
+    let .Some(blocks)=rev.get("Blocks") else {return ""}
+    if !blocks.is_array() || blocks.len()==0 || blocks.len()>=50 {return ""}
+    let ids: Vec<u64> = []
+    let it=blocks.elems()
+    while it.next(blocks) is .Some(block) { ids.push(unsigned_arg(block,"Index",0)) }
+    let order=std.json.decode<Vec<u64>>(block_order(1,ids)) ?? {return ""}
+    let chunks: Vec<str> = []
+    let size=0u64
+    for index in order {
+        let .Some(block)=blocks.at(index) else {return ""}
+        let encrypted=drive_block(block,"")
+        if encrypted=="" {return ""}
+        let hash=provider_string(block,"Hash")
+        let raw=drive_rpc("download","\"Node\":$node,\"Packet\":${quoted(packet)},\"Hash\":${quoted(hash)},\"Block\":${quoted(encrypted)}")
+        if !raw.starts_with("\"") {return ""}
+        size+=raw.len()
+        if size>7000000 {return ""}
+        chunks.push(move raw)
+    }
+    let data=drive_rpc("join","\"Chunks\":[${std.text.join(chunks,",")}]")
+    if !data.starts_with("{") {return ""}
+    let mime=clean_text(provider_string(source.root(),"MIMEType"),400)
+    "{\"name\":${quoted(row.name)},\"type\":${quoted(mime)},${data[1..data.len()]}"
+}
+
+fn drive_mail_file(mut a: Account,path: str) -> str needs { Vault, ProtonCurl, std.sys.Random } {
+    if !a.drive_grants.contains("download") || a.drive_root=="" {return ""}
+    let .Some((folder,name))=drive_split(path) else {return ""}
+    let .Some(parent)=drive_folder(mut a,folder) else {return ""}
+    let .Some(rows)=drive_children(mut a,parent) else {return ""}
+    for row in rows {
+        if row.name==name {return drive_download(mut a,parent,row)}
+    }
+    ""
+}
+
+fn drive_store_file(mut a: Account,path: str,encoded: str,mime: str) -> str needs { Vault, ProtonCurl, std.sys.Random } {
+    if !a.drive_grants.contains("upload") || a.drive_root=="" || encoded=="" || encoded.len()>6990508 ||
+       mime=="" || mime.len()>255 || clean_text(mime,255)!=mime {return "null"}
+    let .Some((folder,name))=drive_split(path) else {return "null"}
+    if drive_rpc("validate","\"Block\":${quoted(encoded)}")!="ok" {return "null"}
+    let .Some(parent)=drive_folder(mut a,folder) else {return "null"}
+    let .Some(rows)=drive_children(mut a,parent) else {return "null"}
+    for row in rows {if filter_fold(row.name)==filter_fold(name) {return "null"}}
+    let base="/drive/shares/${parent.share}"
+    let draft=obj(drive_new(parent,name,"file"))
+    if draft.is_empty(){return "null"}
+    let .Some(payload)=draft.root().get("Payload") else {return "null"}
+    let .Some(node)=draft.root().get("Node") else {return "null"}
+    let .Some(session)=draft.root().get("Session") else {return "null"}
+    let fields=payload.encode()
+    if !fields.starts_with("{") {return "null"}
+    let body="{\"ParentLinkID\":${quoted(parent.id)},\"SignatureAddress\":${quoted(parent.email)},\"MIMEType\":${quoted(mime)},${fields[1..fields.len()]}"
+    let created=obj(drive_api(mut a,"$base/files","POST",body))
+    if created.is_empty() {return "null"}
+    let .Some(file)=created.root().get("File") else {return "null"}
+    let id=provider_string(file,"ID")
+    let rev=provider_string(file,"RevisionID")
+    if !valid_handle(id) || !valid_handle(rev) {return "null"}
+    let verify=obj(drive_api(mut a,"$base/links/$id/revisions/$rev/verification","GET",""))
+    if verify.is_empty() {return "null"}
+    let code=provider_string(verify.root(),"VerificationCode")
+    let data=obj(drive_rpc("blocks","\"Block\":${quoted(encoded)},\"Code\":${quoted(code)},\"Node\":${node.encode()},\"Signer\":${parent.signer},\"Session\":${session.encode()}"))
+    if data.is_empty() {return "null"}
+    let .Some(info)=data.root().get("Info") else {return "null"}
+    let .Some(blocks)=data.root().get("Blocks") else {return "null"}
+    if !blocks.is_array() || blocks.len()==0 || blocks.len()>2 || info.len()!=blocks.len() {return "null"}
+    let sig=provider_string(data.root(),"Signature")
+    if sig=="" {return "null"}
+    let register="{\"AddressID\":${quoted(parent.address_id)},\"ShareID\":${quoted(parent.share)},\"LinkID\":\"$id\",\"RevisionID\":\"$rev\",\"BlockList\":${info.encode()}}"
+    let upload=obj(drive_api(mut a,"/drive/blocks","POST",register))
+    if upload.is_empty() {return "null"}
+    let .Some(links)=upload.root().get("UploadLinks") else {return "null"}
+    if !links.is_array() || links.len()!=blocks.len() {return "null"}
+    let tokens: Vec<str> = []
+    for i in 0..links.len() {
+        let .Some(link)=links.at(i) else {return "null"}
+        let .Some(block)=blocks.at(i) else {return "null"}
+        let .Some(cipher)=block.as_str() else {return "null"}
+        if cipher=="" || drive_block(link,cipher)!="ok" {return "null"}
+        let token=provider_string(link,"Token")
+        tokens.push("{\"Index\":${i+1},\"Token\":${quoted(token)}}")
+    }
+    let commit="{\"BlockList\":[${std.text.join(tokens,",")}],\"State\":1,\"ManifestSignature\":${quoted(sig)},\"SignatureAddress\":${quoted(parent.email)}}"
+    if !drive_success(drive_api(mut a,"$base/files/$id/revisions/$rev","PUT",commit),id) {return "null"}
+    r#"{"created":true}"#
+}
+
+fn drive_upload(mut a: Account,op: str,args: std.json.DocNode) -> str needs { Vault, ProtonCurl, std.sys.Random } {
+    let path=provider_string(args,"path")
+    if op=="copy_file" {
+        if !owner_fields(args,["source","path","sha256"]) {return "null"}
+        let doc=obj(drive_mail_file(mut a,provider_string(args,"source")))
+        let hash=provider_string(args,"sha256")
+        if doc.is_empty() || hash.len()!=64 || provider_string(doc.root(),"sha256")!=hash {return "null"}
+        return drive_store_file(mut a,path,provider_string(doc.root(),"base64"),"application/octet-stream")
+    }
+    if !owner_fields(args,["path","content","content_base64","etag"]) {return "null"}
+    if args.get("etag") is .Some(v) && (v.as_str() ?? "?")!="" {return "null"}
+    let text=provider_string(args,"content")
+    let encoded=provider_string(args,"content_base64")
+    if args.get("content") is .Some(v) && !v.is_null() && (!v.is_str() || text=="") {return "null"}
+    if args.get("content_base64") is .Some(v) && !v.is_null() && (!v.is_str() || encoded=="") {return "null"}
+    if (text=="")== (encoded=="") {return "null"}
+    if text!="" {encoded=drive_rpc("encode","\"Data\":${quoted(text)}")}
+    drive_store_file(mut a,path,encoded,if text!="" {"text/plain"} else {"application/octet-stream"})
+}

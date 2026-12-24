@@ -1,0 +1,244 @@
+namespace proton
+
+fn drive_operation(op: str, args: std.json.DocNode) -> bool {
+    match op {
+        "probe" => provider_string(args,"service")=="drive",
+        "drive" | "search_files" | "download_file" | "upload_file" |
+        "create_folder" | "rename_file" | "trash_file" | "copy_file" => true,
+        _ => false,
+    }
+}
+
+fn drive_permitted(grants: Vec<str>, op: str) -> bool {
+    match op {
+        "probe" | "drive" => true,
+        "search_files" => grants.contains("tree"),
+        "download_file" => grants.contains("download"),
+        "upload_file" | "create_folder" => grants.contains("upload"),
+        "rename_file" | "trash_file" => grants.contains("file_edit"),
+        "copy_file" => grants.contains("upload") && grants.contains("download"),
+        _ => false,
+    }
+}
+
+fn drive_split(path: str) -> Option<(str,str)> {
+    if path=="" || !drive_path(path) {return .None}
+    let parts=path.split("/")
+    let name=parts.pop() ?? return .None
+    .Some((std.text.join(parts,"/"),move name))
+}
+
+fn drive_handle(a: Account, folder: DriveNode, row: DriveRow) -> str {
+    if !a.drive_grants.contains("file_edit") || row.directory || row.revision=="" || a.seed=="" {return ""}
+    let fields: Vec<str> = [a.seed.clone(),a.expected.clone(),folder.share.clone(),folder.id.clone(),
+        row.name.clone(),row.id.clone(),row.revision.clone()]
+    fixture_digest(std.json.encode(fields))
+}
+
+priv fn drive_sorted(rows: Vec<DriveRow>) -> Vec<u64> {
+    let keys: Vec<str> = []
+    let positions=Map.new<str,u64>()
+    for i in 0..rows.len() {
+        let rank=if rows[i].directory {"0"} else {"1"}
+        let name=rows[i].name.clone()
+        let key="$rank${filter_fold(name)}\x00$name"
+        positions.insert(key.clone(),i)
+        keys.push(move key)
+    }
+    keys.sort()
+    let result: Vec<u64> = []
+    for key in keys {result.push(positions.get(key) ?? rows.len())}
+    result
+}
+
+priv fn drive_listing(mut a: Account, op: str, args: std.json.DocNode) -> str needs { Vault, ProtonCurl, std.sys.Random } {
+    let search=op=="search_files"
+    let probe=op=="probe"
+    if probe && !owner_fields(args,["service"]) {return "null"}
+    if search && !owner_fields(args,["folder","query","max_folders"]) {return "null"}
+    if op=="drive" && !owner_fields(args,["folder","query","limit","offset"]) {return "null"}
+    for key in ["folder","query"] {
+        if args.get(key) is .Some(v) && !v.is_str() {return "null"}
+    }
+    for key in ["limit","offset","max_folders"] {
+        if args.get(key) is .Some(v) && v.as_u64().is_none() {return "null"}
+    }
+    let query=filter_fold(provider_string(args,"query"))
+    if std.text.char_count(query)>160 || (search && query=="") {return "null"}
+    let max=if search {unsigned_arg(args,"max_folders",10)} else {1u64}
+    let limit=if search {100u64} else {unsigned_arg(args,"limit",50)}
+    let offset=unsigned_arg(args,"offset",0)
+    if offset>100000 || max==0 || max>50 || limit==0 || (!search && limit>50) {return "null"}
+    let items:Vec<str> = []
+    let queue:Vec<str> = [provider_string(args,"folder")]
+    let truncated=false
+    let count=0u64
+    for i in 0..max {
+        if i>=queue.len() {break}
+        let path=queue[i].clone()
+        let .Some(folder)=drive_folder(mut a,path) else {return "null"}
+        let .Some(rows)=drive_children(mut a,folder) else {return "null"}
+        if probe {return r#"{"ok":true}"#}
+        for n in drive_sorted(rows) {
+            if n>=rows.len(){return "null"}
+            let row=rows[n]
+            let full=drive_join(path,row.name)
+            if search && row.directory {
+                if queue.len()<max && drive_path(full) {queue.push(full.clone())}
+                else {truncated=true}
+            }
+            if !filter_fold(row.name).contains(query){continue}
+            count+=1
+            if count<=offset {continue}
+            if items.len()>=limit {truncated=true;break}
+            let handle=drive_handle(a,folder,row)
+            let file=if handle=="" {""} else {",\"file_id\":\"$handle\",\"etag\":\"$handle\""}
+            let fields=if search {"\"path\":${quoted(full)}"} else {"\"name\":${quoted(row.name)},\"bytes\":${row.size}"}
+            items.push("{$fields,\"collection\":${row.directory}$file}")
+        }
+        if items.len()==limit && truncated {break}
+    }
+    let flag=if search {"truncated"} else {"more"}
+    "{\"items\":[${std.text.join(items,",")}],\"$flag\":$truncated}"
+}
+
+fn drive_success(raw: str, id: str) -> bool {
+    let doc=obj(raw)
+    if doc.is_empty() {return false}
+    let root=doc.root()
+    if root.get("Error").is_some() {return false}
+    let .Some(rows)=root.get("Responses") else {return unsigned_arg(root,"Code",0)==1000}
+    if !rows.is_array() || rows.len()!=1 {return false}
+    let .Some(row)=rows.at(0) else {return false}
+    if row.get("ID").is_some() && provider_string(row,"ID")!=id {return false}
+    let .Some(reply)=row.get("Response") else {return false}
+    unsigned_arg(reply,"Code",0)==1000
+}
+
+fn drive_new(folder: DriveNode, name: str, kind: str) -> str needs { Vault } {
+    if folder.hash_key=="" || !drive_filename(name) {return ""}
+    drive_rpc(kind,"\"Node\":${folder.key},\"Signer\":${folder.signer},\"Name\":${quoted(name)},\"Data\":${quoted(folder.hash_key)}")
+}
+
+priv fn drive_change(mut a: Account, op: str, args: std.json.DocNode) -> str needs { Vault, ProtonCurl, std.sys.Random } {
+    let creating=op=="create_folder"
+    if creating && !owner_fields(args,["name"]) {return "null"}
+    if op=="rename_file" && !owner_fields(args,["path","file_id","new_name"]){return "null"}
+    if op=="trash_file" && !owner_fields(args,["path","file_id"]){return "null"}
+    let path=provider_string(args,if creating {"name"} else {"path"})
+    let .Some((parent,name))=drive_split(path) else {return "null"}
+    let target=if creating {name.clone()} else {provider_string(args,"new_name")}
+    if op!="trash_file" && !drive_filename(target) {return "null"}
+    let .Some(folder)=drive_folder(mut a,parent) else {return "null"}
+    let .Some(rows)=drive_children(mut a,folder) else {return "null"}
+    let base="/drive/shares/${folder.share}"
+    let id=""
+    let hash=""
+    for row in rows {
+        if target!="" && filter_fold(target)==filter_fold(row.name) {return "null"}
+        if !creating && row.name==name {
+            let expected=drive_handle(a,folder,row)
+            if expected=="" || !std.crypto.ct_eq(expected,provider_string(args,"file_id")) {return "null"}
+            id=row.id.clone()
+            let doc=obj(row.raw)
+            if doc.is_empty() {return "null"}
+            hash=provider_string(doc.root(),"Hash")
+        }
+    }
+    if creating {
+        let data=drive_new(folder,target,"folder")
+        if data=="" {return "null"}
+        let body="{\"ParentLinkID\":${quoted(folder.id)},\"SignatureAddress\":${quoted(folder.email)},${data[1..data.len()]}"
+        let doc=obj(drive_api(mut a,"$base/folders","POST",body))
+        if doc.is_empty(){return "null"}
+        let .Some(item)=doc.root().get("Folder") else {return "null"}
+        if valid_handle(provider_string(item,"ID")) {return r#"{"created":true}"#}
+    } else if id!="" && op=="trash_file" {
+        let raw=drive_api(mut a,"$base/folders/${folder.id}/trash_multiple","POST","{\"LinkIDs\":[${quoted(id)}]}")
+        let doc=obj(raw)
+        if !doc.is_empty() && doc.root().get("Responses").is_some() && drive_success(raw,id) {return r#"{"trashed":true}"#}
+    } else if id!="" && op=="rename_file" && hash!="" {
+        let data=drive_new(folder,target,"rename")
+        if data=="" {return "null"}
+        let body="{\"OriginalHash\":${quoted(hash)},\"NameSignatureEmail\":${quoted(folder.email)},${data[1..data.len()]}"
+        if drive_success(drive_api(mut a,"$base/links/$id/rename","PUT",body),id) {return r#"{"renamed":true}"#}
+    }
+    "null"
+}
+
+fn drive_request(mut a: Account, op: str, args: std.json.DocNode) -> str needs { Vault, ProtonCurl, std.sys.Random } {
+    if a.failed || a.drive_root=="" || !drive_permitted(a.drive_grants,op) {return "null"}
+    match op {
+        "probe" | "drive" | "search_files" => drive_listing(mut a,op,args),
+        "rename_file" | "trash_file" | "create_folder" => drive_change(mut a,op,args),
+        "download_file" => {
+            if !owner_fields(args,["path"]) {return "null"}
+            let result=drive_mail_file(mut a,provider_string(args,"path"))
+            if result=="" {"null"} else {move result}
+        },
+        "copy_file" | "upload_file" => drive_upload(mut a,op,args),
+        _=>"null",
+    }
+}
+
+test "Drive grants and paths cannot cross the selected root" {
+    assert !drive_permitted(["upload"],"copy_file") && !drive_permitted(["download"],"copy_file")
+    assert drive_permitted(["upload","download"],"copy_file")
+    assert !drive_permitted(["tree","file_edit"],"download_file")
+    assert !drive_permitted(["upload"],"trash_file")
+    for path in ["/x","a//b","../name","a/../b","a\\b","a/ ","x\n"] {assert !drive_path(path)}
+    assert drive_path("Staff/Zoë") && drive_path("")
+}
+
+@derive(Copy, Eq, Hash)
+struct DriveAccess {
+    tree: bool = false,
+    download: bool = false,
+    upload: bool = false,
+    edit: bool = false,
+}
+@derive(Copy)
+enum DriveAction { Tree, Download, Upload, Edit }
+struct DriveModel {}
+
+impl verify.Model<DriveAccess,DriveAction> for DriveModel {
+    fn init(_m: Self,mut out: Vec<DriveAccess>) {out.push(DriveAccess {})}
+    fn actions(_m: Self,_state: DriveAccess,mut out: Vec<DriveAction>) {
+        out.push(.Tree)
+        out.push(.Download)
+        out.push(.Upload)
+        out.push(.Edit)
+    }
+    fn step(_m: Self,state: DriveAccess,action: DriveAction) -> Option<DriveAccess> {
+        let next=state
+        match action {
+            .Tree => {next.tree = !state.tree},
+            .Download => {next.download = !state.download},
+            .Upload => {next.upload = !state.upload},
+            .Edit => {next.edit = !state.edit},
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,state: DriveAccess,mut broken: Vec<verify.FailureId>) {
+        let grants: Vec<str> = []
+        if state.tree {grants.push("tree")}
+        if state.download {grants.push("download")}
+        if state.upload {grants.push("upload")}
+        if state.edit {grants.push("file_edit")}
+        if drive_permitted(grants,"search_files")!=state.tree ||
+           drive_permitted(grants,"download_file")!=state.download ||
+           drive_permitted(grants,"create_folder")!=state.upload ||
+           drive_permitted(grants,"upload_file")!=state.upload ||
+           drive_permitted(grants,"copy_file")!=(state.upload && state.download) ||
+           drive_permitted(grants,"trash_file")!=state.edit ||
+           drive_permitted(grants,"rename_file")!=state.edit ||
+           drive_permitted(grants,"delete_directory") || drive_permitted(grants,"api") {
+            broken.push(verify.FailureId.invariant("drive",.Custom("incorrect Drive scope")))
+        }
+    }
+}
+
+test "Drive grants remain independent through every policy change" {
+    let graph=verify.spec<DriveModel,DriveAccess,DriveAction>(DriveModel {}).explore(verify.ExploreOptions {})
+    assert graph.is_exhausted() && graph.states_len()==16 && graph.generated_edges()==64
+}
