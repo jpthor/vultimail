@@ -1,0 +1,186 @@
+namespace proton
+
+fn caladmin_public(mut a:Account,email:str) -> str needs {Vault,ProtonCurl,std.sys.Random} {
+    if !address_allowed(email) {return ""}
+    let doc=obj(fetch(mut a,"/core/v4/keys?Email=${mail_query(email)}"))
+    if doc.is_empty() || unsigned_arg(doc.root(),"RecipientType",0)!=1 {return ""}
+    let .Some(keys)=doc.root().get("Keys") else {return ""}
+    let .Some(key)=keys.at(0) else {return ""}
+    provider_string(key,"PublicKey")
+}
+
+fn caladmin_crypto(a:Account,address:str,action:str,item:std.json.DocNode,public:str) -> str needs {Vault} {
+    let pass=provider_string(item,"Passphrase")
+    let signature=provider_string(item,"Signature")
+    if pass=="" || signature=="" || public=="" {return ""}
+    let doc=obj(a.addresses)
+    if doc.is_empty() {return ""}
+    let it=doc.root().elems()
+    while it.next(doc.root()) is .Some(row) {
+        if provider_string(row,"ID")!=address {continue}
+        if unsigned_arg(row,"Status",0)!=1 || (action=="invite" && unsigned_arg(row,"Send",0)!=1) {return ""}
+        let .Some(keys)=row.get("Keys") else {return ""}
+        if !keys.is_array() || keys.len()>64 {return ""}
+        let iter=keys.elems()
+        while iter.next(keys) is .Some(key) {
+            let auth=address_auth(a,key)
+            if auth=="" {continue}
+            let input="{\"op\":\"caladmin\",\"Expected\":${quoted(action)},\"Data\":${quoted(pass)},\"Signature\":${quoted(signature)},\"Packet\":${quoted(public)}$auth}"
+            let result=vault_call(input,262144)
+            if result!="" {return result}
+        }
+    }
+    ""
+}
+
+fn caladmin_invite(mut a:Account,view:CalendarAdmin,recipient:str,bits:u64,public:str) -> Option<(str,str)> needs {Vault,ProtonCurl,std.sys.Random} {
+    let doc=obj(fetch(mut a,"/calendar/v1/${a.calendar}/bootstrap"))
+    if doc.is_empty() {return .None}
+    let .Some(pass)=doc.root().get("Passphrase") else {return .None}
+    let .Some(rows)=pass.get("MemberPassphrases") else {return .None}
+    let it=rows.elems()
+    let selected=""
+    while it.next(rows) is .Some(item) {
+        if provider_string(item,"MemberID")!=view.member_id {continue}
+        if selected!="" {return .None}
+        selected=item.encode()
+    }
+    let row=obj(selected)
+    if row.is_empty() {return .None}
+    let proof=obj(caladmin_crypto(a,view.address_id,"invite",row.root(),public))
+    if proof.is_empty() {return .None}
+    let signature=provider_string(proof.root(),"Signature")
+    let packet=provider_string(proof.root(),"PassphraseKeyPacket")
+    if signature=="" || packet=="" {return .None}
+    let payload="{\"AddressID\":${quoted(view.address_id)},\"Signature\":${quoted(signature)},\"Members\":[{\"Email\":${quoted(recipient)},\"Permissions\":$bits,\"PassphraseKeyPacket\":${quoted(packet)}}]}"
+    .Some((move payload,fixture_digest(selected)))
+}
+
+fn caladmin_authorized(action:str,level:str,owned:bool,is_self:bool,send:bool,count:u64,permissions:u64) -> bool {
+    if !owned || is_self {return false}
+    if action=="revoke" {return level=="" && count==1 && (permissions & 7)==0}
+    if level!="view" && level!="edit" {return false}
+    if action=="invite" {return send && count==0}
+    action=="change" && count==1 && (permissions & 7)==0
+}
+
+fn caladmin_share(mut a:Account,view:CalendarAdmin,args:std.json.DocNode,now:u64) -> Option<CalendarChange> needs {Vault,ProtonCurl,std.sys.Random} {
+    let action=provider_string(args,"action")
+    let level=provider_string(args,"access")
+    let recipient=filter_fold(provider_string(args,"recipient"))
+    if !address_allowed(recipient) || provider_string(args,"calendar")!=a.calendar_alias {return .None}
+    let bits=if level=="view" {96u64} else {112u64}
+    let path="/calendar/v1/${a.calendar}/members"
+    let before:Vec<str>=[]
+    let permissions=0u64
+    for kind in ["members","invitations"] {
+        let rows=obj(if kind=="members" {view.members.clone()} else {view.invites.clone()})
+        if rows.is_empty() {return .None}
+        let it=rows.root().elems()
+        while it.next(rows.root()) is .Some(row) {
+            if filter_fold(provider_string(row,"Email"))!=recipient {continue}
+            if kind=="invitations" && caladmin_status(row,now)!="pending" {continue}
+            let id=provider_string(row,if kind=="members" {"ID"} else {"CalendarInvitationID"})
+            if !valid_handle(id) {return .None}
+            permissions=unsigned_arg(row,"Permissions",std.u64.MAX)
+            let info=caladmin_info(row,"",now)
+            if info=="" {return .None}
+            before.push("{$info}")
+            path="/calendar/v1/${a.calendar}/$kind/$id"
+            if action=="change" && kind=="members" {path.push("/permission")}
+        }
+    }
+    let mine=caladmin_self(a,recipient,false)!=""
+    let can_send=a.mail && a.grants.contains("send") && a.senders.contains(view.me)
+    if !caladmin_authorized(action,level,view.owned,mine,can_send,before.len(),permissions) {return .None}
+    let method="DELETE"
+    let body=""
+    let keyhash=""
+    let snapshot=view.state.clone()
+    if action=="invite" {
+        let public=caladmin_public(mut a,recipient)
+        if public=="" {return .None}
+        let .Some((payload,tag))=caladmin_invite(mut a,view,recipient,bits,public) else {return .None}
+        method="POST"
+        keyhash=fixture_digest(public)
+        body=move payload
+        snapshot.push(tag)
+    } else if action=="change" {
+        method="PUT"
+        body="{\"Permissions\":$bits}"
+    }
+    let preview="\"calendar\":${quoted(a.calendar_alias)},\"name\":${quoted(view.name)},\"owner\":${quoted(view.owner)},\"action\":\"$action\",\"recipient\":${quoted(recipient)},\"access\":${quoted(level)},\"before\":[${std.text.join(before,",")}],\"sends_invitation\":${action=="invite"},\"recipient_key_sha256\":\"$keyhash\""
+    let result="{\"submitted\":true,\"action\":\"$action\",\"check_again\":true}"
+    .Some(CalendarChange {method:move method,path:move path,body:move body,preview:move preview,snapshot:move snapshot,result:move result})
+}
+
+fn caladmin_incoming(mut a:Account,args:std.json.DocNode,op:str,prior:RuleReview,token:str,now:u64) -> str needs {Vault,ProtonCurl,std.sys.Random} {
+    let doc=obj(fetch(mut a,"/calendar/v1/invitations"))
+    if doc.is_empty() {return "null"}
+    let .Some(rows)=doc.root().get("Invitations") else {return "null"}
+    if !rows.is_array() || rows.len()>1000 {return "null"}
+    let selected=provider_string(args,"invitation_id")
+    let action=provider_string(args,"action")
+    let output:Vec<str>=[]
+    let seen=Set.new<str>()
+    let it=rows.elems()
+    let pending=""
+    let fields=""
+    let owner=""
+    while it.next(rows) is .Some(row) {
+        let id=provider_string(row,"CalendarInvitationID")
+        let handle=issue_handle(mut a,"calendar-invite",id)
+        let info=caladmin_info(row,"invite",now)
+        if handle=="" || !seen.insert(id.clone()) || info=="" {return "null"}
+        let .Some(cal)=row.get("Calendar") else {return "null"}
+        let email=provider_string(cal,"SenderEmail")
+        let name=provider_string(cal,"Name")
+        if !address_allowed(email) || name=="" {return "null"}
+        let view="\"invitation_id\":\"$handle\",\"owner\":${quoted(email)},\"name\":${quoted(name)},$info"
+        output.push("{$view}")
+        if handle==selected && caladmin_status(row,now)=="pending" {
+            pending=row.encode()
+            owner=move email
+            fields=move view
+        }
+    }
+    if op=="list_calendar_shares" {return "{\"invitations\":[${std.text.join(output,",")}]}"}
+    if pending=="" || (action!="accept" && action!="reject") {return "null"}
+    let item=obj(pending)
+    if item.is_empty() {return "null"}
+    let id=provider_string(item.root(),"CalendarID")
+    let addr=caladmin_self(a,provider_string(item.root(),"Email"),true)
+    if !valid_handle(id) || addr=="" {return "null"}
+    let path="/calendar/v1/$id/invitations/$addr/$action"
+    let body="{}"
+    if action=="accept" {
+        let public=caladmin_public(mut a,owner)
+        if public=="" {return "null"}
+        let sig=caladmin_crypto(a,addr,"accept",item.root(),public)
+        if sig=="" {return "null"}
+        fields.push(",\"verified_sender_key_sha256\":\"${fixture_digest(public)}\"")
+        body="{\"Signature\":${quoted(sig)}}"
+    }
+    let preview="\"invitation\":{$fields},\"action\":\"$action\""
+    let result="{\"submitted\":true,\"refresh_calendar_selection\":${action=="accept"}}"
+    let change=CalendarChange {method:"PUT",path:move path,body:move body,preview:move preview,snapshot:fixture_digest(pending),result:move result}
+    caladmin_commit(mut a,op,prior,token,change)
+}
+
+test "calendar administration refuses self shares, manager edits and ambiguous targets" {
+    for action in ["invite","change","revoke"] {
+        for level in ["","view","edit"] {
+            for count in 0u64..3 {
+                assert !caladmin_authorized(action,level,false,false,true,count,96)
+                assert !caladmin_authorized(action,level,true,true,true,count,96)
+                assert !caladmin_authorized(action,level,true,false,true,2,96)
+                assert !caladmin_authorized(action,level,true,false,true,1,127)
+            }
+        }
+    }
+    assert caladmin_authorized("invite","view",true,false,true,0,0)
+    assert !caladmin_authorized("invite","edit",true,false,false,0,0)
+    assert caladmin_authorized("change","edit",true,false,false,1,96)
+    assert caladmin_authorized("revoke","",true,false,false,1,112)
+    assert caladmin_colour("99aAfF")=="#99AAFF" && caladmin_colour("#ABCDEZ")==""
+}

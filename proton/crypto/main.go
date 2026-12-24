@@ -67,7 +67,7 @@ func operation(r *Request) []byte {
 		if err == nil && len(hashed) >= 31 {
 			return hashed[len(hashed)-31:]
 		}
-	case "verify_cards", "seal_cards", "unlock", "decrypt", "verify", "split", "secret":
+	case "caladmin", "verify_cards", "seal_cards", "unlock", "decrypt", "verify", "split", "secret":
 		return openPacket(r)
 	case "config", "load", "persist", "enroll":
 		return vault(r)
@@ -103,6 +103,9 @@ func openPacket(r *Request) []byte {
 	ring, err := pgp.NewKeyRing(unlocked)
 	if err != nil {
 		return nil
+	}
+	if r.Op == "caladmin" {
+		return calendarInvitation(ring, r)
 	}
 	if r.Op == "verify_cards" {
 		return verifyCards(ring, r.Data)

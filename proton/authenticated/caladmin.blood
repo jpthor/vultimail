@@ -1,0 +1,202 @@
+namespace proton
+
+fn caladmin_op(op:str) -> bool {
+    op=="calendar_access" || op=="set_calendar_preference" || op=="manage_calendar_share" ||
+        op=="list_calendar_shares" || op=="respond_calendar_share"
+}
+
+struct CalendarAdmin {
+    owner:str, owned:bool, me:str, member_id:str, address_id:str, name:str,
+    permissions:u64, details:str, members:str, invites:str, state:str,
+}
+
+struct CalendarChange {
+    method:str, path:str, body:str, preview:str, snapshot:str, result:str,
+}
+
+fn caladmin_now() -> u64 needs {Vault} {
+    let millis=std.num.parse_u64(mail_bridge("",r#"{"Action":"now"}"#,32)) ?? 0
+    millis/1000
+}
+
+fn caladmin_status(row:std.json.DocNode,now:u64) -> str {
+    let expiry=unsigned_arg(row,"ExpirationTime",0)
+    if row.get("ExpirationTime") is .Some(value) && !value.is_null() && value.as_u64().is_none() {return ""}
+    match unsigned_arg(row,"Status",3) {
+        0 => if expiry>0 && expiry<=now {"expired"} else {"pending"},
+        1 => "accepted",
+        2 => "rejected",
+        _ => "",
+    }
+}
+
+fn caladmin_info(row:std.json.DocNode,kind:str,now:u64) -> str {
+    let email=provider_string(row,"Email")
+    let bits=unsigned_arg(row,"Permissions",std.u64.MAX)
+    if !address_allowed(email) || bits==std.u64.MAX {return ""}
+    let fields="\"email\":${quoted(email)},\"can_edit\":${(bits & 16)!=0},\"can_read\":${(bits & 32)!=0},\"can_manage\":${(bits & 7)!=0},\"permissions\":$bits"
+    if kind=="member" {fields.push(",\"status\":\"accepted\"")}
+    if kind=="invite" {
+        let status=caladmin_status(row,now)
+        if status=="" {return ""}
+        fields.push(",\"status\":\"$status\",\"expires\":${unsigned_arg(row,"ExpirationTime",0)}")
+    }
+    fields
+}
+
+fn caladmin_members(rows:std.json.DocNode,kind:str,now:u64) -> str {
+    if !rows.is_array() || rows.len()>1000 {return ""}
+    let output:Vec<str>=[]
+    let it=rows.elems()
+    while it.next(rows) is .Some(row) {
+        let fields=caladmin_info(row,kind,now)
+        if fields=="" {return ""}
+        output.push("{$fields}")
+    }
+    "[${std.text.join(output,",")}]"
+}
+
+fn caladmin_self(a:Account,email:str,active:bool) -> str {
+    let doc=obj(a.addresses)
+    if doc.is_empty() || !doc.root().is_array() {return ""}
+    let id=""
+    let it=doc.root().elems()
+    while it.next(doc.root()) is .Some(row) {
+        if filter_fold(provider_string(row,"Email"))!=filter_fold(email) {continue}
+        if !active {return "self"}
+        if id!="" || unsigned_arg(row,"Status",0)!=1 {return ""}
+        id=provider_string(row,"ID")
+        if !valid_handle(id) {return ""}
+    }
+    id
+}
+
+fn caladmin_inspect(mut a:Account,now:u64) -> Option<CalendarAdmin> needs {Vault,ProtonCurl,std.sys.Random} {
+    let doc=obj(fetch(mut a,"/calendar/v1"))
+    if doc.is_empty() {return .None}
+    let .Some(rows)=doc.root().get("Calendars") else {return .None}
+    let it=rows.elems()
+    let raw=""
+    while it.next(rows) is .Some(row) {
+        if provider_string(row,"ID")==a.calendar {
+            if raw!="" {return .None}
+            raw=row.encode()
+        }
+    }
+    let selected=obj(raw)
+    if selected.is_empty() {return .None}
+    let .Some(person)=selected.root().get("Owner") else {return .None}
+    let owner=provider_string(person,"Email")
+    if !address_allowed(owner) {return .None}
+    let .Some(members)=selected.root().get("Members") else {return .None}
+    let own=""
+    let iter=members.elems()
+    while iter.next(members) is .Some(row) {
+        let addr=caladmin_self(a,provider_string(row,"Email"),true)
+        if addr=="" || addr!=provider_string(row,"AddressID") {continue}
+        if own!="" {return .None}
+        own=row.encode()
+    }
+    let mine=obj(own)
+    if mine.is_empty() {return .None}
+    let member=mine.root()
+    let me=provider_string(member,"Email")
+    let member_id=provider_string(member,"ID")
+    let address_id=provider_string(member,"AddressID")
+    let name=provider_string(member,"Name")
+    let colour=provider_string(member,"Color")
+    let info=caladmin_info(member,"",now)
+    if !valid_handle(member_id) || info=="" || name=="" || colour=="" {return .None}
+    let permissions=unsigned_arg(member,"Permissions",0)
+    let owned=filter_fold(me)==filter_fold(owner) && (permissions & 3)!=0
+    let prefs=obj(fetch(mut a,"/calendar/v1/user-settings"))
+    if prefs.is_empty() {return .None}
+    let .Some(settings)=prefs.root().get("CalendarUserSettings") else {return .None}
+    let primary=provider_string(settings,"DefaultCalendarID")
+    if !valid_handle(primary) {return .None}
+    let roster="[]"
+    let pending="[]"
+    let shown="null"
+    let invitations="null"
+    if owned {
+        let page=obj(fetch(mut a,"/calendar/v1/${a.calendar}/members/all"))
+        let list=obj(fetch(mut a,"/calendar/v1/${a.calendar}/invitations"))
+        if page.is_empty() || list.is_empty() {return .None}
+        let .Some(people)=page.root().get("Members") else {return .None}
+        let .Some(invited)=list.root().get("Invitations") else {return .None}
+        shown=caladmin_members(people,"member",now)
+        invitations=caladmin_members(invited,"invite",now)
+        if shown=="" || invitations=="" {return .None}
+        roster=people.encode()
+        pending=invited.encode()
+    }
+    let status=if owned {"owned"} else {"accepted"}
+    let details="{\"calendar\":${quoted(a.calendar_alias)},\"owner\":${quoted(owner)},\"is_owner\":$owned,\"proton_default\":${primary==a.calendar},\"connector_default\":${a.calendar_alias=="default"},\"name\":${quoted(name)},\"colour\":${quoted(colour)},\"self\":{$info},\"status\":\"$status\",\"members\":$shown,\"invitations\":$invitations}"
+    let state=fixture_digest("[$raw,$roster,$pending,${quoted(primary)},$details]")
+    .Some(CalendarAdmin {owner:move owner,owned,me:move me,member_id:move member_id,address_id:move address_id,name:move name,permissions,details:move details,members:move roster,invites:move pending,state:move state})
+}
+
+fn caladmin_colour(text:str) -> str {
+    let hex=if text.starts_with("#") {text[1..text.len()].clone()} else {text.clone()}
+    if hex.len()!=6 {return ""}
+    for c in hex.chars() {
+        if !(c>=48 && c<=57) && !(c>=65 && c<=70) && !(c>=97 && c<=102) {return ""}
+    }
+    "#${std.text.upper(hex)}"
+}
+
+fn caladmin_preference(a:Account,view:CalendarAdmin,args:std.json.DocNode) -> Option<CalendarChange> {
+    let action=provider_string(args,"action")
+    let value=provider_string(args,"value")
+    let path="/calendar/v1/${a.calendar}/members/${view.member_id}"
+    let body=""
+    if action=="default" && value=="" && view.owned && (view.permissions & 16)!=0 {
+        path="/calendar/v1/user-settings"
+        body="{\"DefaultCalendarID\":${quoted(a.calendar)}}"
+    } else if action=="colour" {
+        value=caladmin_colour(value)
+        if value=="" {return .None}
+        body="{\"Color\":${quoted(value)}}"
+    } else if action=="name" && value.trim()==value && contact_value(value,50) {
+        for ch in value.chars() {if ch<32 || (ch>=127 && ch<=159) {return .None}}
+        body="{\"Name\":${quoted(value)}}"
+    } else {return .None}
+    let preview="\"before\":${view.details},\"action\":\"$action\",\"value\":${quoted(value)}"
+    let result="{\"updated\":true,\"calendar\":${quoted(a.calendar_alias)},\"action\":\"$action\",\"check_again\":true}"
+    .Some(CalendarChange {method:"PUT",path:move path,body:move body,preview:move preview,snapshot:view.state.clone(),result:move result})
+}
+
+fn caladmin_commit(mut a:Account,op:str,prior:RuleReview,token:str,change:CalendarChange) -> str needs {ProtonCurl,std.sys.Random} {
+    let snapshot=fixture_digest("$op:${change.method}:${change.path}:${change.preview}:${change.snapshot}")
+    if token=="" {
+        let nonce=owner_nonce() ?? return "null"
+        a.cal_review=RuleReview {token:nonce.clone(),until:std.perf.now_ns()+300000000000,snapshot:move snapshot}
+        return "{${change.preview},\"requires_confirmation\":true,\"expires_in\":300,\"confirmation\":\"$nonce\"}"
+    }
+    if a.failed || !review_valid(prior,std.perf.now_ns(),token,snapshot) {return "null"}
+    let reply=http_write(a.uid,a.access,change.method,change.path,change.body)
+    if !mail_committed(reply,"") {return "null"}
+    change.result.clone()
+}
+
+fn caladmin(mut a:Account,op:str,args:std.json.DocNode) -> str needs {Vault,ProtonCurl,std.sys.Random} {
+    if !a.worker_calendar || !a.worker_calendar_admin || !a.worker_event_edit || !valid_handle(a.calendar) {return "null"}
+    let token=provider_string(args,"confirmation")
+    let prior=RuleReview {token:a.cal_review.token.clone(),until:a.cal_review.until,snapshot:a.cal_review.snapshot.clone()}
+    if op!="calendar_access" && op!="list_calendar_shares" {
+        a.cal_review=RuleReview {}
+        if token!="" && !review_valid(prior,std.perf.now_ns(),token,prior.snapshot) {return "null"}
+    }
+    let now=caladmin_now()
+    if now==0 {return "null"}
+    if op=="list_calendar_shares" || op=="respond_calendar_share" {return caladmin_incoming(mut a,args,op,prior,token,now)}
+    let .Some(view)=caladmin_inspect(mut a,now) else {return "null"}
+    if op=="calendar_access" {return view.details.clone()}
+    if op=="manage_calendar_share" {
+        let .Some(change)=caladmin_share(mut a,view,args,now) else {return "null"}
+        return caladmin_commit(mut a,op,prior,token,change)
+    }
+    if op!="set_calendar_preference" {return "null"}
+    let .Some(change)=caladmin_preference(a,view,args) else {return "null"}
+    caladmin_commit(mut a,op,prior,token,change)
+}

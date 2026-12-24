@@ -5,9 +5,7 @@ package main
 import (
 	"bufio"
 	"bytes"
-
 	"encoding/json"
-
 	"net"
 	"os"
 	"os/exec"
@@ -20,7 +18,7 @@ import (
 )
 
 // Only the isolated owner with synthetic HTTP, account and storage fixtures.
-func startContactFixture(t *testing.T, scope record) (string, func(string, record), func(string, record) record) {
+func startContactFixture(t *testing.T, scope record, prepare ...func(func(string, record), *pgp.KeyRing)) (string, func(string, record), func(string, record) record) {
 	t.Helper()
 	bin := os.Getenv("VULTIMAIL_AUTH_MOCK_BIN")
 	if bin == "" {
@@ -51,7 +49,7 @@ func startContactFixture(t *testing.T, scope record) (string, func(string, recor
 	ring := fixture[*pgp.KeyRing](t)(pgp.NewKeyRing(secret))
 	person := record{"ID": "fixture-user-key", "Primary": 1, "Active": 1, "PrivateKey": fixture[string](t)(locked.Armor())}
 	write("users.json", record{"Code": 1000, "User": record{"ID": "fixture-owner", "Keys": []record{person}}})
-	write("addresses.json", record{"Code": 1000, "Addresses": []record{{"ID": "addr", "Email": email, "Status": 1, "Keys": []record{person}}}})
+	write("addresses.json", record{"Code": 1000, "Addresses": []record{{"ID": "addr", "Email": email, "Status": 1, "Send": 1, "Keys": []record{person}}}})
 	write("protonlite-session."+strings.Repeat("A", 40)+".gpg", record{"version": 1, "uid": "fixture-uid", "username": email, "access_token": "fixture-access", "refresh_token": "fixture-refresh", "salted_key_pass": pass})
 	write("emails.json", record{"Code": 1000, "Total": 2, "ContactEmails": []record{
 		{"Email": email, "ID": "a", "ContactID": "c1", "LabelIDs": []string{"grp"}},
@@ -66,8 +64,11 @@ func startContactFixture(t *testing.T, scope record) (string, func(string, recor
 		hidden := head + []string{"NOTE:Private", "TEL;TYPE=cell:+1 (555) 000-0011"}[i] + "\r\nEND:VCARD\r\n"
 		write([]string{"contact.json", "contact2.json"}[i], record{"Code": 1000, "Contact": record{"ID": id, "Cards": json.RawMessage(sealCards(ring, visible, hidden))}})
 	}
+	for _, setup := range prepare {
+		setup(write, ring)
+	}
 	cmd := exec.Command(bin)
-	cmd.Env = []string{"VM_CONTACT_CAPTURE=1", "VM_LABEL_CAPTURE=1", "VULTIMAIL_AUTH_DIR=" + dir, "VULTIMAIL_MOCK_DIR=" + dir, "VM_CLEANUP_CAPTURE=1", "VM_MAIL_PAGES=1"}
+	cmd.Env = []string{"VM_CONTACT_CAPTURE=1", "VM_LABEL_CAPTURE=1", "VULTIMAIL_AUTH_DIR=" + dir, "VULTIMAIL_MOCK_DIR=" + dir, "VM_EVENT_CAPTURE=1"}
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
