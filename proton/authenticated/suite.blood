@@ -99,7 +99,13 @@ fn index_page(mut a: Account, args: std.json.DocNode, probe: bool) -> str needs 
             count += 1
             if count <= offset { continue }
             if items.len() == limit { return "{\"items\":[${std.text.join(items,",")}],\"more\":true}" }
-            items.push("{\"name\":${quoted(name)},\"email\":${quoted(email)}}")
+            let extra=""
+            if a.contact_grants.contains("contact_details") {
+                let handle=issue_handle(mut a,"contact",provider_string(row,"ContactID"))
+                if handle=="" {return "null"}
+                extra=",\"contact_id\":\"$handle\""
+            }
+            items.push("{\"name\":${quoted(name)},\"email\":${quoted(email)}$extra}")
         }
         let seen = page*1000 + rows.len()
         let total = unsigned_arg(doc.root(),"Total",seen)

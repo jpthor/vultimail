@@ -112,6 +112,13 @@ fn account_frame(raw: [u8], mut a: Account, worker: bool) -> str needs { std.sys
             if a.drive_root == "" { return "null" }
             return drive_request(mut a,op,args)
         }
+        if a.mail && op=="save_folder" && a.custom_folders {return save_mail_folder(mut a,args)}
+        if a.mail && a.content && (op=="search_mail_headers" || op=="read_mail_thread") {
+            return header_workflow(mut a,args,op=="read_mail_thread")
+        }
+        if a.mail && (op=="empty_trash" || op=="empty_spam") && a.grants.contains(op) {
+            return reviewed_cleanup(mut a,args,op=="empty_trash")
+        }
         if a.mail && outgoing_allowed(a.grants,a.drive_grants,op) { return outgoing_call(mut a,op,args) }
         if a.mail && a.grants.contains("filters") && filter_op(op) { return filter_action(mut a,op,args) }
     }

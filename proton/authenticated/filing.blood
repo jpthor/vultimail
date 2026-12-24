@@ -1,0 +1,118 @@
+namespace proton
+
+fn save_mail_folder(mut a:Account,args:std.json.DocNode) -> str needs {Vault,ProtonCurl,std.sys.Random} {
+    if !owner_fields(args,["name","previous_name"]) {return "null"}
+    let name=provider_string(args,"name")
+    let previous=provider_string(args,"previous_name")
+    let parts=name.split("/")
+    if parts.len()!=2 || (parts[0]!="Folders" && parts[0]!="Labels") || !safe_path(parts[1]) ||
+       parts[1].trim()!=parts[1] || !refresh_labels(mut a) {return "null"}
+    for known in a.names {if filter_fold(known)==filter_fold(name) {return "null"}}
+    let kind=if parts[0]=="Folders" {3u64} else {1u64}
+    let leaf=quoted(parts[1])
+    let route="/core/v4/labels"
+    let body="{\"Name\":$leaf,\"Color\":\"#8080FF\",\"Type\":$kind}"
+    let id=""
+    if previous!="" {
+        if !previous.starts_with("${parts[0]}/") {return "null"}
+        id=selected_label(a,previous)
+        if !custom_label_id(id) {return "null"}
+        route.push("/$id")
+        body="{\"Name\":$leaf}"
+    }
+    let method=if previous=="" {"POST"} else {"PUT"}
+    if !successful(http_write(a.uid,a.access,method,route,body)) || !refresh_labels(mut a) {return "null"}
+    let current=selected_label(a,name)
+    if current=="" || (previous!="" && (current!=id || selected_label(a,previous)!="")) {return "null"}
+    "{\"folder\":${quoted(name)}}"
+}
+
+struct CleanupScan { ids:Vec<str>,total:u64 }
+
+priv fn cleanup_scan(mut a:Account,label:str) -> Option<CleanupScan> needs {Vault,ProtonCurl,std.sys.Random} {
+    let ids:Vec<str>=[]
+    let seen=Set.new<str>()
+    let expected=0u64
+    for page in 0u64..1000 {
+        let doc=obj(fetch(mut a,"/mail/v4/messages?LabelID=$label&Page=$page&PageSize=100&Sort=Time&Desc=1"))
+        if doc.is_empty() {return .None}
+        let .Some(rows)=doc.root().get("Messages") else {return .None}
+        let total=unsigned_arg(doc.root(),"Total",100001)
+        if !rows.is_array() || rows.len()>100 || total>100000 || (page!=0 && total!=expected) {return .None}
+        expected=total
+        let it=rows.elems()
+        while it.next(rows) is .Some(row) {
+            let id=provider_string(row,"ID")
+            if !valid_message_id(id) || !seen.insert(id.clone()) || !strings(row,"LabelIDs").contains(label) {return .None}
+            if mail_allowed_sender(a,row,label)!="" {ids.push(move id)}
+        }
+        if seen.len()==expected {
+            ids.sort()
+            return .Some(CleanupScan {ids:move ids,total:expected})
+        }
+        if seen.len()>expected || rows.len()!=100 {return .None}
+    }
+    .None
+}
+
+fn cleanup_result(reply:HttpReply,count:u64) -> bool {
+    if count<1 || count>100 || reply.status<200 || reply.status>=300 {return false}
+    let doc=obj(reply.body)
+    if doc.is_empty() {return false}
+    let code=unsigned_arg(doc.root(),"Code",0)
+    if code!=1000 && code!=1001 {return false}
+    let .Some(rows)=doc.root().get("Responses") else {return code==1000}
+    if !rows.is_array() || rows.len()!=count {return false}
+    let it=rows.elems()
+    while it.next(rows) is .Some(row) {
+        let .Some(r)=row.get("Response") else {return false}
+        if unsigned_arg(r,"Code",0)!=1000 {return false}
+    }
+    true
+}
+
+fn reviewed_cleanup(mut a:Account,args:std.json.DocNode,trash:bool) -> str needs {Vault,ProtonCurl,std.sys.Random} {
+    let folder=if trash {"Trash"} else {"Spam"}
+    let prior=if trash {a.trash_review.clone()} else {a.spam_review.clone()}
+    if trash {a.trash_review=RuleReview {}} else {a.spam_review=RuleReview {}}
+    if !a.folders.contains(folder) || !owner_fields(args,["confirmation"]) {return "null"}
+    let .Some(value)=args.get("confirmation") else {return "null"}
+    let confirmation=value.as_str() ?? return "null"
+    let label=mail_label(folder)
+    let .Some(scan)=cleanup_scan(mut a,label) else {return "null"}
+    let ids=scan.ids
+    let digest=fixture_digest("$folder:${std.json.encode(ids)}")
+    if confirmation=="" {
+        let token=""
+        if !ids.is_empty() {
+            token=owner_nonce() ?? return "null"
+            let review=RuleReview {token:token.clone(),snapshot:move digest,until:std.perf.now_ns()+600000000000}
+            if trash {a.trash_review=move review} else {a.spam_review=move review}
+        }
+        return "{\"folder\":\"$folder\",\"eligible\":${ids.len()},\"preview\":\"$token\"}"
+    }
+    if ids.is_empty() || !review_valid(prior,std.perf.now_ns(),confirmation,digest) {return "null"}
+    let removed=0u64
+    let remaining=scan.total
+    while removed<ids.len() {
+        let end=std.num.min(removed+100,ids.len())
+        let batch:Vec<str>=[]
+        for i in removed..end {batch.push(ids[i].clone())}
+        let body="{\"IDs\":${std.json.encode(batch)},\"CurrentLabelID\":\"$label\"}"
+        if !cleanup_result(http_write(a.uid,a.access,"PUT","/mail/v4/messages/delete",body),batch.len()) {return "null"}
+        let .Some(current)=cleanup_scan(mut a,label) else {return "null"}
+        if current.ids.len()!=ids.len()-end {return "null"}
+        for i in 0..current.ids.len() {if current.ids[i]!=ids[end+i] {return "null"}}
+        removed=end
+        remaining=current.total
+    }
+    "{\"folder\":\"$folder\",\"removed\":$removed,\"remaining\":$remaining}"
+}
+
+test "cleanup checks every result and rejects incomplete batches" {
+    let r=HttpReply {status:200,body:r#"{"Code":1001,"Responses":[{"Response":{"Code":1000}}]}"#}
+    assert cleanup_result(r,1)
+    assert !cleanup_result(r,0) && !cleanup_result(r,2)
+    let failure=HttpReply {status:200,body:r#"{"Code":1001,"Responses":[{"Response":{"Code":1000}},{"Response":{"Code":2012}}]}"#}
+    assert !cleanup_result(failure,2)
+}

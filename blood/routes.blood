@@ -50,6 +50,7 @@ fn mail_folder(scope: Scope, folder: str) -> bool {
 fn route(scope: Scope, name: str, args: std.json.DocNode) -> Route {
     let op = name.clone()
     let extra = ""
+    if name=="upload_file" && string_field(args,"etag")!="" && !operation_allowed(scope,"snapshot_file") {return denied_route()}
     let sender = string_field(args, "sender")
     let senders: Vec<str> = ["send_email", "save_draft", "schedule_email", "reply_all",
         "dav_invitation_info", "invite_dav_member", "verify_dav_reply"]

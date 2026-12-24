@@ -1,0 +1,110 @@
+namespace proton
+
+fn query_piece(value:str) -> str {
+    let text=""
+    std.enc.push_percent(mut text,value,.Component)
+    text
+}
+
+fn canonical_search(value:str) -> bool {
+    let data=std.bytes.of_str(value)
+    let i=0u64
+    while i<data.len() {
+        let b=data[i]
+        if b==37 {
+            if i+2>=data.len() {return false}
+            for j in i+1..i+3 {
+                let c=data[j]
+                if !std.text.is_ascii_digit(c) && !(c>=65 && c<=70) {return false}
+            }
+            if data[i+1]<50 || (data[i+1]==55 && data[i+2]==70) {return false}
+            i+=3
+        } else {
+            if !std.text.is_ascii_alnum(b) && b!=45 && b!=46 && b!=95 && b!=126 {return false}
+            i+=1
+        }
+    }
+    i>0
+}
+
+priv fn header_recipients(row:std.json.DocNode,key:str) -> Option<Vec<str>> {
+    let out:Vec<str>=[]
+    let .Some(list)=row.get(key) else {return .Some(move out)}
+    if list.is_null() {return .Some(move out)}
+    if !list.is_array() || list.len()>1000 {return .None}
+    let it=list.elems()
+    while it.next(list) is .Some(entry) {
+        let address=provider_string(entry,"Address")
+        if !address.is_empty() {out.push(move address)}
+    }
+    .Some(move out)
+}
+
+priv fn header_rows(mut a:Account,folder:str,page:u64,limit:u64,query:str) -> Option<(Vec<WorkflowHeader>,u64)> needs {Vault,ProtonCurl,std.sys.Random} {
+    let label=selected_label(a,folder)
+    if label=="" {return .None}
+    let doc=obj(fetch(mut a,"/mail/v4/messages?LabelID=$label&Page=$page&PageSize=$limit&Sort=Time&Desc=1$query"))
+    if doc.is_empty() {return .None}
+    let .Some(rows)=doc.root().get("Messages") else {return .None}
+    if !rows.is_array() || rows.len()>limit {return .None}
+    let it=rows.elems()
+    let result:Vec<WorkflowHeader>=[]
+    let seen=Set.new<str>()
+    while it.next(rows) is .Some(row) {
+        let from=mail_allowed_sender(a,row,label)
+        if from=="" {continue}
+        let id=provider_string(row,"ID")
+        if !valid_message_id(id) || !seen.insert(id.clone()) {return .None}
+        let token=issue_handle(mut a,"mail-$label",id)
+        let conv=provider_string(row,"ConversationID")
+        let thread=if conv=="" {""} else {issue_handle(mut a,"thread",conv)}
+        if token=="" || (conv!="" && thread=="") {return .None}
+        result.push(WorkflowHeader {folder:folder.clone(),sender:move from,message_id:move token,conversation_id:move thread,
+            subject:provider_string(row,"Subject"),time:unsigned_arg(row,"Time",0),unread:unsigned_arg(row,"Unread",0)==1,
+            attachments:unsigned_arg(row,"NumAttachments",0),to:header_recipients(row,"ToList") ?? return .None,
+            cc:header_recipients(row,"CCList") ?? return .None,bcc:header_recipients(row,"BCCList") ?? return .None})
+    }
+    .Some((move result,rows.len()))
+}
+
+fn header_workflow(mut a:Account,args:std.json.DocNode,thread:bool) -> str needs {Vault,ProtonCurl,std.sys.Random} {
+    let folder=provider_string(args,"folder")
+    let limit=unsigned_arg(args,"limit",0)
+    let page=unsigned_arg(args,"page",10001)
+    let conversation=provider_string(args,"conversation_id")
+    if limit<1 || limit>100 || page>10000 || (thread && (conversation=="" || !a.folders.contains("Sent") || folder=="Sent")) {return "null"}
+    if !a.folders.contains(folder) && !refresh_labels(mut a) {return "null"}
+    let query=""
+    if conversation!="" {
+        let key=(a.handles.get(conversation) ?? "").split(":")
+        if key.len()!=2 || key[0]!="thread" || !valid_handle(key[1]) {return "null"}
+        query.push("&ConversationID=${query_piece(key[1])}")
+    }
+    let source=filter_fold(provider_string(args,"sender"))
+    let target=filter_fold(provider_string(args,"recipient"))
+    let subject=provider_string(args,"subject")
+    let mode=provider_string(args,"attachments")
+    if !thread {
+        if !owner_fields(args,["folder","limit","page","conversation_id","sender","recipient","subject","attachments"]) ||
+           (source!="" && !address_allowed(source)) || (target!="" && !address_allowed(target)) ||
+           std.text.char_count(subject)>400 || (mode!="any" && mode!="with" && mode!="without") {return "null"}
+        if source!="" {query.push("&From=${query_piece(source)}")}
+        if target!="" {query.push("&To=${query_piece(target)}")}
+        if subject!="" {query.push("&Subject=${query_piece(subject)}")}
+        if mode=="with" {query.push("&Attachments=1")}
+    } else if !owner_fields(args,["folder","limit","page","conversation_id"]) {return "null"}
+    let .Some((rows,n))=header_rows(mut a,folder,page,limit,query) else {return "null"}
+    if thread {
+        let .Some((sent,m))=header_rows(mut a,"Sent",page,limit,query) else {return "null"}
+        return wf_thread(WorkflowThread {folder:move folder,page:page,limit:limit,conversation_id:move conversation,rows:move rows,raw_count:n,sent:move sent,sent_count:m})
+    }
+    wf_search(WorkflowPage {folder:move folder,page:page,limit:limit,conversation_id:move conversation,rows:move rows,raw_count:n,
+        sender:move source,recipient:move target,subject:move subject,attachments:move mode})
+}
+
+test "header filters escape duplicate parameters and reject control bytes" {
+    let term=query_piece("Board & Ops=1#2")
+    assert canonical_search(term) && !term.contains("&")
+    assert !canonical_search("%0A") && !canonical_search("%00")
+    assert !canonical_search("a&Page=1")
+}

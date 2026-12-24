@@ -49,6 +49,12 @@ uint64_t vm_proton_https(const uint8_t *uid, size_t uid_len,
         if (!EQ(token,token_len,"fixture-access") && !EQ(token,token_len,"fixture-rotated")) return 0;
         if (meta[0]) {
             const char *flag="VM_FILTER_CAPTURE";
+            if (contains(route,len,"/core/v4/labels") && (meta[0]==1 || meta[0]==2)) {
+                file=meta[0]==1?"label_create":"label_update"; flag="VM_LABEL_CAPTURE";
+            } else if (create && meta[0]==1) {file="contact_bulk"; flag="VM_CONTACT_CAPTURE";}
+            else if (contains(route,len,"/contacts/v4/contacts/emails/") && meta[0]==2) {
+                file=contains(route,len,"unlabel")?"contact_unlabel":"contact_label"; flag="VM_CONTACT_CAPTURE";
+            } else if (EQ(route,len,"/mail/v4/messages/delete") && meta[0]==2) {file="cleanup";flag="VM_CLEANUP_CAPTURE";} else
             if (EQ(route,len,"/mail/v4/messages/label") && meta[0]==2) file="filter_backfill"; else
             if (contains(route,len,"/events/sync") && meta[0]==2) {
                 file="event_sync"; flag="VM_EVENT_CAPTURE";
@@ -75,6 +81,8 @@ uint64_t vm_proton_https(const uint8_t *uid, size_t uid_len,
         else if (EQ(route,len,"/mail/v4/filters")) file="filters";
         else if (EQ(route,len,"/auth/v4/2fa")) file = "totp";
         else if (EQ(route,len,"/core/v4/users")) file = "users";
+        else if (EQ(route,len,"/core/v4/labels?Type=2")) file="groups";
+        else if (contains(route,len,"/contacts/v4/contacts/export?")) file="contact_export";
         else if (EQ(route,len,"/core/v4/labels?Type=1")) file = "labels";
         else if (EQ(route,len,"/core/v4/labels?Type=3")) file = "folders";
         else if (EQ(route,len,"/mail/v4/messages/count")) file = "counts";
@@ -95,7 +103,16 @@ uint64_t vm_proton_https(const uint8_t *uid, size_t uid_len,
         else if (EQ(route,len,"/core/v4/addresses")) file = "addresses";
         else if (EQ(route,len,"/core/v4/keys/salts")) file = "salts";
         else if (EQ(route,len,"/calendar/v1")) file = "calendars";
-        else if (contains(route,len,"/mail/v4/messages?")) file = "messages";
+        else if (contains(route,len,"/mail/v4/messages?")) {
+            file="messages";
+            if (getenv("VM_MAIL_PAGES")) {
+                if (contains(route,len,"LabelID=7&")) file="sent";
+                char path[4096];
+                struct stat st;
+                int n=snprintf(path,sizeof path,"%s/cleanup.request",dir);
+                if(n>0 && (size_t)n<sizeof path && !stat(path,&st)) file="post_cleanup";
+            }
+        }
         else if (create || modify) {
             if (EQ(route,len,"/contacts/v4/contacts/delete")) {
                 if (!contains(body,body_len,"\"IDs\":[")) return 0;
@@ -117,6 +134,7 @@ uint64_t vm_proton_https(const uint8_t *uid, size_t uid_len,
         }
         else if (contains(route,len,"/contacts/v4/contacts?")) file = "contacts";
         else if (contains(route,len,"/contacts/v4/contacts/emails?")) file = "emails";
+        else if (EQ(route,len,"/contacts/v4/contacts/c2")) file="contact2";
         else if (contains(route,len,"/contacts/v4/contacts/")) file = "contact";
         else if (contains(route,len,"/bootstrap")) file = "bootstrap";
         else if (contains(route,len,"/events?")) file = "events";

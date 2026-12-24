@@ -4,7 +4,7 @@ namespace proton
 // Only an already scoped page can be supplied by the owner. A Bcc address is
 // usable for matching but is never projected in the returned header.
 @derive(std.Json)
-priv struct WorkflowHeader {
+struct WorkflowHeader {
     folder: str,
     message_id: str,
     sender: str,
@@ -35,7 +35,7 @@ priv fn wf_in(values: Vec<str>, target: str) -> bool {
 }
 
 @derive(std.Json)
-priv struct WorkflowPage {
+struct WorkflowPage {
     folder: str,
     page: u64,
     limit: u64,
@@ -56,7 +56,7 @@ priv fn wf_matches(page: WorkflowPage, row: WorkflowHeader, source: str, target:
     page.attachments == "any" || ((row.attachments != 0) == (page.attachments == "with"))
 }
 
-priv fn wf_search(page: WorkflowPage) -> str {
+fn wf_search(page: WorkflowPage) -> str {
     if page.folder == "" || page.page > 10000 || page.limit < 1 || page.limit > 100 || page.raw_count > page.limit || page.rows.len() > page.raw_count { return "" }
     if page.sender != "" && !address_allowed(page.sender) { return "" }
     if page.recipient != "" && !address_allowed(page.recipient) { return "" }
@@ -86,7 +86,7 @@ fn workflows_call(op: str, args: std.json.DocNode) -> str {
 // Each count includes blocked rows, which never enter the two scoped vectors.
 // Sorting all matching rows together retains the first folder on equal dates.
 @derive(std.Json)
-priv struct WorkflowThread {
+struct WorkflowThread {
     folder: str,
     conversation_id: str,
     page: u64,
@@ -98,7 +98,7 @@ priv struct WorkflowThread {
 }
 priv struct ThreadEntry { age: u64, position: u64, header: str, sent: bool }
 
-priv fn wf_thread(t: WorkflowThread) -> str {
+fn wf_thread(t: WorkflowThread) -> str {
     if t.conversation_id == "" || t.folder == "" || t.folder == "Sent" || t.limit == 0 || t.limit > 100 || t.page > 10000 { return "" }
     if t.rows.len() > t.raw_count || t.sent.len() > t.sent_count || t.raw_count > t.limit || t.sent_count > t.limit { return "" }
     let entries: Vec<ThreadEntry> = []

@@ -44,6 +44,8 @@ priv fn http_query(kind: str, query: str) -> bool {
             "Page" => http_decimal(value, 10000),
             "PageSize" => (kind == "mail" && http_decimal(value,100) && !value.starts_with("0")) || value == "100" || (kind == "index" && value == "1000") || (kind == "contacts" && value == "500"),
             "LabelID" => kind == "mail" && valid_handle(value),
+            "From" | "To" | "Subject" | "ConversationID" => kind=="mail" && canonical_search(value),
+            "Attachments" => kind=="mail" && value=="1",
             "Sort" => kind == "mail" && value == "Time",
             "Desc" | "Unread" => kind == "mail" && value == "1",
             "Start" | "End" => kind == "events" && http_decimal(value, 253402300799),
@@ -61,6 +63,7 @@ priv fn http_query(kind: str, query: str) -> bool {
 fn http_read_route(route: str) -> bool {
     if route.is_empty() || route.len() > 2048 { return false }
     if route == "/mail/v4/filters" || outgoing_route(route) { return true }
+    if route == "/core/v4/labels?Type=2" {return true}
     if route == "/core/v4/labels?Type=1" || route == "/core/v4/labels?Type=3" { return true }
     let fields = route.split("?")
     if fields.len() > 2 { return false }
@@ -70,6 +73,10 @@ fn http_read_route(route: str) -> bool {
         return plain
     }
     if path == "/mail/v4/messages" { return !plain && http_query("mail", fields[1]) }
+    if path=="/contacts/v4/contacts/export" && !plain {
+        let query=fields[1].split("&")
+        return query.len()==2 && query[0].starts_with("Page=") && http_decimal(query[0][5..query[0].len()],10000) && query[1]=="PageSize=50"
+    }
     if path == "/contacts/v4/contacts/emails" { return !plain && http_query("index", fields[1]) }
     if path == "/contacts/v4/contacts" { return !plain && http_query("contacts", fields[1]) }
     let parts = path.split("/")
@@ -98,9 +105,15 @@ fn http_write(uid: str, access: str, method: str, route: str, body: str) -> Http
     let parts = route.split("/")
     if parts.len()<4 || parts[0]!="" { return HttpReply {} }
     let allowed = false
-    if method=="POST" && parts[1]=="mail" && parts[2]=="v4" && parts[3]=="messages" {
+    if route=="/core/v4/labels" || route=="/contacts/v4/contacts" {
+        allowed=method=="POST"
+    } else if route.starts_with("/core/v4/labels/") {
+        allowed=method=="PUT" && parts.len()==5 && custom_label_id(parts[4])
+    } else if route=="/contacts/v4/contacts/emails/label" || route=="/contacts/v4/contacts/emails/unlabel" {
+        allowed=method=="PUT"
+    } else if method=="POST" && parts[1]=="mail" && parts[2]=="v4" && parts[3]=="messages" {
         allowed = method=="POST" && (parts.len()==4 || (parts.len()==5 && valid_message_id(parts[4])))
-    } else if route=="/mail/v4/messages/label" && method=="PUT" {
+    } else if (route=="/mail/v4/messages/label" || route=="/mail/v4/messages/delete") && method=="PUT" {
         allowed = true
     } else if parts[1]=="calendar" && parts[2]=="v1" {
         allowed = method=="PUT" && parts.len()==6 && valid_handle(parts[3]) && parts[4]=="events" && parts[5]=="sync"

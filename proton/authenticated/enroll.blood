@@ -68,6 +68,8 @@ priv fn migrate_scope(profile:std.json.DocNode,legacy:std.json.DocNode,uid:u64) 
     let selected=prior_list(profile,"grants",mail) ?? {return .None}
     let selected_senders=prior_list(profile,"senders",senders) ?? {return .None}
     let selected_folders=prior_list(profile,"folders",folders) ?? {return .None}
+    let contact=prior_list(profile,"contact_grants",[]) ?? return .None
+    if !bounded_by(contact,grants) {return .None}
     let drive=prior_list(profile,"drive_grants",[]) ?? {return .None}
     if !bounded_by(selected,mail) || !bounded_by(selected_senders,senders) || !bounded_by(selected_folders,folders) ||
        !bounded_by(drive,grants) || drive.contains("acl") {return .None}
@@ -119,7 +121,8 @@ fn enrollment_files(raw:str,old:str,uid:u64,nonce:str) -> Option<OwnerFiles> {
        ((a.worker_contacts || a.contact_write || a.contact_delete) && !a.contact_access) {return .None}
     let services:Vec<str>=[]
     let grants=a.grants.clone()
-    if a.worker_contacts {services.push("contacts")}
+    if a.worker_contacts {services.push("contacts")
+        for grant in a.contact_grants {grants.push(grant.clone())}}
     if a.worker_calendar {services.push("calendar")}
     if a.worker_event_create {grants.push("event_create")}
     if a.worker_event_edit {grants.push("event_edit")}
