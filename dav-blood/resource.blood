@@ -13,6 +13,22 @@ fn resource(body: str, card: bool) -> Option<Metadata> {
 }
 
 fn configured_resource(body: str, card: bool, own_event: bool) -> Option<Metadata> {
+    if card || !body.contains("RECURRENCE-ID") { return one_resource(body,card,own_event) }
+    let pieces=split_calendar(body) ?? return .None
+    if pieces.len()<2 {return .None}
+    let result=one_resource(pieces[0],false,own_event) ?? return .None
+    for i in 1..pieces.len() {
+        let child=detached(pieces[i],result.uid) ?? return .None
+        if !own_event && child.card.contains("\nORGANIZER:") {return .None}
+        for c in child.card.chars() {
+            if (c<32 && c!=9 && c!=10) || c==65534 || c==65535 {return .None}
+        }
+        if !add_override(mut result.window,child) {return .None}
+    }
+    .Some(move result)
+}
+
+priv fn one_resource(body:str,card:bool,own_event:bool) -> Option<Metadata> {
     if body.is_empty() || body.len() > 65536 { return .None }
     for c in body.chars() {
         if (c < 32 && c != 9 && c != 10 && c != 13) || c == 65534 || c == 65535 { return .None }

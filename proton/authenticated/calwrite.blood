@@ -10,9 +10,14 @@ struct CalParts {
     sequence: u64,
     rule: str,
     excluded: Vec<i64>,
+    window:Window,
 }
 
 priv fn cal_parts(text: str, uid: str, address: str, previous: bool, sequence: u64) -> Option<CalParts> {
+    cal_component(text,uid,address,previous,sequence,"")
+}
+
+fn cal_component(text:str,uid:str,address:str,previous:bool,sequence:u64,at:str) -> Option<CalParts> {
     if text.len()>65536 || uid.is_empty() || uid.len()>512 || !address_allowed(address) { return .None }
     let flat = text.replace("\r\n","\n").replace("\n ","").replace("\n\t","")
     if flat.contains("\r") || flat.contains("\x00") { return .None }
@@ -42,7 +47,7 @@ priv fn cal_parts(text: str, uid: str, address: str, previous: bool, sequence: u
         if !seen.insert(pair[0].clone()) { return .None }
         match pair[0] {
             "UID" | "DTSTAMP" | "DTSTART" | "DTEND" | "SEQUENCE" | "ORGANIZER" |
-            "SUMMARY" | "DESCRIPTION" | "LOCATION" | "RRULE" => fields.insert(pair[0].clone(),pair[1].clone()),
+            "SUMMARY" | "DESCRIPTION" | "LOCATION" | "RRULE" | "RECURRENCE-ID" => fields.insert(pair[0].clone(),pair[1].clone()),
             _ => { return .None },
         }
     }
@@ -58,6 +63,10 @@ priv fn cal_parts(text: str, uid: str, address: str, previous: bool, sequence: u
     let rule = fields.get("RRULE") ?? ""
     let series = Window { start:start.clone(), end:end.clone() }
     let recurrence_lines = ""
+    if seen.contains("RECURRENCE-ID") {
+        if !utc_stamp(at) || (fields.get("RECURRENCE-ID") ?? "")!=at || seen.contains("RRULE") {return .None}
+        recurrence_lines.push("RECURRENCE-ID:$at\r\n")
+    } else if at!="" {return .None}
     if seen.contains("RRULE") {
         if !recurrence(mut series,rule,false) { return .None }
         recurrence_lines.push(sdk_fold("RRULE:$rule"))
@@ -88,7 +97,7 @@ priv fn cal_parts(text: str, uid: str, address: str, previous: bool, sequence: u
         if seen.contains(key) { let v = fields.get(key) ?? ""; details.push(sdk_fold("$key:$v")); details.push("\r\n") }
     }
     details.push(finish)
-    .Some(CalParts { timing: move timing, details: move details, sequence: count, rule:move rule, excluded:series.except.clone() })
+    .Some(CalParts { timing: move timing, details: move details, sequence: count, rule:move rule, excluded:series.except.clone(), window:move series })
 }
 
 priv fn cal_keys(a: Account, bootstrap: std.json.DocNode) -> Option<(str,str)> needs { Vault } {
@@ -138,10 +147,10 @@ priv fn cal_keys(a: Account, bootstrap: std.json.DocNode) -> Option<(str,str)> n
     .Some((move member,move auth))
 }
 
-priv fn solo_event(event: std.json.DocNode, cal: str, id: str) -> bool {
+fn solo_event(event: std.json.DocNode, cal: str, id: str, child:bool) -> bool {
     if provider_string(event,"ID")!=id || provider_string(event,"CalendarID")!=cal ||
        unsigned_arg(event,"IsOrganizer",0)!=1 || provider_string(event,"SharedKeyPacket")=="" { return false }
-    if event.get("RecurrenceID") is .Some(value) && !value.is_null() { return false }
+    if !child && event.get("RecurrenceID") is .Some(value) && !value.is_null() { return false }
     for key in ["AttendeesEvents","Attendees","Notifications","MoreAttendees","AttendeesInfo","ParentID"] {
         if event.get(key) is .Some(v) && !v.is_null() && v.encode()!="[]" && v.encode()!="{}" &&
             v.encode()!="0" && v.encode()!="false" && v.encode()!="\"\"" { return false }
@@ -151,7 +160,7 @@ priv fn solo_event(event: std.json.DocNode, cal: str, id: str) -> bool {
 
 // Mirror metadata must agree with the signed master. Never change an
 // occurrence override or silently discard cancellations stored separately.
-priv fn series_matches(event: std.json.DocNode, old: CalParts) -> bool {
+fn series_matches(event: std.json.DocNode, old: CalParts) -> bool {
     if event.get("RRule") is .Some(v) && !v.is_null() {
         let rule = v.as_str() ?? return false
         if rule!=old.rule && rule!="RRULE:${old.rule}" { return false }
@@ -168,23 +177,33 @@ priv fn series_matches(event: std.json.DocNode, old: CalParts) -> bool {
     true
 }
 
-priv fn cal_accepted(reply: HttpReply, id: str) -> bool {
+priv fn cal_accepted(reply: HttpReply, ids:Vec<str>) -> bool {
     if reply.status<200 || reply.status>=300 { return false }
     let doc = obj(reply.body)
     if doc.is_empty() { return false }
     let code = unsigned_arg(doc.root(),"Code",0)
     if code!=1000 && code!=1001 { return false }
     let .Some(rows) = doc.root().get("Responses") else { return false }
-    if !rows.is_array() || rows.len()!=1 { return false }
-    let .Some(row) = rows.at(0) else { return false }
-    if row.get("ID").is_some() && id!="" && provider_string(row,"ID")!=id { return false }
-    let .Some(result) = row.get("Response") else { return false }
-    if unsigned_arg(result,"Code",0)!=1000 || result.get("Error").is_some() { return false }
+    if !rows.is_array() || rows.len()!=ids.len() {return false}
+    let seen=Set.new<str>()
+    for i in 0..ids.len() {
+        let row=rows.at(i) ?? return false
+        let actual=accepted_id(row,ids[i]) ?? return false
+        if !seen.insert(actual.clone()) {return false}
+    }
+    true
+}
+
+priv fn accepted_id(row:std.json.DocNode,id:str) -> Option<str> {
+    if row.get("ID").is_some() && id!="" && provider_string(row,"ID")!=id { return .None }
+    let .Some(result) = row.get("Response") else { return .None }
+    if unsigned_arg(result,"Code",0)!=1000 || result.get("Error").is_some() { return .None }
     if result.get("Event") is .Some(event) {
         let actual = provider_string(event,"ID")
-        return valid_handle(actual) && (id=="" || id==actual)
+        if !valid_handle(actual) || (id!="" && id!=actual) {return .None}
+        return .Some(actual.clone())
     }
-    id!=""
+    if id=="" {.None} else {.Some(id.clone())}
 }
 
 fn calwrite(mut a: Account, args: std.json.DocNode) -> str needs { Vault, ProtonCurl, std.sys.Random } {
@@ -220,6 +239,10 @@ priv fn calendar_commit(mut a: Account, args: std.json.DocNode, worker: bool) ->
     let sequence = 0u64
     let prior = ""
     let recurring = false
+    let snapshot=SeriesSnapshot {content:""}
+    let original=""
+    let master=Window {}
+    let entries:Vec<str> = []
     if !create {
         let parts = (a.handles.get(path) ?? "").split(":")
         if parts.len()!=2 || parts[0]!="event" || !valid_handle(parts[1]) { return CAL_STALE }
@@ -228,9 +251,12 @@ priv fn calendar_commit(mut a: Account, args: std.json.DocNode, worker: bool) ->
         let record = obj(raw)
         if record.is_empty() { return CAL_LOST }
         let .Some(event) = record.root().get("Event") else { return CAL_LOST }
-        if !solo_event(event,cal,id) { return CAL_INVALID }
+        if !solo_event(event,cal,id,false) { return CAL_INVALID }
         let body = opened_resource(mut a,raw,id,true)
-        if body=="" || fixture_digest(body)!=expected { return CAL_STALE }
+        if body=="" {return CAL_STALE}
+        original=body.clone()
+        snapshot=read_series(mut a,path,body) ?? return CAL_STALE
+        if fixture_digest(snapshot.content)!=expected {return CAL_STALE}
         let .Some(old) = cal_parts(body,uid,a.address,true,0) else { return CAL_INVALID }
         if !series_matches(event,old) { return CAL_INVALID }
         recurring = old.rule!=""
@@ -249,7 +275,10 @@ priv fn calendar_commit(mut a: Account, args: std.json.DocNode, worker: bool) ->
     }
     let fields = ""
     if !deleting {
-        let .Some(parts) = cal_parts(content,uid,a.address,false,sequence) else { return CAL_INVALID }
+        entries=split_calendar(content) ?? return CAL_INVALID
+        if entries.is_empty() {return CAL_INVALID}
+        let .Some(parts) = cal_parts(entries[0],uid,a.address,false,sequence) else { return CAL_INVALID }
+        master=parts.window.clone()
         if recurring && parts.rule=="" { return CAL_INVALID }
         fields = ",\"Clear\":${quoted(parts.timing)},\"Private\":${quoted(parts.details)}"
     }
@@ -268,11 +297,19 @@ priv fn calendar_commit(mut a: Account, args: std.json.DocNode, worker: bool) ->
             "{\"ID\":${quoted(id)},\"Event\":{$props,\"Permissions\":1,\"Color\":$color}}"
         }
     }
-    if !create && fixture_digest(fetch(mut a,"/calendar/v1/$cal/events/$id"))!=prior { return CAL_STALE }
+    let batch=CalendarBatch {}
+    batch.ids.push(id.clone())
+    batch.changes.push(change.clone())
+    if !stage_overrides(mut batch,a,auth,uid,master,entries,snapshot,remove,sequence) {return CAL_INVALID}
+    if !create {
+        if fixture_digest(fetch(mut a,"/calendar/v1/$cal/events/$id"))!=prior {return CAL_STALE}
+        let refreshed=read_series(mut a,path,original) ?? return CAL_STALE
+        if refreshed.digest!=snapshot.digest || refreshed.content!=snapshot.content {return CAL_STALE}
+    }
     if a.failed || fixture_digest(a.access)!=generation { return CAL_LOST }
-    let body = "{\"MemberID\":${quoted(member)},\"Events\":[$change]}"
+    let body = "{\"MemberID\":${quoted(member)},\"Events\":[${std.text.join(batch.changes,",")}]}"
     let reply = http_write(a.uid,a.access,"PUT","/calendar/v1/$cal/events/sync",body)
-    if !cal_accepted(reply,id) { return CAL_LOST }
+    if !cal_accepted(reply,batch.ids) { return CAL_LOST }
     if !worker { return r#"{"accepted":true}"# }
     if deleting { return r#"{"deleted":true}"# }
     if !create { return "{\"path\":${quoted(path)}}" }
@@ -283,6 +320,10 @@ priv fn calendar_commit(mut a: Account, args: std.json.DocNode, worker: bool) ->
     let .Some(event) = res.get("Event") else { return CAL_LOST }
     let handle = issue_handle(mut a,"event",provider_string(event,"ID"))
     if handle=="" { return CAL_LOST }
+    if master.months>0 || master.step>0 {
+        let first=owner_epoch(master.start) ?? return CAL_LOST
+        a.handles.insert("range:$handle","$first:${first+2678400}")
+    }
     "{\"path\":${quoted(handle)}}"
 }
 
@@ -348,12 +389,12 @@ fn calendar_mcp_op(args: std.json.DocNode, worker: bool) -> bool {
     action=="create_event" || action=="update_event" || action=="save_event" || action=="delete_event" || (worker && action=="read_event")
 }
 
-priv fn submitted_uid(ics: str) -> str {
+fn submitted_uid(ics: str) -> str {
     let flat = ics.replace("\r\n","\n").replace("\n ","").replace("\n\t","")
     let uid = ""
     for line in flat.split("\n") {
         if line.starts_with("UID:") {
-            if uid!="" { return "" }
+            if uid!="" && uid!=line[4..line.len()] { return "" }
             uid = line[4..line.len()].clone()
         }
     }

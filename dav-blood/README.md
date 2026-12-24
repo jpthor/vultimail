@@ -139,7 +139,7 @@ A provider-side change between the final comparison and submission is
 still possible. The gateway never retries a failed write. Read the current
 record after a successful or ambiguous submission.
 
-Use a single timed VEVENT inside VCALENDAR with VERSION 2.0, UID, DTSTAMP,
+Use a timed master VEVENT inside VCALENDAR with VERSION 2.0, UID, DTSTAMP,
 DTSTART, DTEND and SUMMARY. Use UTC values. A single event must fit
 inside the configured window. A series must have an occurrence overlapping
 the window. Read the whole series before editing or deleting its master.
@@ -149,7 +149,7 @@ signed clear section carries the timing and organizer. The signed encrypted
 section carries the title, location and description. Edits retain the
 original shared key packet. Only events matching this canonical signed
 layout are editable. Unsupported inputs include attendees, invitations,
-alarms, individual occurrence overrides, all-day writes, alternate time
+alarms, all-day writes, alternate time
 zones and additional VEVENT properties.
 
 Use RRULE for a series master, for example `FREQ=WEEKLY;BYDAY=MO,TH;COUNT=8`
@@ -159,11 +159,32 @@ unsigned exclusions and replacements that remove the rule. Replacing the
 master changes the entire series, including future occurrences. Deleting
 it removes the entire series.
 
-The MCP worker uses separate owner permissions. Pinned `read_event` and
+To move or edit one occurrence, follow the master with a VEVENT that
+has the same UID, the original UTC start in `RECURRENCE-ID`, and its
+own DTSTAMP, DTSTART, DTEND and SUMMARY. Omit the rule on the child.
+A maximum of 16 detached instances can accompany a master. The owner
+rejects an invalid or excluded original start, duplicate IDs, other UIDs
+and `RANGE=THISANDFUTURE`. REPORT matches the replacement interval and
+suppresses the original slot. To restore the original instance, remove
+the child from the submitted resource. Removing a child also requires
+the deletion permission on both device and owner.
+
+The remote listing must include the master and detached records with
+their RecurrenceID in the selected window. Each child is separately
+signed and encrypted. The owner rechecks the master and visible children
+before one batched sync. There is no provider transaction guarantee.
+If any entry fails, inspect the current series before deciding how to
+recover. Edits and ETags cover the displayed window. Avoid editing a
+series with overrides outside that window or moving an instance beyond it.
+
+The MCP worker uses separate owner permissions.
+Pinned `read_event` and
 `save_event` require `worker_calendar` and `worker_event_edit`. Creation
 also requires `worker_event_create`. Pinned `create_event` accepts UTC
 bounds and an optional `rrule` with `worker_calendar` and `worker_event_create`.
-Pinned `update_event` accepts series text edits using `worker_event_edit`.
+Pinned `update_event` accepts series text edits using `worker_event_edit`
+when no overrides are present. For overrides use `save_event` with the
+reviewed master and all visible child components.
 For changes to a series schedule, submit the complete reviewed master via
 `save_event`. Pinned `delete_event` requires
 `worker_event_delete` in addition to the edit permissions. Use the
@@ -247,14 +268,15 @@ The server handles requests serially with five-second HTTP read and write deadli
 128 resources across both collections and 1 MiB per collection. The
 parser accepts a subset of HTTP, XML, vCard and iCalendar. It rejects
 chunked requests, DTDs, XML entities, scheduling and nested calendar
-components. Calendar resources support a single UTC or all-day event.
+components. Calendar resources support a UTC master with detached UTC
+overrides or a single all-day event.
 Daily, weekly, monthly and yearly rules support INTERVAL, COUNT or
 inclusive UNTIL, and up to 128 matching-type EXDATE values. Weekly BYDAY
 uses a Monday week start and must include DTSTART. Monthly and yearly
 rules follow the day of DTSTART, skipping months without that date.
 Time-range queries test occurrences and return the original series.
 For series that begin before the configured window the remote listing
-must include RRule. Overrides, other BY filters, non-default week starts, RDATE
+must include RRule. Range overrides, other BY filters, non-default week starts, RDATE
 and local time zones remain unsupported. REPORT
 supports explicit property lists, unfiltered address book queries,
 calendar queries for the full calendar or VEVENT with an optional UTC

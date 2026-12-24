@@ -125,6 +125,15 @@ fn submit_event(conn: Connection, cfg: Config, snapshot: Store, req: Request,
         if (!creating && uid != event.uid) || req.path != "/vulti/default/${digest(event.uid)}.ics" ||
            event.window.all_day || event.window.end == "" ||
            !event_visible(event.window,cfg.start,cfg.end) { return error_reply("409 Conflict") }
+        if !creating && !req.deletable {
+            for old in snapshot.items[index].window.replacements {
+                let found=false
+                for fresh in event.window.replacements {
+                    if old.at==fresh.at {found=true; break}
+                }
+                if !found {return error_reply("403 Forbidden")}
+            }
+        }
         uid = event.uid.clone()
         let total = body.len()
         let count = 1u64

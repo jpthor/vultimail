@@ -1,0 +1,163 @@
+namespace proton
+
+struct Occurrence {
+    id:str,
+    original:str,
+    raw:str,
+    card:str,
+}
+struct SeriesSnapshot {
+    content:str,
+    children:Vec<Occurrence> = [],
+    digest:str = "",
+}
+
+// Re-query the same bounded calendar window on both sides of a write.
+// Never infer a parent from its title, arrival order or nearest start time.
+priv fn detached_ids(mut a:Account,lo:u64,hi:u64) -> Option<Vec<str>> needs {Vault,ProtonCurl,std.sys.Random} {
+    if hi<=lo || hi-lo>2678400 {return .None}
+    let cal=a.calendar.clone()
+    let ids:Vec<str> = []
+    for t in 0u64..4 {
+        for page in 0u64..50 {
+            let raw=obj(fetch(mut a,"/calendar/v1/$cal/events?Start=$lo&End=$hi&Timezone=UTC&PageSize=100&Type=$t&Page=$page"))
+            if raw.is_empty() { return .None }
+            let rows=raw.root().get("Events") ?? return .None
+            if !rows.is_array() || rows.len()>100 {return .None}
+            let it=rows.elems()
+            while it.next(rows) is .Some(row) {
+                let value=row.get("RecurrenceID") ?? continue
+                if value.is_null() {continue}
+                let id=provider_string(row,"ID")
+                if !valid_handle(id) || value.as_u64().is_none() ||
+                   (row.get("CalendarID").is_some() && provider_string(row,"CalendarID")!=cal) {return .None}
+                if !ids.contains(id) {ids.push(id.clone())}
+                if ids.len()>128 {return .None}
+            }
+            if !provider_bool(raw.root(),"More") && unsigned_arg(raw.root(),"More",0)==0 {break}
+            if rows.len()==0 || page==49 {return .None}
+        }
+    }
+    ids.sort()
+    .Some(move ids)
+}
+
+fn read_series(mut a:Account, path:str, body:str) -> Option<SeriesSnapshot> needs {Vault,ProtonCurl,std.sys.Random} {
+    let current=SeriesSnapshot {content:body.clone()}
+    if !body.contains("\r\nRRULE:") {return .Some(move current)}
+    let bounds=(a.handles.get("range:$path") ?? "").split(":")
+    if bounds.len()!=2 {return .Some(move current)}
+    let lo=std.num.parse_u64(bounds[0]) ?? return .None
+    let hi=std.num.parse_u64(bounds[1]) ?? return .None
+    let uid=submitted_uid(body)
+    let cal=a.calendar.clone()
+    let ids=detached_ids(mut a,lo,hi) ?? return .None
+    let seen=Set.new<str>()
+    let hashes=""
+    let size=0u64
+    let finish="END:VCALENDAR\r\n"
+    if !body.ends_with(finish) {return .None}
+    let aggregate=body[0..body.len()-finish.len()].clone()
+    for id in ids {
+        let raw=fetch(mut a,"/calendar/v1/$cal/events/$id")
+        let doc=obj(raw)
+        if doc.is_empty() {return .None}
+        let record=doc.root().get("Event") ?? return .None
+        let card=opened_resource(mut a,raw,id,true)
+        let candidate=submitted_uid(card)
+        if candidate=="" {return .None}
+        if candidate!=uid {continue}
+        let part=detached(card.replace("\r\n","\n").replace("\n ","").replace("\n\t",""),uid) ?? return .None
+        let at=seconds(part.at) ?? return .None
+        let value=record.get("RecurrenceID") ?? return .None
+        if value.as_i64()!=.Some(at) || !seen.insert(part.at.clone()) || !card.ends_with(finish) ||
+            current.children.len()>=16 {return .None}
+        let prefix="BEGIN:VCALENDAR\r\nVERSION:2.0\r\n"
+        if !card.starts_with(prefix) {return .None}
+        aggregate.push(card[prefix.len()..card.len()-finish.len()])
+        size+=raw.len()
+        if aggregate.len()+finish.len()>65536 || size>1048576 {return .None}
+        hashes.push(fixture_digest(raw))
+        current.children.push(Occurrence {id:id.clone(),original:part.at.clone(),raw:move raw,card:move card})
+    }
+    aggregate.push(finish)
+    current.content=move aggregate
+    current.digest=move hashes
+    .Some(move current)
+}
+
+struct CalendarBatch {
+    changes:Vec<str> = [],
+    ids:Vec<str> = [],
+}
+
+fn stage_overrides(mut batch:CalendarBatch, a:Account, auth:str, uid:str, master:Window, incoming:Vec<str>,
+                   prior:SeriesSnapshot, remove:bool, sequence:u64) -> bool needs {Vault} {
+    if incoming.len()<=1 && prior.children.is_empty() {return true}
+    let series=master.clone()
+    let updates=Map.new<str,str>()
+    let order:Vec<str> = []
+    if incoming.len()>1 {
+        for i in 1..incoming.len() {
+            let item=detached(incoming[i],uid) ?? return false
+            if !add_override(mut series,item) {return false}
+            order.push(item.at.clone())
+            updates.insert(item.at.clone(),item.card.clone())
+        }
+    }
+    for old in prior.children {
+        if !order.contains(old.original) {order.push(old.original.clone())}
+    }
+    for at in order {
+        let id=""
+        let previous=""
+        let color="null"
+        let next=sequence
+        for old in prior.children {
+            if old.original!=at {continue}
+            let doc=obj(old.raw)
+            if doc.is_empty() {return false}
+            let event=doc.root().get("Event") ?? return false
+            id=old.id.clone()
+            if !solo_event(event,a.calendar,id,true) {return false}
+            let parts=cal_component(old.card,uid,a.address,true,0,at) ?? return false
+            if !series_matches(event,parts) {return false}
+            let cards=event.get("SharedEvents") ?? return false
+            if !cards.is_array() || cards.len()!=2 {return false}
+            let first=cards.at(0) ?? return false
+            if provider_string(first,"Data")!=parts.timing {return false}
+            if parts.sequence>=next {next=parts.sequence+1}
+            if event.get("Color") is .Some(c) && !c.is_null() {
+                if !c.is_str() || c.encode().len()>80 {return false}
+                color=c.encode()
+            }
+            let packet=provider_string(event,"SharedKeyPacket")
+            previous=",\"Previous\":${cards.encode()},\"Packet\":${quoted(packet)}"
+        }
+        let deleting=updates.lookup(at).is_none()
+        let fields=""
+        if deleting {
+            if !remove || id=="" {return false}
+        } else {
+            let card=updates.get(at) ?? return false
+            let parts=cal_component(card,uid,a.address,false,next,at) ?? return false
+            fields=",\"Clear\":${quoted(parts.timing)},\"Private\":${quoted(parts.details)}"
+        }
+        let request="{$auth,\"Delete\":$deleting$previous$fields}"
+        let sealed=vault_call("{\"op\":\"calwrite\",\"Data\":${quoted(request)}}",1048576)
+        if deleting {
+            if sealed!="verified" {return false}
+            batch.changes.push("{\"ID\":${quoted(id)},\"DeletionReason\":0}")
+        } else {
+            if !sealed.starts_with("{") || !sealed.ends_with("}") {return false}
+            let props=sealed[1..sealed.len()-1]
+            if id=="" {
+                batch.changes.push("{\"Overwrite\":0,\"Event\":{$props,\"Permissions\":3,\"IsOrganizer\":1,\"Color\":null,\"Notifications\":null}}")
+            } else {
+                batch.changes.push("{\"ID\":${quoted(id)},\"Event\":{$props,\"Permissions\":1,\"Color\":$color}}")
+            }
+        }
+        batch.ids.push(id.clone())
+    }
+    true
+}

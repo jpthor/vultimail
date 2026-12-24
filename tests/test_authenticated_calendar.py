@@ -315,3 +315,85 @@ class CalendarWrites(unittest.TestCase):
         saved = self.mcp("read_event", path=handle, **ident)["structuredContent"]
         self.assertIn("SUMMARY:Updated", saved["content"])
         self.assertIn("RRULE:FREQ=MONTHLY;COUNT=6", saved["content"])
+
+    def test_detached_occurrence_guards_and_roundtrip(self):
+        self.start()
+        master = EVENT.replace(b"SUMMARY:", b"RRULE:FREQ=DAILY;COUNT=2\r\nSUMMARY:")
+        child = (
+            b"BEGIN:VEVENT\r\nUID:e1\r\nRECURRENCE-ID:20261224T100000Z\r\n"
+            b"DTSTAMP:20261224T090000Z\r\nDTSTART:20261224T130000Z\r\n"
+            b"DTEND:20261224T140000Z\r\nSUMMARY:New time\r\nEND:VEVENT\r\n"
+        )
+
+        def series(part):
+            return master.replace(b"END:VCALENDAR", part + b"END:VCALENDAR")
+
+        for invalid in (
+            child + child,
+            child.replace(b"UID:e1", b"UID:e2"),
+            child.replace(b"RECURRENCE-ID:", b"RECURRENCE-ID;RANGE=THISANDFUTURE:"),
+            child.replace(b"20261224T100000Z", b"20261224T100001Z"),
+            child.replace(b"SUMMARY:", b"RRULE:FREQ=DAILY\r\nSUMMARY:"),
+            child.replace(b"SUMMARY:", b"ATTENDEE:mailto:t@example.invalid\r\nSUMMARY:"),
+        ):
+            self.assertEqual(self.create(series(invalid)), 400)
+            self.assertFalse(self.capture.exists())
+
+        self.save(
+            "event_sync",
+            {
+                "Code": 1001,
+                "Responses": [
+                    {"Response": {"Code": 1000, "Event": {"ID": eid}}}
+                    for eid in ("e1", "detached-one")
+                ],
+            },
+        )
+        self.assertEqual(self.create(series(child)), 201)
+        first, second = json.loads(self.capture.read_bytes())["Events"]
+        self.capture.unlink()
+        self.assertNotIn("New time", json.dumps(second))
+        self.publish(first)
+        event = second["Event"]
+        signed = event["SharedEventContent"]
+        self.assertIn("RECURRENCE-ID:20261224T100000Z", signed[0]["Data"])
+        detached = {
+            "ID": "detached-one",
+            "CalendarID": "fixture-calendar",
+            "IsOrganizer": 1,
+            "SharedEvents": signed,
+            "SharedKeyPacket": event["SharedKeyPacket"],
+            "RecurrenceID": 1798106400,
+        }
+        self.save("detached_one", {"Code": 1000, "Event": detached})
+        self.save(
+            "events",
+            {
+                "Code": 1000,
+                "Events": [
+                    {"ID": "detached-one", "RecurrenceID": 1798106400},
+                    {"ID": "e1", "StartTime": 1798106400, "EndTime": 1798110000},
+                ],
+                "More": 0,
+            },
+        )
+        status, headers, value = self.request(dav.EVENT)
+        self.assertEqual(status, 200)
+        self.assertEqual(value.count(b"BEGIN:VEVENT"), 2)
+        self.assertIn(b"SUMMARY:New time", value)
+        guard = {"If-Match": headers["ETag"]}
+        latest = value.replace(b"New time", b"New title")
+        self.assertEqual(self.request(dav.EVENT, "PUT", latest, **guard)[0], 204)
+        first, second = json.loads(self.capture.read_bytes())["Events"]
+        self.capture.unlink()
+        self.assertEqual(second["ID"], "detached-one")
+        detached["SharedEvents"] = second["Event"]["SharedEventContent"]
+        self.save("detached_one", {"Code": 1000, "Event": detached})
+        self.assertEqual(self.request(dav.EVENT, "PUT", latest, **guard)[0], 412)
+        self.assertFalse(self.capture.exists())
+        _, headers, value = self.request(dav.EVENT)
+        self.assertIn(b"SUMMARY:New title", value)
+        guard = {"If-Match": headers["ETag"]}
+        self.assertEqual(self.request(dav.EVENT, "PUT", master, **guard)[0], 204)
+        first, second = json.loads(self.capture.read_bytes())["Events"]
+        self.assertEqual(second, {"ID": "detached-one", "DeletionReason": 0})

@@ -45,6 +45,7 @@ fn typed_create(fields: std.json.DocNode, uid: str) -> Option<str> needs { std.s
 }
 
 fn typed_edit(fields: std.json.DocNode, previous: str) -> Option<str> needs { std.sys.Clock } {
+    if previous.contains("\r\nRECURRENCE-ID:") {return .None}
     if !owner_fields(fields,["event_id","snapshot","title","start","end","location","description"]) { return .None }
     let replacements = Map.new<str,str>()
     let it = fields.fields()

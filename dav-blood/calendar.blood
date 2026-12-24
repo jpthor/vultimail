@@ -30,9 +30,13 @@ struct Window {
     until: i64 = std.i64.MAX,
     all_day: bool = false,
     except: Vec<i64> = [],
+    replacements: Vec<Detached> = [],
 }
 
 fn overlaps(range: Window, event: Window) -> bool {
+    for child in event.replacements {
+        if (range.end=="" || child.start<range.end) && (range.start=="" || child.end>range.start) {return true}
+    }
     if event.step > 0 || event.months > 0 || event.all_day { return periodic(range,event) }
     if range.end != "" && event.start >= range.end { return false }
     if range.start == "" { return true }
@@ -201,4 +205,82 @@ test "weekly BYDAY and exclusion search agrees with individual weekdays" (seed: 
         }
     }
     assert series_between(event,first,first+1,at,at+1)==found
+}
+
+// A resource has one master followed by detached UTC instances. The
+// RECURRENCE-ID identifies the original start even after the instance moves.
+struct Detached {
+    at: str,
+    start: str,
+    end: str,
+    card: str,
+}
+
+fn split_calendar(text: str) -> Option<Vec<str>> {
+    if text.len()>65536 || text.contains("\x00") { return .None }
+    let flat = text.replace("\r\n","\n").replace("\n ","").replace("\n\t","")
+    if flat.contains("\r") { return .None }
+    let parts = flat.split("\nEND:VEVENT\nBEGIN:VEVENT\n")
+    if parts.len()>17 { return .None }
+    let out:Vec<str> = []
+    for i in 0..parts.len() {
+        let prefix = if i==0 { "" } else { "BEGIN:VCALENDAR\nVERSION:2.0\nBEGIN:VEVENT\n" }
+        let suffix = if i+1==parts.len() { "" } else { "\nEND:VEVENT\nEND:VCALENDAR\n" }
+        out.push("$prefix${parts[i]}$suffix")
+    }
+    .Some(move out)
+}
+
+fn detached(card: str, uid: str) -> Option<Detached> {
+    let at = ""
+    let start = ""
+    let end = ""
+    let identity = ""
+    let seen=Set.new<str>()
+    for line in card.split("\n") {
+        if line=="" {continue}
+        let pair=std.text.splitn(line,":",2)
+        if pair.len()!=2 || !seen.insert(line.clone()) {return .None}
+        let key=pair[0]
+        if key=="BEGIN" || key=="END" || key=="VERSION" {continue}
+        if !seen.insert(key.clone()) {return .None}
+        match key {
+            "UID"=> {identity=pair[1].clone()},
+            "RECURRENCE-ID"=> {at=pair[1].clone()},
+            "DTSTART"=> {start=pair[1].clone()},
+            "DTEND"=> {end=pair[1].clone()},
+            "SUMMARY" | "DTSTAMP" | "ORGANIZER" | "SEQUENCE" | "DESCRIPTION" | "LOCATION"=> {},
+            _=> {return .None},
+        }
+    }
+    if identity!=uid || !utc_stamp(at) || !utc_stamp(start) || !utc_stamp(end) || end<=start ||
+       !card.starts_with("BEGIN:VCALENDAR\nVERSION:2.0\nBEGIN:VEVENT\n") ||
+       !card.trim().ends_with("\nEND:VEVENT\nEND:VCALENDAR") {return .None}
+    .Some(Detached {at:move at,start:move start,end:move end,card:card.clone()})
+}
+
+fn add_override(mut master:Window, child:Detached) -> bool {
+    if master.all_day || (master.step==0 && master.months==0) || master.replacements.len()>=16 {return false}
+    let first=seconds(master.start) ?? return false
+    let at=seconds(child.at) ?? return false
+    if !series_between(master,first,first+1,at,at+1) {return false}
+    master.except.push(at)
+    master.replacements.push(child.clone())
+    true
+}
+
+@tag("generated")
+test "a moved instance replaces exactly one original interval" (seed:u64) {
+    let tape=std.tape.fresh(seed)
+    let n=tape.pick(8)+1
+    let day="2026120$n"
+    let master=Window { start:"20261201T100000Z", end:"20261201T103000Z" }
+    assert recurrence(mut master,"FREQ=DAILY;COUNT=8",false)
+    let old=Window { start:"${day}T100000Z", end:"${day}T103000Z" }
+    let moved=Window { start:"${day}T110000Z", end:"${day}T120000Z" }
+    let item=Detached {at:old.start.clone(),start:moved.start.clone(),end:moved.end.clone(),card:""}
+    assert overlaps(old,master) && !overlaps(moved,master)
+    assert add_override(mut master,item) && !add_override(mut master,item)
+    assert !overlaps(old,master) && overlaps(moved,master)
+    assert !overlaps(Window {start:moved.end.clone(),end:"${day}T120001Z"},master)
 }

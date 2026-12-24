@@ -120,6 +120,7 @@ uint64_t vm_proton_https(const uint8_t *uid, size_t uid_len,
         else if (contains(route,len,"/contacts/v4/contacts/")) file = "contact";
         else if (contains(route,len,"/bootstrap")) file = "bootstrap";
         else if (contains(route,len,"/events?")) file = "events";
+        else if (EQ(route,len,"/calendar/v1/fixture-calendar/events/detached-one")) file = "detached_one";
         else if (contains(route,len,"/events/")) file = "event";
     }
     if (!file) return 0;

@@ -86,6 +86,10 @@ priv fn calendar_page(mut a: Account, lo: i64, hi: i64, offset: u64, limit: u64)
                 let id = provider_string(row,"ID")
                 if !valid_handle(id) { return "null" }
                 if row.get("CalendarID").is_some() && provider_string(row,"CalendarID") != cal { return "null" }
+                if row.get("RecurrenceID") is .Some(at) && !at.is_null() {
+                    if at.as_u64().is_none() {return "null"}
+                    continue
+                }
                 let start = unsigned_arg(row,"StartTime",std.u64.MAX)
                 let end = unsigned_arg(row,"EndTime",std.u64.MAX)
                 if start == std.u64.MAX || end == std.u64.MAX || end < start { return "null" }
@@ -94,6 +98,7 @@ priv fn calendar_page(mut a: Account, lo: i64, hi: i64, offset: u64, limit: u64)
                 if out.len() >= limit { return "{\"items\":[${std.text.join(out,",")}],\"more\":true}" }
                 let token = issue_handle(mut a,"event",id)
                 if token.is_empty() { return "null" }
+                a.handles.insert("range:$token","$lo:$hi")
                 out.push("{\"event_id\":\"$token\",\"start_epoch\":$start,\"end_epoch\":$end}")
             }
             if !provider_bool(raw.root(),"More") && unsigned_arg(raw.root(),"More",0) == 0 { break }
@@ -114,6 +119,10 @@ fn read_resource(mut a: Account, args: std.json.DocNode, event: bool) -> str nee
     let raw = fetch(mut a,route)
     let content = opened_resource(mut a,raw,id,event)
     if content.is_empty() { return "null" }
+    if event {
+        let series=read_series(mut a,token,content) ?? return "null"
+        content=series.content.clone()
+    }
     "{\"path\":\"$token\",\"content\":${quoted(content)},\"etag\":\"${fixture_digest(content)}\"}"
 }
 
