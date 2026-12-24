@@ -5,11 +5,11 @@ export LC_ALL=C
 cd "${1:?extracted release root}"
 root=$(pwd -P)
 fail() { echo "Release check failed for $1" >&2; exit 1; }
-for path in install stage.sh vultimail-mcp libexec/vultimail-{blood,auth,dav-blood,aliases}; do
+for path in install stage.sh vultimail-mcp libexec/vultimail-{blood,auth,dav-blood,aliases,tools}; do
     [[ -x $path && -f $path ]] || fail "$path"
 done
 for path in README.md ENROLLMENT.md CONNECTOR.md mcp.example.json Caddyfile \
-    native/{README,COVERAGE,AUDIT}.md proton/{AUTHENTICATED,ENROLLMENT}.md \
+    native/{README,COVERAGE,AUDIT,UPGRADE,RECOVERY,IMPORT}.md proton/{AUTHENTICATED,ENROLLMENT}.md \
     proton/transport/{README,CALENDAR,DRIVE,FAMILY,OUTGOING}.md proton/aliases/README.md \
     dav-blood/README.md dav-blood/deploy/example.toml \
     systemd/user/vultimail-{auth.service,auth@.service,dav-blood.service,aliases.socket,aliases@.service} \

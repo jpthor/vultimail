@@ -350,8 +350,12 @@ func TestImportWorkerPreview(t *testing.T) {
 	const email = "fixture@example.invalid"
 	fp, token := strings.Repeat("A", 40), strings.Repeat("a", 64)
 	grants := []string{"contact_details", "contact_edit", "contact_create"}
-	write("config.json", obj{"backend": "protonlite", "protonlite": obj{"uid": os.Geteuid(), "token": token, "services": []string{"contacts"}, "grants": grants}})
-	write("policy.json", obj{"fingerprint": fp, "token": token, "user_id": "fixture-owner", "address": email, "mail": true, "blocked_senders": []string{}, "contacts": true, "worker_contacts": true, "contact_grants": grants})
+	write("config.json", obj{"backend": "protonlite", "protonlite": obj{"uid": os.Geteuid(), "token": token, "services": []string{"contacts", "calendar"}, "grants": append(grants, "event_edit")}})
+	write("policy.json", obj{"fingerprint": fp, "token": token, "user_id": "fixture-owner", "address": email, "mail": true, "blocked_senders": []string{}, "contacts": true, "worker_contacts": true, "contact_grants": grants, "worker_calendar": true, "calendar_id": "test-calendar"})
+	write("calendars.json", obj{"Code": 1000, "Calendars": []obj{{"ID": "test-calendar"}}})
+	event := obj{"ID": "e1", "StartTime": 1798106400, "EndTime": 1798110000, "SharedEvents": []obj{{"Type": 0, "Data": "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:demo\r\nDTSTART:20261224T100000Z\r\nDTEND:20261224T110000Z\r\nSUMMARY:Fixture meeting\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"}}}
+	write("events.json", obj{"Code": 1000, "Events": []obj{event}})
+	write("event.json", obj{"Code": 1000, "Event": event})
 	write("protonlite-session."+fp+".gpg", obj{"version": 1, "uid": "fixture-uid", "username": email, "access_token": "fixture-access", "refresh_token": "fixture-refresh", "salted_key_pass": ""})
 	write("users.json", obj{"Code": 1000, "User": obj{"ID": "fixture-owner"}})
 	write("addresses.json", obj{"Code": 1000, "Addresses": []obj{{"Email": email, "Status": 1, "ID": "fixture-address"}}})
@@ -387,5 +391,17 @@ func TestImportWorkerPreview(t *testing.T) {
 	out, err := proc.CombinedOutput()
 	if err != nil || !bytes.Contains(out, []byte("Already verified 0, remaining 1.")) || bytes.Contains(out, []byte(email)) {
 		t.Fatal("native preview failed", err)
+	}
+	for _, args := range [][]string{
+		{"keygen", d + "/key"},
+		{"create", d + "/archive", "--key", d + "/key", "--contacts", "--account", email, "--calendar", "default", "--start", "2026-12-24", "--end", "2026-12-25"},
+		{"inspect", d + "/archive", "--key", d + "/key"},
+	} {
+		cmd := exec.CommandContext(ctx, bin, append([]string{"backup"}, args...)...)
+		cmd.Env = proc.Env
+		result, err := cmd.CombinedOutput()
+		if err != nil || bytes.Contains(result, []byte(email)) || bytes.Contains(result, []byte("Fixture meeting")) || args[0] != "keygen" && (!bytes.Contains(result, []byte("default 1")) || !bytes.Contains(result, []byte("contacts 0"))) {
+			t.Fatalf("worker backup %s failed %v", args[0], err)
+		}
 	}
 }

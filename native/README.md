@@ -6,7 +6,7 @@ activation are separate. Use the migration option for an existing systemd connec
 
 ## Build from a trusted checkout
 
-Use Blood 0.0.22, Go 1.25+ with cgo, a C compiler, libcurl and SQLite development
+Use Blood 0.0.22, Go 1.25+ with cgo, a C compiler, libcurl, OpenSSL and SQLite development
 files, binutils, the Clang AddressSanitizer runtime (libclang-rt-18-dev on
 Ubuntu 24.04) and standard GNU tools. The first build fetches dependencies.
 Run as a regular user from the repository root.
@@ -15,13 +15,13 @@ Run as a regular user from the repository root.
 ./install.sh --build
 ```
 
-The archive contains a Blood installer, four native service programs,
+The archive contains a Blood installer, four native service programs, the import and backup utility,
 systemd units, licenses, shell launchers and a sample TLS proxy configuration.
 Python is absent from the build, archive and runtime.
 
 ## Install on a fresh host
 
-Install socat, GnuPG, tzdata, libcurl, libsqlite3 and trusted CA certificates.
+Install socat, GnuPG, tzdata, libcurl, libcrypto (OpenSSL 3), libsqlite3 and trusted CA certificates.
 The optional `qrencode` program renders DAV pairing codes. Provide
 two different existing unprivileged accounts. Use trusted source and
 archives only. Verify the archive digest independently before extracting.
@@ -46,6 +46,10 @@ The services remain disabled. The human owner follows the private
 worker UID. An extracted archive includes ENROLLMENT.md. Never give the
 worker the owner credentials. External DAV needs a TLS proxy.
 Live interoperability still needs validation.
+
+For a previous native release use [upgrade and rollback](UPGRADE.md). See
+[backup and restore](RECOVERY.md) and [Android import](IMPORT.md) for
+owner-approved data operations.
 
 ## Migrate an existing systemd connector
 
@@ -98,3 +102,41 @@ as a regular user. This creates a separate inspection tree with the original
 per-user templates, binaries and relay. No accounts or groups are created.
 The host installer rewrites the unit executable paths and restricts them
 to the owner. Do not copy the inspection tree over a running installation.
+
+## Review an access change
+
+Use a separate maintenance window from an upgrade. Stop the affected
+clients and services. The owner follows the [private change
+procedure](../proton/ENROLLMENT.md#change-one-sender-approval-or-enable-filters)
+to prepare a new worker handoff. The administrator independently reviews
+the exact change against the deployed policy.
+
+As root set `admin=/opt/vultimail-native/install`. Feed the protected new
+worker file to **one** of the following commands.
+
+- `"$admin" --refresh-senders < /private/path/worker.json` appends one
+  sender without changing unrelated grants.
+- `"$admin" --enable-filters < /private/path/worker.json` adds filters
+  without adding mail content or organization privileges.
+- `"$admin" --attach-simplelogin < /private/path/alias-worker.json` adds
+  a first, separately approved [alias adapter](../proton/aliases/README.md).
+  This input is only the alias object with a separate random 64-character
+  lowercase hexadecimal token and optional boolean write, forwarding and
+  delete flags. Never include the API key. Store the owner's full credential
+  as `~/.config/vultimail-aliases/simplelogin.json` with mode 0600. Check
+  that the owner controls /var/lib/vultimail-simplelogin before starting
+  the alias socket. Metadata-only worker policies must use read-only flags.
+
+A fresh `--configure` also accepts that alias object as the top-level
+`simplelogin` member of the administrator's copy. Migration requires
+separate attachment after configuration. Preserve the owner's original
+handoff file without aliases.
+
+For sender and filter changes have the owner check and commit the owner
+files first. If verification fails, roll back each pending side before
+restarting. The administrator runs `"$admin" --rollback-access` to restore
+the worker configuration or `"$admin" --commit-access` to close the change.
+A different current file blocks automatic rollback. Keep the journal
+private. After restart verify [connector capabilities](../CONNECTOR.md)
+and the specific approval. No command here sends a message or creates a
+filter.
