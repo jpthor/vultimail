@@ -16,7 +16,7 @@ SimpleLogin interoperability still require validation.
 | Calendar | Selected calendar summaries and CalDAV reads, UTC and all-day events, recurring series with exclusions | One pinned calendar, 31-day window, UTC event and series writes via CalDAV and MCP. No writes to meetings or individual occurrences, other time zones, overrides, RSVP or sharing |
 | DAV | Loopback HTTP, per-device authorization, collection reports, ETags and incremental sync | Up to 128 resources and 1 MiB per collection. No automatic device provisioning or durable sync ledger |
 | SimpleLogin | All 13 catalog operations through the separate [alias service](../proton/aliases/README.md) | Owner supplies configuration. No live provisioning tests |
-| Drive | Rooted listing and search, download, new upload, copy, rename, create folder recoverable file trash, [shared copies and version snapshots](../proton/transport/DRIVE.md) | 5 MiB file limit. No overwrite, move, provider revision changes, public links, ACL editing or directory edits beyond creation |
+| Drive | Rooted listing and search, download, new upload, copy, rename, create folder, recoverable file trash and [shared copies and version snapshots](../proton/transport/DRIVE.md) | 5 MiB file limit. No overwrite, move, provider revision changes, public links, ACL editing or directory edits beyond creation |
 | Filters | List, create, replace, pause, resume, reorder, delete, match previews and separately reviewed backfills | Top-level destinations, bounded scans, one pending approval per owner |
 
 ## Where the permissions apply

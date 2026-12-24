@@ -8,13 +8,24 @@ Connect a local agent to Proton Mail, Calendar, Contacts and Drive through one o
 
 See [reviewed workflows](WORKFLOWS.md) for rule backfills, mail threads, scheduled sending, calendar sharing and reversible contact cleanup.
 
-## Linux MCP worker
+## Native Linux installation
 
-Full Linux installations use the [Blood MCP worker](blood/README.md) by default. Download the release for your CPU architecture or build it from source with `blood/build-linux.sh` before installing. ProtonLite and SimpleLogin keep their existing owner services. Add `--python-worker` to a full install to select the Python worker instead.
+On a fresh Linux systemd host, build as a regular user with
+`./install.sh --build`, then run
+`sudo ./install.sh BOT_LINUX_USER --owner OWNER_LINUX_USER`.
+Read the [prerequisites and installation guide](native/README.md) first.
+The Blood installer deploys the worker, Proton owner, DAV and SimpleLogin
+without Python. It leaves services disabled until private configuration.
+The native enrollment wizard and migration of existing accounts are pending.
 
-See the [native coverage matrix](native/COVERAGE.md) for remaining gaps. The separate [Python-free staging package](native/README.md) includes the worker, [native Proton owner](proton/AUTHENTICATED.md), [Blood DAV gateway](dav-blood/README.md) and [SimpleLogin service](proton/aliases/README.md). It adds scoped drafts, sends, attachments, Drive file transfers, reviewed filters and standalone calendar writes. Tests use synthetic accounts. See the [Linux speed, memory and size measurements](benchmarks/NATIVE.md). The full installer keeps the Python services for workflows that still require them.
+For a source distribution without Python, run `native/export-source.sh` in
+a Git checkout. It exports the committed sources to
+`dist/vultimail-native-source.tar.gz`. See [feature coverage](native/COVERAGE.md)
+and [Linux measurements](benchmarks/SUITE.md). Existing installations and
+the interactive setup instructions below use the legacy installer and Python.
 
 ## Phone sync
+
 
 For independent phone sync on a VPS, deploy [VultiDAV](VULTIDAV.md). One pinned Linux executable serves multiple Proton accounts with separate device grants and a shared concurrency limit. Use `vultimail` as the VPS service username and on every phone, with a unique password per pairing. The agent keeps using VultiMail. Configure a separate HTTPS host for [browser pairing](VULTIDAV.md#private-owner-setup) and optionally [invite family members by email](DAV-INVITES.md).
 
@@ -32,7 +43,7 @@ An owner can authorize Grok or another local bot to complete the first login usi
 
 Use a trusted owner account with sudo and a separate unprivileged bot account on Ubuntu 22.04+ or Debian 12+. From the extracted directory run
 
-    sudo ./install.sh
+    sudo ./install-legacy.sh
     vultimail-login
 
 Enter the bot's Linux username when prompted. The owner privately sets up encrypted storage, signs in and chooses services. **The default wizard grants read-write access, including sending and deletion.** Use a dedicated test account. For metadata only, use `vultimail-setup --read-only` in place of the login command.
