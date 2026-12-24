@@ -62,6 +62,8 @@ func TestPinnedGateway(t *testing.T) {
 	must(err)
 	var deleted, conflict, bulk, block, throttle atomic.Bool
 	entered, release := make(chan struct{}), make(chan struct{})
+	bulkEntered, bulkRelease := make(chan struct{}), make(chan struct{})
+	var pauseBulk atomic.Bool
 	var calls atomic.Int32
 	done := make(chan struct{})
 	defer func() { server.Close(); <-done }()
@@ -108,6 +110,15 @@ func TestPinnedGateway(t *testing.T) {
 							cards[i] = strings.Replace(card, "UID:person", fmt.Sprintf("UID:person-%d", i), 1)
 						}
 						resp["cards"] = cards
+						if pauseBulk.CompareAndSwap(true, false) {
+							close(bulkEntered)
+							select {
+							case <-bulkRelease:
+							case <-time.After(3 * time.Second):
+								t.Error("phone discovery stalled behind bulk export")
+								return
+							}
+						}
 					}
 				case "list_calendars":
 					resp["identities"] = row{"default": base, alias: other}
@@ -364,9 +375,60 @@ func TestPinnedGateway(t *testing.T) {
 		t.Fatal("missing tombstone after restart")
 	}
 	bulk.Store(true)
-	full := sync("contacts", "", 207)
+	pauseBulk.Store(true)
+	const contacts = "/vulti/contacts/"
+	inventory, e := http.NewRequest("REPORT", origin+contacts, strings.NewReader(`<sync-collection xmlns="DAV:"><sync-token/><sync-level>1</sync-level><prop><getetag/></prop></sync-collection>`))
+	must(e)
+	inventory.Header.Set("Authorization", auth)
+	bulkResult := make(chan string, 1)
+	go func() {
+		res, err := client.Do(inventory)
+		if err != nil {
+			bulkResult <- ""
+			return
+		}
+		defer res.Body.Close()
+		content, err := io.ReadAll(res.Body)
+		if err != nil || res.StatusCode != 207 {
+			bulkResult <- ""
+			return
+		}
+		bulkResult <- string(content)
+	}()
+	select {
+	case <-bulkEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("inventory never entered")
+	}
+	during := calls.Load()
+	call("OPTIONS", contacts, "", 200)
+	call("PROPFIND", contacts, "", 503)
+	sync("contacts", "", 503)
+	props := `<D:propfind xmlns:D="DAV:" xmlns:S="http://calendarserver.org/ns/"><D:prop><D:displayname/><D:sync-token/><D:getetag/><S:getctag/></D:prop></D:propfind>`
+	discovery, e := http.NewRequest("PROPFIND", origin+contacts, strings.NewReader(props))
+	must(e)
+	discovery.Header.Set("Authorization", auth)
+	discovery.Header.Set("Depth", "0")
+	response, e := client.Do(discovery)
+	must(e)
+	metadata, e := io.ReadAll(response.Body)
+	response.Body.Close()
+	must(e)
+	if response.StatusCode != 207 || !strings.Contains(string(metadata), "Proton Contacts") || !strings.Contains(string(metadata), "503 Service Unavailable") || strings.Contains(string(metadata), "https://vultimail.invalid/sync/") || calls.Load() != during {
+		t.Fatal("cold discovery must return only static collection data")
+	}
+	close(bulkRelease)
+	full := <-bulkResult
 	if strings.Count(full, ".vcf</D:href>") != 2969 {
 		t.Fatal("bulk inventory truncated")
+	}
+	hrefs := ""
+	for i := 0; i < 50; i++ {
+		hrefs += "<D:href>" + contacts + digest(fmt.Sprintf("person-%d", i)) + ".vcf</D:href>"
+	}
+	multi := call("REPORT", contacts, `<C:addressbook-multiget xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:carddav"><D:prop><D:getetag/><C:address-data/></D:prop>`+hrefs+"</C:addressbook-multiget>", 207)
+	if strings.Count(multi, "BEGIN:VCARD") != 50 {
+		t.Fatal("phone multiget failed after delayed response")
 	}
 	bulk.Store(false)
 	sync("contacts", "", 207)

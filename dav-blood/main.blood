@@ -140,10 +140,35 @@ fn begin_scan(mut s:ServerState,req:Request,body:str) -> (str,Pending) needs {st
         let key="${p.tenant}:${job.health.name}"
         let limit=if s.family.gateways.is_empty() {3u64} else {std.num.min(3,s.family.site.parallel)}
         if s.active.len()>=limit || !s.active.insert(key.clone()) {
+            // The mount and device grant were checked before preparation.
+            // A stalled inventory must not block collection discovery, nor
+            // make an unverified token look like an empty inventory.
+            if metadata_only(job.req,job.health.name) {
+                let snapshot=job.snapshot.clone()
+                for item in mut snapshot.items {item.token=""}
+                return (dispatch(mut snapshot,job.req,body),Pending {})
+            }
             return (response("503 Service Unavailable","Retry-After: 1\r\n","",false),Pending {})
         }
     }
     (move result,move p)
+}
+
+fn metadata_only(req:Request,collection:str) -> bool {
+    req.path=="/vulti/$collection/" &&
+        (req.method=="OPTIONS" || (req.method=="PROPFIND" && req.depth=="0"))
+}
+
+test "a busy collection only serves nonrecursive metadata" {
+    for method in ["OPTIONS","PROPFIND","REPORT","GET","PUT","DELETE"] {
+        let req=Request {method:method.clone(),path:"/vulti/contacts/",depth:"0"}
+        assert metadata_only(req,"contacts")==(method=="OPTIONS" || method=="PROPFIND")
+        assert !metadata_only(req,"default")
+        req.depth="1"
+        assert metadata_only(req,"contacts")==(method=="OPTIONS")
+        req.path="/vulti/contacts/x.vcf"
+        assert !metadata_only(req,"contacts")
+    }
 }
 
 // Serialize authorization, pair redemption and checkpoint reservations only.

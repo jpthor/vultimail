@@ -464,6 +464,10 @@ The configured server has four workers on one loopback socket and allows up to t
 independent collection scans. The standalone server also enforces the lower
 limit when `max_parallel` is below three. An overlapping scan for the same
 account and collection or reaching the scan limit returns 503 with `Retry-After`.
+During a scan, authenticated OPTIONS and depth-zero PROPFIND requests for
+an authorized collection can still discover its static properties. The
+multistatus response marks the unverified sync token and change tags as
+temporarily unavailable. Retry the collection report when the scan completes.
 The HTTP read and write deadlines are five seconds each. Headers are
 limited to 16 KiB and request bodies to 64 KiB. The synthetic store accepts up to
 128 resources across both collections and 1 MiB per collection. The
