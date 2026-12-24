@@ -191,3 +191,61 @@ class MailTests(unittest.TestCase):
         self.assertIsNone(self.request(page=1001))
         self.assertIsNone(self.request(offset=100))
         self.assertIsNone(self.request(full_text=True, query=""))
+
+    def test_custom_folder_and_label_bindings(self):
+        self.start("folders", "content", "organize")
+        tag = {"ID": "tag-id", "Name": "To review", "Type": 1}
+        folder = {"ID": "folder-id", "Name": "Filed", "Type": 3}
+        self.write("labels", Labels=[tag])
+        self.write("folders", Labels=[folder])
+        self.write("counts", Counts=[])
+        self.write("filed")
+        self.write("tag")
+        names = [item["folder"] for item in self.request("list_folders")["folders"]]
+        self.assertEqual(names, ["INBOX", "Labels/To review", "Folders/Filed"])
+        args = {
+            "folder": "INBOX",
+            "message_id": self.request()["messages"][0]["message_id"],
+        }
+        for action, dest in [("copy", "Labels/To review"), ("move", "Folders/Filed")]:
+            self.assertIsNone(
+                self.request(
+                    "organize_email",
+                    **args,
+                    action="copy" if action == "move" else "move",
+                    destination=dest,
+                )
+            )
+            self.assertEqual(
+                self.request("organize_email", **args, action=action, destination=dest),
+                {"accepted": True},
+            )
+        moved = {**self.row, "LabelIDs": ["folder-id"], "Body": ""}
+        self.write("messages", Messages=[moved])
+        self.write("message", Message=moved)
+        src = "Folders/Filed"
+        token = self.request(folder=src)["messages"][0]["message_id"]
+        self.assertEqual(
+            self.request("read_email", folder=src, message_id=token)["body"], ""
+        )
+        self.write("folders", Folders=[], Labels=[{**folder, "ID": "different"}])
+        self.write("message", Message={**moved, "LabelIDs": ["different"]})
+        self.assertIsNone(self.request("read_email", folder=src, message_id=token))
+        self.write("folders", Labels=[folder, {**folder, "ID": "different"}])
+        self.assertIsNone(self.request("list_folders"))
+
+    def test_system_only_policy_rejects_custom_folder(self):
+        self.start("content", "organize")
+        self.write("labels", Labels=[])
+        self.write("folders", Labels=[{"ID": "folder-id", "Name": "Filed", "Type": 3}])
+        self.assertIsNone(self.request(folder="Folders/Filed"))
+        token = self.request()["messages"][0]["message_id"]
+        self.assertIsNone(
+            self.request(
+                "organize_email",
+                folder="INBOX",
+                message_id=token,
+                action="move",
+                destination="Folders/Filed",
+            )
+        )

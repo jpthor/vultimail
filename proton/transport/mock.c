@@ -47,6 +47,8 @@ uint64_t vm_proton_https(const uint8_t *uid, size_t uid_len,
         if (!EQ(token,token_len,"fixture-access") && !EQ(token,token_len,"fixture-rotated")) return 0;
         if (EQ(route,len,"/auth/v4/2fa")) file = "totp";
         else if (EQ(route,len,"/core/v4/users")) file = "users";
+        else if (EQ(route,len,"/core/v4/labels?Type=1")) file = "labels";
+        else if (EQ(route,len,"/core/v4/labels?Type=3")) file = "folders";
         else if (EQ(route,len,"/mail/v4/messages/count")) file = "counts";
         else if (change) {
             if (!contains(body,body_len,"\"IDs\":[\"m1\"]")) return 0;
@@ -58,6 +60,8 @@ uint64_t vm_proton_https(const uint8_t *uid, size_t uid_len,
             else if (contains(body,body_len,"\"LabelID\":\"4\"")) file = "spam";
             else if (contains(body,body_len,"\"LabelID\":\"6\"")) file = "archive";
             else if (contains(body,body_len,"\"LabelID\":\"0\"")) file = "inbox";
+            else if (contains(body,body_len,"\"LabelID\":\"tag-id\"")) file = "tag";
+            else if (contains(body,body_len,"\"LabelID\":\"folder-id\"")) file = "filed";
         }
         else if (contains(route,len,"/mail/v4/messages/")) file = "message";
         else if (EQ(route,len,"/core/v4/addresses")) file = "addresses";

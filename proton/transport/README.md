@@ -76,6 +76,11 @@ The owner checks its own `grants` array independently of the worker.
   Both source and destination must be enabled. Sent and Drafts cannot be
   destinations. Delete moves to Trash. The service has no endpoint for
   permanent removal.
+* `folders` adds top-level custom folders and labels to the selected system
+  folders. With `organize`, move targets a `Folders/name` directory and
+  copy applies a `Labels/name` label. The owner resolves names afresh for
+  each custom request. A folder recreated with a different provider ID
+  cannot use a handle obtained from its predecessor.
 
 The worker receives folder-scoped opaque handles. Before reading or editing a
 message, the owner fetches its current ID, labels and sender and reapplies

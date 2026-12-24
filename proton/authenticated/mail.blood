@@ -29,18 +29,20 @@ fn mail_allowed_sender(a: Account, row: std.json.DocNode, label: str) -> str {
 }
 
 fn mail_id(a: Account, folder: str, token: str, allow_cursor: bool) -> str {
-    if !a.folders.contains(folder) || token.len() != 64 { return "" }
+    let label = selected_label(a,folder)
+    if label == "" || token.len() != 64 { return "" }
     let fields = (a.handles.get(token) ?? "").split(":")
     if fields.len() != 2 || !valid_message_id(fields[1]) { return "" }
-    if fields[0] != "mail-$folder" && (!allow_cursor || fields[0] != "arrival-$folder") { return "" }
+    if fields[0] != "mail-$label" && (!allow_cursor || fields[0] != "arrival-$label") { return "" }
     fields[1].clone()
 }
 
 fn metadata(mut a: Account, args: std.json.DocNode) -> str needs { Vault, ProtonCurl, std.sys.Random } {
     if !owner_fields(args, ["folder","limit","unread","query","page","offset","full_text","after_id"]) { return "null" }
     let folder = provider_string(args,"folder")
-    if !a.folders.contains(folder) { return "null" }
-    let label = mail_label(folder)
+    if !a.folders.contains(folder) && !refresh_labels(mut a) { return "null" }
+    let label = selected_label(a,folder)
+    if label == "" { return "null" }
     let .Some(flag) = args.get("unread") else { return "null" }
     let .Some(unread) = flag.as_bool() else { return "null" }
     let limit = unsigned_arg(args,"limit",0)
@@ -73,7 +75,7 @@ fn metadata(mut a: Account, args: std.json.DocNode) -> str needs { Vault, Proton
         if !valid_message_id(id) || ids.contains(id) { return "null" }
         ids.push(move id)
     }
-    let empty = anchor == "EMPTY" && (a.handles.get(after) ?? "") == "arrival-$folder:EMPTY"
+    let empty = anchor == "EMPTY" && (a.handles.get(after) ?? "") == "arrival-$label:EMPTY"
     let plan_args = obj("{$search,\"ids\":${std.json.encode(ids)},\"count\":${ids.len()},\"anchor\":${quoted(anchor)},\"empty_anchor\":$empty}")
     let plan = obj(arrival_call("arrival.plan",plan_args.root()))
     if plan.is_empty() { return "null" }
@@ -84,7 +86,7 @@ fn metadata(mut a: Account, args: std.json.DocNode) -> str needs { Vault, Proton
     let cursor = ""
     if provider_bool(plan.root(),"cursor") {
         let head = if ids.is_empty() { "EMPTY" } else { ids[0].clone() }
-        let token = issue_handle(mut a,"arrival-$folder",head)
+        let token = issue_handle(mut a,"arrival-$label",head)
         if token == "" { return "null" }
         cursor = ",\"cursor\":${quoted(token)}"
     }
@@ -110,7 +112,7 @@ fn metadata(mut a: Account, args: std.json.DocNode) -> str needs { Vault, Proton
         let token = ""
         let id_field = ""
         if a.content || a.organize {
-            token = issue_handle(mut a,"mail-$folder",ids[index])
+            token = issue_handle(mut a,"mail-$label",ids[index])
             if token == "" { return "null" }
             id_field = ",\"message_id\":${quoted(token)}"
         }

@@ -1,0 +1,42 @@
+namespace proton
+
+fn selected_label(a: Account, folder: str) -> str {
+    if a.folders.contains(folder) { return mail_label(folder) }
+    if a.custom_folders { return a.labels.get(folder) ?? "" }
+    ""
+}
+
+// Resolve top-level labels from the provider for each request. Bind handles
+// to the resolved ID so a reused name cannot redirect an old mail handle.
+fn refresh_labels(mut a: Account) -> bool needs { Vault, ProtonCurl, std.sys.Random } {
+    if !a.custom_folders { return false }
+    let names: Vec<str> = []
+    let labels = Map.new<str,str>()
+    let seen = Set.new<str>()
+    for kind in [1u64,3u64] {
+        let doc = obj(fetch(mut a,"/core/v4/labels?Type=$kind"))
+        if doc.is_empty() { return false }
+        let .Some(rows) = doc.root().get("Labels") else { return false }
+        if !rows.is_array() || rows.len() > 1024 { return false }
+        let it = rows.elems()
+        while it.next(rows) is .Some(row) {
+            if row.get("ParentID") is .Some(parent) && !parent.is_null() && (parent.as_str() ?? "?") != "" { continue }
+            if unsigned_arg(row,"Type",0) != kind { return false }
+            let title = provider_string(row,"Name")
+            let id = provider_string(row,"ID")
+            if !safe_path(title) || title.contains("/") || title.trim() != title || !custom_label_id(id) || !seen.insert(id.clone()) { return false }
+            let folder = if kind == 1 { "Labels/$title" } else { "Folders/$title" }
+            if (labels.get(folder) ?? "") != "" { return false }
+            labels.insert(folder.clone(),move id)
+            names.push(move folder)
+        }
+    }
+    a.labels = move labels
+    a.names = move names
+    true
+}
+
+test "custom label IDs cannot select a system folder or query field" {
+    for id in ["","0","6","7","8","10","12345","a/b","id&Page=2"] { assert !custom_label_id(id) }
+    assert custom_label_id("opaque-fixture-id")
+}

@@ -1,11 +1,11 @@
 namespace proton
 
 fn mail_fetch(mut a: Account, folder: str, id: str) -> str needs { Vault, ProtonCurl, std.sys.Random } {
-    if !a.folders.contains(folder) || !valid_message_id(id) { return "" }
+    if selected_label(a,folder) == "" || !valid_message_id(id) { return "" }
     let doc = obj(fetch(mut a,"/mail/v4/messages/$id"))
     if doc.is_empty() { return "" }
     let .Some(row) = doc.root().get("Message") else { return "" }
-    if provider_string(row,"ID") != id || mail_allowed_sender(a,row,mail_label(folder)).is_empty() {
+    if provider_string(row,"ID") != id || mail_allowed_sender(a,row,selected_label(a,folder)).is_empty() {
         return ""
     }
     let encoded = row.encode()
@@ -65,8 +65,10 @@ fn mail_counts(mut a: Account) -> str needs { Vault, ProtonCurl, std.sys.Random 
     let .Some(rows) = doc.root().get("Counts") else { return "null" }
     if !rows.is_array() || rows.len() > 8192 { return "null" }
     let folders: Vec<str> = []
-    for folder in a.folders {
-        let label = mail_label(folder)
+    let all = a.folders.clone()
+    for name in a.names { all.push(name.clone()) }
+    for folder in all {
+        let label = selected_label(a,folder)
         let counts = "{}"
         let it = rows.elems()
         while it.next(rows) is .Some(row) {
@@ -97,18 +99,23 @@ fn mail_committed(reply: HttpReply, id: str) -> bool {
 }
 
 fn mail_action(mut a: Account, op: str, args: std.json.DocNode) -> str needs { Vault, ProtonCurl, std.sys.Random } {
-    if op == "list_folders" && args.len() == 0 && a.content { return mail_counts(mut a) }
+    if op == "list_folders" && args.len() == 0 && a.content {
+        if a.custom_folders && !refresh_labels(mut a) { return "null" }
+        return mail_counts(mut a)
+    }
     if op == "organize_email" {
         if !owner_fields(args,["folder","message_id","action","destination"]) { return "null" }
     } else if !owner_fields(args,["folder","message_id"]) { return "null" }
     let folder = provider_string(args,"folder")
+    let dest = provider_string(args,"destination")
+    if (!a.folders.contains(folder) || (dest != "" && !a.folders.contains(dest))) && !refresh_labels(mut a) { return "null" }
     let token = provider_string(args,"message_id")
     let id = mail_id(a,folder,token,false)
     if id == "" { return "null" }
     if op == "read_email" && a.content {
         let doc = obj(mail_fetch(mut a,folder,id))
         if doc.is_empty() { return "null" }
-        return mail_view(a,doc.root(),mail_label(folder))
+        return mail_view(a,doc.root(),selected_label(a,folder))
     }
     if !mail_mutation(op) || !a.organize { return "null" }
     let action = if op == "organize_email" { provider_string(args,"action") } else { "move" }
@@ -120,9 +127,10 @@ fn mail_action(mut a: Account, op: str, args: std.json.DocNode) -> str needs { V
     }
     let label = ""
     let command = action.clone()
-    if action == "move" {
-        if target == folder || !a.folders.contains(target) || target == "Sent" || target == "Drafts" { return "null" }
-        label = mail_label(target)
+    if action == "move" || action == "copy" {
+        if target == folder || (action == "copy") != target.starts_with("Labels/") || target == "Sent" || target == "Drafts" { return "null" }
+        label = selected_label(a,target)
+        if label == "" { return "null" }
         command = "label"
     } else if target != "" { return "null" }
     else if action == "flag" || action == "unflag" {

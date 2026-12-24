@@ -59,6 +59,7 @@ priv fn http_query(kind: str, query: str) -> bool {
 
 fn http_read_route(route: str) -> bool {
     if route.is_empty() || route.len() > 2048 { return false }
+    if route == "/core/v4/labels?Type=1" || route == "/core/v4/labels?Type=3" { return true }
     let fields = route.split("?")
     if fields.len() > 2 { return false }
     let plain = fields.len() == 1
@@ -181,10 +182,18 @@ fn proton_organize(uid: str, access: str, id: str, action: str, label: str) -> H
     match action {
         "read" | "unread" => if label != "" { return HttpReply {} },
         "label" | "unlabel" => {
-            if label != "10" && (action == "unlabel" || (label != "0" && label != "6" && label != "4" && label != "3")) { return HttpReply {} }
+            if label != "10" && (action == "unlabel" || (label != "0" && label != "6" && label != "4" && label != "3" && !custom_label_id(label))) { return HttpReply {} }
             payload = "{\"LabelID\":\"$label\",\"IDs\":[\"$id\"]}"
         }
         _ => return HttpReply {},
     }
     http_execute(uid, access, "/mail/v4/messages/$action", payload)
+}
+
+fn custom_label_id(id: str) -> bool {
+    if !valid_handle(id) { return false }
+    for byte in std.bytes.of_str(id) {
+        if !std.text.is_ascii_digit(byte) { return true }
+    }
+    false
 }

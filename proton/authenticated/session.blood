@@ -26,6 +26,9 @@ struct Account {
     mail: bool,
     content: bool = false,
     organize: bool = false,
+    custom_folders: bool = false,
+    labels: Map<str,str> = Map.new<str,str>(),
+    names: Vec<str> = [],
     folders: Vec<str> = ["INBOX"],
     worker_contacts: bool = false,
     worker_calendar: bool = false,
@@ -64,7 +67,7 @@ fn account_config(raw: str) -> Option<Account> {
         grants = std.json.decode<Vec<str>>(permissions.encode()) ?? { return .None }
         if !grants.is_empty() && !provider_bool(cfg,"mail") { return .None }
         for g in grants {
-            if g != "content" && g != "organize" { return .None }
+            if g != "content" && g != "organize" && g != "folders" { return .None }
         }
     }
     let folders: Vec<str> = ["INBOX"]
@@ -76,7 +79,7 @@ fn account_config(raw: str) -> Option<Account> {
             if mail_label(folder) == "" || !seen.insert(folder.clone()) { return .None }
         }
     }
-    .Some(Account { content: grants.contains("content"), organize: grants.contains("organize"), folders: move folders,
+    .Some(Account { custom_folders: grants.contains("folders"), content: grants.contains("content"), organize: grants.contains("organize"), folders: move folders,
         worker_contacts: provider_bool(cfg,"worker_contacts"), worker_calendar: provider_bool(cfg,"worker_calendar"),
         worker_uid: peer, token: move token, expected: move id, calendar: move cal, address: move address,
         contact_access: provider_bool(cfg,"contacts"), mail: provider_bool(cfg,"mail"), blocked: move blocked })
