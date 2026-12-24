@@ -1,0 +1,205 @@
+namespace vmtools
+
+extern service BackupIO {
+    fn key(path:[u8],generate:i32) -> i32 = "vm_backup_key";
+    fn finish() -> i32 = "vm_backup_finish";
+    fn publish(path:[u8],data:[u8]) -> i32 = "vm_backup_publish";
+    fn directory(path:[u8]) -> i32 = "vm_backup_directory";
+    fn store(path:[u8],plain:[u8]) -> i32 = "vm_backup_store";
+    fn open(path:[u8]) -> u64 = "vm_backup_open";
+    fn load(mut out:[u8]) -> i32 = "vm_backup_load";
+}
+
+struct BackupArgs {
+    mode:str="", path:str="", key:str="", account:str="", folder:str="", approval:str="",
+    names:Vec<str>=[], only:Vec<u64>=[], dates:Vec<str>=[],
+}
+struct Snapshot {
+    owner:str="", dates:Vec<str>=[], started:str="", finished:str="",
+    pins:Map<str,str>=Map.new<str,str>(), names:Vec<str>=[], parts:Vec<Vec<str>>=[],
+}
+
+fn digest_backup(s:str) -> str {std.enc.hex_32(std.crypto.sha256(s))}
+fn is_digest(s:str) -> bool {
+    if s.len()!=64 {return false}
+    for b in std.bytes.of_str(s) {if !(std.text.is_ascii_digit(b) || b>='a' && b<='f') {return false}}
+    true
+}
+fn backup_alias(s:str) -> bool {
+    if s=="default" {return true}
+    if !s.starts_with("calendar-") || s.len()<10 || s.len()>20 || s.byte(9)=='0' {return false}
+    for i in 9..s.len() {if !std.text.is_ascii_digit(s.byte(i)) {return false}}
+    true
+}
+fn day_ns(s:str) -> Option<i64> {
+    if s.len()!=10 {return .None}
+    let stamp=std.time.parse_rfc3339("${s}T00:00:00Z") ?? return .None
+    if stamp.ns<0 || stamp.ns>9000000000000000000 {return .None}
+    .Some(stamp.ns)
+}
+fn backup_date(n:i64) -> str {
+    let s=std.time.format_rfc3339(std.time.Timestamp {ns:n})
+    s[0..10].clone()
+}
+fn date_pair(dates:Vec<str>) -> bool {
+    if dates.len()!=2 {return false}
+    let start=day_ns(dates[0]) ?? return false
+    let end=day_ns(dates[1]) ?? return false
+    end>start
+}
+fn parse_backup(args:Vec<str>,now:i64) -> Option<BackupArgs> {
+    if args.len()<2 {return .None}
+    let b=BackupArgs {mode:args[0].clone(),path:args[1].clone()}
+    let restoring=b.mode=="restore"
+    let create=b.mode=="create"
+    if !restoring && !create && b.mode!="inspect" && b.mode!="extract" {return .None}
+    let lo=""
+    let hi=""
+    let seen=Set.new<str>()
+    let pos=2u64
+    while pos<args.len() {
+        let k=args[pos]
+        pos+=1
+        if k!="--only" && k!="--calendar" && !seen.insert(k.clone()) {return .None}
+        if k=="--contacts" && (restoring || create) {b.names.push("contacts");continue}
+        if pos>=args.len() {return .None}
+        let v=args[pos]
+        pos+=1
+        if v=="" {return .None}
+        if k=="--key" {b.key=v.clone()}
+        else if k=="--directory" && b.mode=="extract" {b.folder=v.clone()}
+        else if k=="--account" && (restoring || create) {b.account=v.clone()}
+        else if k=="--calendar" && (restoring || create) && backup_alias(v) && !b.names.contains(v) {b.names.push(v.clone())}
+        else if k=="--start" && create {lo=v.clone()}
+        else if k=="--end" && create {hi=v.clone()}
+        else if k=="--only" && restoring {
+            let n=std.num.parse_u64(v) ?? return .None
+            if n==0 || b.only.contains(n) {return .None}
+            b.only.push(n)
+        } else if k=="--apply" && restoring && is_digest(v) {b.approval=v.clone()}
+        else {return .None}
+    }
+    if b.path=="" || b.key=="" || b.names.len()>33 || (b.mode=="extract" && b.folder=="") ||
+       b.names.contains("contacts")!=(b.account!="") || (create || restoring) && b.names.is_empty() {return .None}
+    if create && b.names.len()==1 && b.account!="" && (lo!="" || hi!="") {return .None}
+    b.names.sort()
+    b.only.sort()
+    if create && (b.names.len()>1 || b.account=="") {
+        if lo=="" && hi=="" {
+            lo=backup_date(now-7776000000000000)
+            hi=backup_date(now+31536000000000000)
+        }
+        b.dates=[move lo,move hi]
+        if !date_pair(b.dates) {return .None}
+    }
+    .Some(move b)
+}
+
+fn encode_snapshot(s:Snapshot) -> str {
+    let bindings:Vec<str>=[]
+    let groups:Vec<str>=[]
+    for i in 0..s.names.len() {
+        let name=s.names[i]
+        let pin=s.pins.get(name) ?? ""
+        bindings.push("\"$name\":\"$pin\"")
+        groups.push("\"$name\":${std.json.encode(s.parts[i])}")
+    }
+    if !s.dates.is_empty() {bindings.push("\"owner\":\"${s.owner}\"")}
+    "{\"started\":${std.json.encode(s.started)},\"finished\":${std.json.encode(s.finished)},\"dates\":${std.json.encode(s.dates)},\"binding\":{${std.text.join(bindings,",")}},\"records\":{${std.text.join(groups,",")}}}"
+}
+fn decode_snapshot(raw:str) -> Option<Snapshot> {
+    let doc=std.json.Doc.parse(raw) ?? return .None
+    let root=doc.root()
+    let binding=root.get("binding") ?? return .None
+    let groups=root.get("records") ?? return .None
+    if !groups.is_object() || !binding.is_object() || groups.len()==0 || groups.len()>33 {return .None}
+    let s=Snapshot {started:text_value(root,"started"),finished:text_value(root,"finished"),owner:text_value(binding,"owner")}
+    let _=std.time.parse_rfc3339(s.started) ?? return .None
+    let _=std.time.parse_rfc3339(s.finished) ?? return .None
+    let dates=root.get("dates") ?? return .None
+    s.dates=std.json.decode<Vec<str>>(dates.encode()) ?? return .None
+    let it=groups.fields()
+    let seen=Set.new<str>()
+    let calendars=false
+    while it.next(groups) is .Some(pair) {
+        let name=pair.key_str()
+        let pin=text_value(binding,name)
+        if !is_digest(pin) || s.names.contains(name) {return .None}
+        if name!="contacts" {
+            if !backup_alias(name) || !seen.insert(pin.clone()) {return .None}
+            calendars=true
+        }
+        s.names.push(name.clone())
+        s.pins.insert(name.clone(),pin.clone())
+    }
+    if calendars {
+        if !date_pair(s.dates) || !is_digest(s.owner) || binding.len()!=groups.len()+1 {return .None}
+    } else {
+        if !s.dates.is_empty() || binding.len()!=groups.len() {return .None}
+        s.owner=text_value(binding,"contacts")
+    }
+    if text_value(binding,"contacts")!="" && text_value(binding,"contacts")!=s.owner {return .None}
+    s.names.sort()
+    for name in s.names {
+        let records=groups.get(name) ?? return .None
+        let texts=std.json.decode<Vec<str>>(records.encode()) ?? return .None
+        for body in texts {if body=="" {return .None}}
+        s.parts.push(move texts)
+    }
+    .Some(move s)
+}
+
+fn backup_run(args:Vec<str>) -> bool needs {BackupIO,ToolIPC,std.os.Libc,std.sys.Stdio,std.sys.Clock} {
+    defer {let _=BackupIO.finish()}
+    if args.len()==2 && args[0]=="keygen" {return BackupIO.key(std.bytes.of_str(args[1]),1)==1}
+    let b=parse_backup(args,std.time.wall_ns()) ?? return false
+    if BackupIO.key(std.bytes.of_str(b.key),0)!=1 {return false}
+    let s=Snapshot {}
+    let digest=""
+    if b.mode!="create" {
+        let n=BackupIO.open(std.bytes.of_str(b.path))
+        if n<=64 || n>268435520 {return false}
+        let bytes=std.bytes.Bytes.zeroed(n)
+        if BackupIO.load(mut bytes.slice_mut(0,n))!=1 {return false}
+        digest=bytes.to_str_range(0,64) ?? return false
+        s=decode_snapshot(bytes.to_str_range(64,n) ?? return false) ?? return false
+    }
+    if b.mode=="extract" {
+        if BackupIO.directory(std.bytes.of_str(b.folder))!=1 {return false}
+        let count=0u64
+        for i in 0..s.names.len() {
+            let name=s.names[i]
+            let ext=if name=="contacts" {"vcf"} else {"ics"}
+            for text in s.parts[i] {
+                count+=1
+                let path="${b.folder}/$count-$name.$ext"
+                if BackupIO.publish(std.bytes.of_str(path),std.bytes.of_str(text))!=1 {return false}
+            }
+        }
+        return true
+    }
+    if b.mode!="inspect" {
+        let c=connect() ?? return false
+        defer disconnect(mut c)
+        if b.mode=="restore" {return restore_snapshot(mut c,b,s,digest)}
+        s=capture_backup(mut c,b,b.dates,Snapshot {}) ?? return false
+        if BackupIO.store(std.bytes.of_str(b.path),std.bytes.of_str(encode_snapshot(s)))!=1 {return false}
+    }
+    std.sys.Stdio.write_out("Snapshot ${s.started} through ${s.finished}\n") ?? return false
+    if !s.dates.is_empty() {std.sys.Stdio.write_out("UTC dates ${s.dates[0]} to ${s.dates[1]} (exclusive)\n") ?? return false}
+    for i in 0..s.names.len() {std.sys.Stdio.write_out("${s.names[i]} ${s.parts[i].len()}\n") ?? return false}
+    true
+}
+fn backup_main(args:Vec<str>) -> u8 needs {BackupIO,ToolIPC,std.os.Libc,std.sys.Stdio,std.sys.Clock} {
+    if backup_run(args) {return 0}
+    std.sys.Stdio.eprintln("Stopped. Check archive, key, owner pins and scope. Inspect any pending write before previewing again.")
+    2
+}
+
+test "backup selection only accepts canonical names, ordered windows and explicit contact accounts" {
+    assert parse_backup(["create","file","--key","key","--contacts"],0).is_none()
+    assert parse_backup(["create","file","--key","key","--calendar","../bad"],0).is_none()
+    assert parse_backup(["restore","file","--key","key","--contacts","--account","a@example.org","--only","1"],0).is_some()
+    assert !date_pair(["2025-01-02","2025-01-01"])
+    assert date_pair(["2025-01-01","2025-01-02"])
+}

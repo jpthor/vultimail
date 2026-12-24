@@ -1,0 +1,127 @@
+namespace vmtools
+
+fn backup_binding(mut c:Client,b:BackupArgs) -> Option<Snapshot> needs {ToolIPC,std.os.Libc} {
+    let caps=ipc_object(c.capabilities)
+    if caps.is_empty() || caps.root().get("read_only")?.encode()!="false" {return .None}
+    let grants=std.json.decode<Vec<str>>(caps.root().get("grants")?.encode()) ?? return .None
+    let s=Snapshot {names:b.names.clone()}
+    let applying=b.approval!=""
+    if b.account!="" {
+        if !available(c,"contacts") || !grants.contains("contact_details") ||
+           applying && (!grants.contains("contact_create") || !grants.contains("contact_edit") || !c.tools.contains("save_contact")) {return .None}
+        let checked=ipc_object(call(mut c,"check_contact_account","{\"address\":${std.json.encode(b.account)}}") ?? return .None)
+        if checked.is_empty() || checked.root().get("matches")?.encode()!="true" {return .None}
+        s.owner=text_value(checked.root(),"account_identity")
+        if !is_digest(s.owner) {return .None}
+        s.pins.insert("contacts",s.owner.clone())
+    }
+    if b.names.len()>1 || b.account=="" {
+        if !available(c,"calendar") || !grants.contains("event_edit") ||
+           applying && (!grants.contains("event_create") || !c.tools.contains("save_event")) {return .None}
+        let doc=ipc_object(call(mut c,"list_calendars","{}") ?? return .None)
+        if doc.is_empty() {return .None}
+        let r=doc.root()
+        if r.get("connected")?.encode()!="true" || r.get("selected_only")?.encode()!="true" {return .None}
+        let pins=r.get("identities") ?? return .None
+        let names=std.json.decode<Vec<str>>(r.get("calendars")?.encode()) ?? return .None
+        let owner=text_value(r,"account_identity")
+        if !is_digest(owner) || s.owner!="" && owner!=s.owner {return .None}
+        s.owner=move owner
+        let seen=Set.new<str>()
+        for name in b.names {
+            if name=="contacts" {continue}
+            let pin=text_value(pins,name)
+            if !names.contains(name) || !is_digest(pin) || !seen.insert(pin.clone()) {return .None}
+            s.pins.insert(name.clone(),move pin)
+        }
+    }
+    .Some(move s)
+}
+
+fn backup_pinned(actual:Snapshot,expected:Snapshot) -> bool {
+    if actual.owner!=expected.owner || actual.names.is_empty() {return false}
+    for name in actual.names {
+        let pin=actual.pins.get(name) ?? return false
+        if (expected.pins.get(name) ?? "")!=pin {return false}
+    }
+    true
+}
+
+fn backup_read(mut c:Client,path:str,name:str,pin:str) -> Option<str> needs {ToolIPC,std.os.Libc} {
+    if path=="" {return .None}
+    let tool=if name=="contacts" {"read_contact"} else {"read_event"}
+    let arg=if name=="contacts" {""} else {",\"calendar_identity\":\"$pin\""}
+    let raw=call(mut c,tool,"{\"path\":${std.json.encode(path)}$arg}") ?? return .None
+    let doc=ipc_object(raw)
+    if doc.is_empty() || text_value(doc.root(),"path")!=path || text_value(doc.root(),"etag")=="" {return .None}
+    let content=text_value(doc.root(),"content")
+    if content=="" {return .None}
+    .Some(move content)
+}
+
+fn backup_events(mut c:Client,name:str,pin:str,dates:Vec<str>) -> Option<Vec<str>> needs {ToolIPC,std.os.Libc} {
+    if !date_pair(dates) {return .None}
+    let lo=day_ns(dates[0]) ?? return .None
+    let hi=day_ns(dates[1]) ?? return .None
+    let paths:Vec<str>=[]
+    let seen=Set.new<str>()
+    while lo<hi {
+        let next=if hi-lo>2678400000000000 {lo+2678400000000000} else {hi}
+        let start=backup_date(lo).replace("-","")
+        let end=backup_date(next).replace("-","")
+        let offset=0u64
+        loop {
+            if offset>10000 {return .None}
+            let query="{\"calendar\":\"$name\",\"calendar_identity\":\"$pin\",\"start\":\"${start}T000000Z\",\"end\":\"${end}T000000Z\",\"limit\":50,\"offset\":$offset}"
+            let page=ipc_object(call(mut c,"list_events",query) ?? return .None)
+            if page.is_empty() {return .None}
+            let rows=page.root().get("items") ?? return .None
+            if !rows.is_array() || rows.len()>50 {return .None}
+            let it=rows.elems()
+            while it.next(rows) is .Some(row) {
+                let id=text_value(row,"event_id")
+                if id=="" {return .None}
+                if seen.insert(id.clone()) {paths.push(move id)}
+            }
+            let more=page.root().get("more")?.as_bool() ?? return .None
+            if !more {break}
+            if rows.len()==0 {return .None}
+            offset+=rows.len()
+        }
+        lo=next
+    }
+    paths.sort()
+    .Some(move paths)
+}
+
+fn capture_backup(mut c:Client,b:BackupArgs,dates:Vec<str>,expected:Snapshot) -> Option<Snapshot> needs {std.sys.Clock,ToolIPC,std.os.Libc} {
+    let s=backup_binding(mut c,b) ?? return .None
+    if expected.owner!="" && !backup_pinned(s,expected) {return .None}
+    s.dates=dates.clone()
+    s.started=std.time.format_rfc3339(std.time.Timestamp {ns:std.time.wall_ns()})
+    let total=0u64
+    for name in b.names {
+        let bodies:Vec<str>=[]
+        if name=="contacts" {
+            let cards=verified_contacts(mut c) ?? return .None
+            for card in cards {total+=card.body.len();bodies.push(card.body.clone())}
+        } else {
+            let pin=s.pins.get(name) ?? return .None
+            let ids=backup_events(mut c,name,pin,dates) ?? return .None
+            for id in ids {
+                let content=backup_read(mut c,id,name,pin) ?? return .None
+                total+=content.len()
+                if total>268435456 {return .None}
+                bodies.push(move content)
+            }
+            let after=backup_events(mut c,name,pin,dates) ?? return .None
+            if std.json.encode(ids)!=std.json.encode(after) {return .None}
+        }
+        if total>268435456 {return .None}
+        s.parts.push(move bodies)
+    }
+    let last=backup_binding(mut c,b) ?? return .None
+    if !backup_pinned(last,s) {return .None}
+    s.finished=std.time.format_rfc3339(std.time.Timestamp {ns:std.time.wall_ns()})
+    .Some(move s)
+}

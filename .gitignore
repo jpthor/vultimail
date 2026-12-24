@@ -16,3 +16,5 @@ names.sqlite*
 *.review.json
 *.vmb
 dist/
+
+/native/tools/.blood/

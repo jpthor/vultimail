@@ -1,0 +1,173 @@
+namespace vmtools
+
+struct RestoreItem { id:u64, key:str, name:str, uid:str, body:str, safe:bool }
+struct BackupRecovery { items:Vec<RestoreItem>=[], skipped:u64=0, token:str="" }
+
+// Only identify records here. Let the owner validate and sign the original
+// unmodified content. Ambiguous or scheduled components are never submitted.
+fn restore_item(id:u64,name:str,body:str) -> Option<RestoreItem> {
+    let contact=name=="contacts"
+    let component=if contact {"VCARD"} else {"VEVENT"}
+    let outer=if contact {"VCARD"} else {"VCALENDAR"}
+    let uid=""
+    let safe=true
+    let count=0u64
+    let starts=0u64
+    let ends=0u64
+    let version=0u64
+    let full_name=false
+    let stack:Vec<str>=[]
+    let flat=body.replace("\r\n","\n").replace("\n ","").replace("\n\t","")
+    for line in flat.split("\n") {
+        if line=="" {continue}
+        let quote=false
+        let colon=0u64
+        for i in 0..line.len() {
+            if line.byte(i)=='"' {quote=!quote}
+            if !quote && line.byte(i)==':' {colon=i;break}
+        }
+        if colon==0 {return .None}
+        let header=line[0..colon].clone()
+        let fields=header.split(";")
+        let parts=fields[0].split(".")
+        let key=std.text.upper(parts[parts.len()-1])
+        let value=line[colon+1..line.len()]
+        if key=="BEGIN" {
+            let kind=std.text.upper(value)
+            if stack.is_empty() && (kind!=outer || count>0) {return .None}
+            if kind==component {
+                count+=1
+                if count>1 {safe=false}
+            } else if kind!=outer {safe=false}
+            stack.push(move kind)
+        } else if key=="END" {
+            let opened=stack.pop() ?? return .None
+            if opened!=std.text.upper(value) {return .None}
+        } else {
+            if stack.is_empty() {return .None}
+            if key=="METHOD" {safe=false}
+            if stack[stack.len()-1]!=component {continue}
+            if key=="UID" {
+                if value.trim()=="" || uid!="" && (count==1 || value!=uid) {return .None}
+                uid=value.clone()
+            }
+            if key=="VERSION" && (value=="3.0" || value=="4.0") {version+=1}
+            if key=="FN" && value.trim()!="" {full_name=true}
+            if key=="DTSTART" {starts+=1}
+            if key=="DTEND" {ends+=1}
+            if !contact {
+                match key {
+                    "ATTENDEE" | "RECURRENCE-ID" | "EXDATE" | "RDATE" | "RRULE" | "EXRULE" | "DURATION"=>{safe=false},
+                    _=>{},
+                }
+            }
+        }
+    }
+    if !stack.is_empty() || count==0 || uid=="" {return .None}
+    if contact {safe=safe && version==1 && full_name} else {safe=safe && starts==1 && ends==1}
+    let key="$name:$uid"
+    .Some(RestoreItem {id,key:move key,name:name.clone(),uid:move uid,body:body.clone(),safe})
+}
+
+fn recovery_plan(saved:Snapshot,current:Snapshot,digest:str,only:Vec<u64>) -> Option<BackupRecovery> {
+    if !backup_pinned(current,saved) || !is_digest(digest) {return .None}
+    let existing=Set.new<str>()
+    let hashes:Vec<str>=[]
+    for i in 0..current.names.len() {
+        let name=current.names[i]
+        let pin=current.pins.get(name) ?? return .None
+        hashes.push("$name:$pin")
+        for text in current.parts[i] {
+            let item=restore_item(0,name,text) ?? return .None
+            let _=existing.insert(item.key.clone())
+            hashes.push("$name:${digest_backup(text)}")
+        }
+    }
+    hashes.sort()
+    let candidates:Vec<RestoreItem>=[]
+    let counts=Set.new<str>()
+    let duplicates=Set.new<str>()
+    let id=0u64
+    let selected=0u64
+    for i in 0..saved.names.len() {
+        let name=saved.names[i]
+        for text in saved.parts[i] {
+            id+=1
+            if !current.names.contains(name) {continue}
+            let row=restore_item(id,name,text) ?? return .None
+            if !counts.insert(row.key.clone()) {let _=duplicates.insert(row.key.clone())}
+            if !only.is_empty() && !only.contains(id) {continue}
+            selected+=1
+            candidates.push(move row)
+        }
+    }
+    if !only.is_empty() && only.len()!=selected {return .None}
+    let plan=BackupRecovery {}
+    let ids:Vec<u64>=[]
+    for row in candidates {
+        if !row.safe || existing.contains(row.key) || duplicates.contains(row.key) {
+            plan.skipped+=1
+            continue
+        }
+        ids.push(row.id)
+        plan.items.push(row.clone())
+    }
+    plan.token=digest_backup("[$digest,${std.json.encode(hashes)},${std.json.encode(only)},${std.json.encode(ids)}]")
+    .Some(move plan)
+}
+
+fn restore_snapshot(mut c:Client,b:BackupArgs,s:Snapshot,digest:str) -> bool needs {ToolIPC,std.os.Libc,std.sys.Stdio,std.sys.Clock} {
+    let now=capture_backup(mut c,b,s.dates,s) ?? return false
+    let plan=recovery_plan(s,now,digest,b.only) ?? return false
+    std.sys.Stdio.write_out("Create ${plan.items.len()} missing records. Skipped ${plan.skipped}.\n") ?? return false
+    if b.approval=="" {
+        for item in plan.items {std.sys.Stdio.write_out("${item.id} ${item.name}\n") ?? return false}
+        if !plan.items.is_empty() {std.sys.Stdio.write_out("Review privately before --apply ${plan.token}\n") ?? return false}
+        return true
+    }
+    if plan.items.is_empty() || !std.crypto.ct_eq(plan.token,b.approval) {return false}
+    for row in plan.items {
+        let name=row.name
+        let pin=s.pins.get(name) ?? return false
+        let body=std.json.encode(row.body)
+        let tool=if name=="contacts" {"save_contact"} else {"save_event"}
+        let args=if name=="contacts" {"{\"vcard\":$body}"} else {
+            "{\"icalendar\":$body,\"calendar\":\"$name\",\"calendar_identity\":\"$pin\"}"
+        }
+        std.sys.Stdio.write_out("Restoring ${row.id} $name\n") ?? return false
+        let result=ipc_object(call(mut c,tool,args) ?? return false)
+        if result.is_empty() {return false}
+        let text=backup_read(mut c,text_value(result.root(),"path"),name,pin) ?? return false
+        let written=restore_item(row.id,name,text) ?? return false
+        if written.uid!=row.uid {return false}
+    }
+    std.sys.Stdio.write_out("Verified ${plan.items.len()} restored UIDs.\n") ?? return false
+    true
+}
+
+test "recovery rejects remapped accounts, duplicate and occupied UIDs and changed inventory" {
+    let pin=std.text.repeat("a",64)
+    let body="BEGIN:VCARD\r\nVERSION:4.0\r\nUID:a\r\nFN:A\r\nEND:VCARD\r\n"
+    let other=body.replace("UID:a","UID:b")
+    let s=Snapshot {owner:pin.clone(),names:["contacts"],parts:[[body.clone(),body.clone(),other.clone()]]}
+    s.pins.insert("contacts",pin.clone())
+    let now=s.clone()
+    now.parts=[[]]
+    let p=recovery_plan(s,now,pin,[]) ?? {assert false;return}
+    assert p.items.len()==1 && p.items[0].id==3 && p.skipped==2
+    assert recovery_plan(s,now,pin,[4]).is_none()
+    now.parts=[[other.clone()]]
+    let changed=recovery_plan(s,now,pin,[]) ?? {assert false;return}
+    assert changed.token!=p.token && changed.items.is_empty()
+    now.pins.insert("contacts",std.text.repeat("b",64))
+    assert recovery_plan(s,now,pin,[]).is_none()
+}
+
+@tag("generated")
+test "meeting and recurrence components cannot trigger automatic recovery" (seed:u64, mut tape:std.Tape) {
+    let forbidden=["ATTENDEE;CN=\"test:alias\":mailto:x@example.invalid","METHOD:REQUEST","RRULE:FREQ=DAILY","RECURRENCE-ID:x","BEGIN:VALARM\r\nEND:VALARM"]
+    let extra=forbidden[tape.pick(forbidden.len())]
+    let body="BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:$seed\r\nDTSTART:20261224T000000Z\r\nDTEND:20261224T001000Z\r\n$extra\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+    let item=restore_item(1,"default",body) ?? {assert false;return}
+    assert !item.safe
+}
