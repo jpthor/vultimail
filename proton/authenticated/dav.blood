@@ -27,7 +27,6 @@ fn forget_handle(mut a:Account,token:str) {
     let _=a.handle_index.remove(fixture_digest("${a.seed}:$pair"))
     let _=a.handles.remove(token)
     let _=a.handles.remove("range:$token")
-    let _=a.handles.remove("rsvp:$token")
 }
 
 priv fn cache_handle(mut a:Account,pair:str,limit:u64) -> str {
@@ -58,7 +57,6 @@ test "handle eviction preserves the recent entry and retires all associated stat
     let one=cache_handle(mut a,"contact:one",2)
     let two=cache_handle(mut a,"event-default:two",2)
     a.handles.insert("range:$two","time")
-    a.handles.insert("rsvp:$two","review")
     assert cache_handle(mut a,"contact:one",2)==one
     let three=cache_handle(mut a,"mail-0:three",2)
     assert three!="" && a.handles.len()==2 && a.handles.lookup(two).is_none()

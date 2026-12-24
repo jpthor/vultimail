@@ -3,13 +3,15 @@
 package main
 
 import (
+	"encoding/json"
+	"os"
 	"strings"
 	"testing"
 )
 
 func TestCalendarWorkflows(t *testing.T) {
 	const sender = "fixture@example.invalid"
-	_, write, call := startDriveFixture(t, record{"calendar_id": "primary", "calendars": record{"calendar-1": "other"}, "worker_calendar": true, "worker_event_edit": true, "worker_rsvp": true, "senders": []string{sender}})
+	dir, write, call := startDriveFixture(t, record{"calendar_id": "primary", "calendars": record{"calendar-1": "other"}, "worker_calendar": true, "worker_event_edit": true, "worker_rsvp": true, "senders": []string{sender}})
 	write("calendars.json", record{"Code": 1000, "Calendars": []record{{"ID": "primary"}, {"ID": "other"}, {"ID": "secret"}}})
 	list := call("list_calendars", record{"supports_pins": true})
 	if list == nil {
@@ -46,8 +48,24 @@ func TestCalendarWorkflows(t *testing.T) {
 	if call("rsvp_event", reply) != nil {
 		t.Fatal("stale RSVP")
 	}
+	newTag := call("get_event", record{"event_id": handle})["snapshot"]
+	if newTag == get["snapshot"] || call("rsvp_event", reply) != nil {
+		t.Fatal("new read revived stale approval")
+	}
+	reply["snapshot"] = newTag
+	write("rsvp.json", record{"Code": 1000})
 	member["Status"] = 3
-	write("event.json", record{"Code": 1000, "Event": event})
+	write("post_rsvp.json", record{"Code": 1000, "Event": event})
+	if r := call("rsvp_event", reply); r["verified"] != true || r["response"] != "ACCEPTED" {
+		t.Fatal("RSVP not verified", r)
+	}
+	var change record
+	if json.Unmarshal(fixture[[]byte](t)(os.ReadFile(dir+"/rsvp.request")), &change) != nil || change["Status"] != float64(3) || change["UpdateTime"] == nil {
+		t.Fatal("wrong RSVP request")
+	}
+	if call("rsvp_event", reply) != nil {
+		t.Fatal("replayed RSVP")
+	}
 	bound := record{"action": "read_event", "fields": record{"path": handle}, "identity": pins["default"]}
 	if call("bound_calendar", bound) != nil {
 		t.Fatal("cross-calendar read")

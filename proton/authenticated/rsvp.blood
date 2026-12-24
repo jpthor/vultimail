@@ -70,8 +70,14 @@ fn attendee_status(event:std.json.DocNode,card:str,attendee:str) -> Option<Atten
     found
 }
 
+// Bind the review to the provider attendance state, which may change
+// independently of the iCalendar body. A new read cannot revive a stale tag.
+fn reply_snapshot(handle:str,etag:str,event:std.json.DocNode) -> str {
+    fixture_digest("$handle:$etag:${fixture_digest(event.encode())}")
+}
+
 fn respond_event(mut a:Account,args:std.json.DocNode) -> str needs {std.sys.Clock,Vault,ProtonCurl,std.sys.Random} {
-    if !a.worker_calendar || !a.worker_rsvp || !owner_fields(args,["event_id","snapshot","attendee","response"]) {return "null"}
+    if !a.worker_calendar || !a.worker_event_edit || !a.worker_rsvp || !owner_fields(args,["event_id","snapshot","attendee","response"]) {return "null"}
     let handle=provider_string(args,"event_id")
     let attendee=provider_string(args,"attendee")
     let snapshot=provider_string(args,"snapshot")
@@ -98,15 +104,13 @@ fn respond_event(mut a:Account,args:std.json.DocNode) -> str needs {std.sys.Cloc
         let .Some(event)=doc.root().get("Event") else {return "null"}
         let current=attendee_status(event,card,attendee) ?? return "null"
         if step==0 {
-            if (a.handles.get("rsvp:$handle") ?? "")!="$snapshot:${fixture_digest(event.encode())}" {return "null"}
             let series=read_series(mut a,handle,card) ?? return "null"
-            if fixture_digest(series.content)!=snapshot {return "null"}
+            if !std.crypto.ct_eq(reply_snapshot(handle,fixture_digest(series.content),event),snapshot) {return "null"}
         } else if current.id!=prior {return "null"}
         if current.status==status {return "{\"attendee\":${quoted(attendee)},\"response\":\"$response\",\"verified\":true}"}
         if step!=0 || current.comment {return "null"}
         prior=current.id.clone()
         let body="{\"Status\":$status,\"UpdateTime\":${std.time.wall_ns()/1000000000},\"Comment\":null}"
-        a.handles.insert("rsvp:$handle","")
         if !successful(http_write(a.uid,a.access,"PUT","$path/attendees/$prior",body)) {return "null"}
     }
     "null"

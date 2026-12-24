@@ -170,7 +170,12 @@ uint64_t vm_proton_https(const uint8_t *uid, size_t uid_len,
         else if (contains(route,len,"/bootstrap")) file = "bootstrap";
         else if (contains(route,len,"/events?")) file = "events";
         else if (EQ(route,len,"/calendar/v1/fixture-calendar/events/detached-one")) file = "detached_one";
-        else if (contains(route,len,"/events/")) file = "event";
+        else if (contains(route,len,"/events/")) {
+            file="event";
+            char path[4096]; struct stat st;
+            int n=snprintf(path,sizeof path,"%s/rsvp.request",dir);
+            if(n>0 && (size_t)n<sizeof path && !stat(path,&st)) file="post_rsvp";
+        }
     }
     if (!file) return 0;
     const char *enroll = getenv("VM_ENROLL_FIXTURE");

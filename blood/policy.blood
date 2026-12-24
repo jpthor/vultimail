@@ -28,6 +28,8 @@ priv fn enabled(scope: Scope, name: str) -> bool {
             scope.grants.contains("content") && scope.grants.contains("folders")
             && (name != "backfill_filter" || scope.grants.contains("organize")),
         "reply_all" => scope.grants.contains("content"),
+        "rsvp_event" => !scope.senders.is_empty() && scope.grants.contains("event_edit"),
+        "check_availability" => !scope.senders.is_empty(),
         "schedule_email" => scope.grants.contains("send"),
         "merge_contact_batch" | "list_contact_snapshots" | "undo_contact_batch" =>
             scope.grants.contains("contact_details"),
@@ -219,4 +221,13 @@ test "an edit grant can withhold calendar deletion from tools and invitations" {
     let legacy=parse_scope(raw.replace(",\"event_delete\":false",""))
     assert visible(legacy,"delete_event") && invitation_actions(legacy).contains("delete_event")
     assert !parse_scope(raw.replace("false","1")).ok
+}
+
+test "RSVP discovery requires an approved address and event review access" {
+    let raw=r#"{"backend":"protonlite","protonlite":{"uid":1,"token":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","services":["calendar"],"grants":["rsvp"],"senders":["fixture@example.invalid"]}}"#
+    let busy=parse_scope(raw)
+    assert visible(busy,"check_availability") && !visible(busy,"rsvp_event")
+    let review=parse_scope(raw.replace("\"rsvp\"","\"rsvp\",\"event_edit\""))
+    assert visible(review,"get_event") && visible(review,"rsvp_event")
+    assert !visible(parse_scope(raw.replace("\"fixture@example.invalid\"","")),"check_availability")
 }

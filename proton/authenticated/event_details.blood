@@ -35,7 +35,9 @@ fn event_ops(mut a:Account,op:str,args:std.json.DocNode) -> str needs {std.os.Li
         let doc=obj(raw)
         let .Some(row)=doc.root().get("Event") else {return "null"}
         let snapshot=fixture_digest(series.content)
-        if a.worker_rsvp {a.handles.insert("rsvp:$handle","$snapshot:${fixture_digest(row.encode())}")}
+        if a.worker_rsvp && unsigned_arg(row,"IsOrganizer",1)==0 {
+            snapshot=reply_snapshot(handle,snapshot,row)
+        }
         return event_details(card,snapshot,row)
     }
     let fields=args.encode()
