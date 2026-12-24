@@ -41,6 +41,13 @@ fn single_change(before:Scope,next:Scope,op:str) -> bool {
     next.grants.len()==before.grants.len()+1 && std.json.encode(before.grants)==std.json.encode(remaining)
 }
 
+// Discovery suppresses grants for disabled services. The administrator
+// must still preserve them across unrelated owner handoffs.
+fn declared_grants(cfg:std.json.DocNode) -> Option<Vec<str>> {
+    if cfg.get("grants") is .Some(g) {return .Some(std.json.decode<Vec<str>>(g.encode()) ?? return .None)}
+    .Some([])
+}
+
 // A separate one-use administrator action. Only the alias credential and
 // permissions can be attached. Owner handoffs cannot modify those settings.
 fn revised_policy(old:str,op:str,data:str) -> Option<str> {
@@ -58,7 +65,15 @@ fn revised_policy(old:str,op:str,data:str) -> Option<str> {
         let next=parse_scope(data)
         if !single_change(before,next,op) || next.sl_token!="" {return .None}
         let handoff=std.json.Doc.parse(data) ?? return .None
-        let cfg=handoff.root().get("protonlite")?.encode()
+        let proposed=handoff.root().get("protonlite")?
+        let original=declared_grants(doc.root().get("protonlite")?)?
+        let retained:Vec<str>=[]
+        let requested=declared_grants(proposed)?
+        for grant in requested {
+            if op!="--enable-filters" || grant!="filters" {retained.push(grant.clone())}
+        }
+        if std.json.encode(retained)!=std.json.encode(original) {return .None}
+        let cfg=proposed.encode()
         let extra=""
         if doc.root().get("simplelogin") is .Some(sl) {extra=",\"simplelogin\":${sl.encode()}"}
         result="{\"backend\":\"protonlite\",\"protonlite\":$cfg$extra}"
@@ -121,6 +136,12 @@ test "administrator changes preserve the owner, existing grants and alias policy
     let changed=revised_policy(linked,"--refresh-senders",add) ?? {assert false;return}
     assert parse_scope(changed).sl_write && parse_scope(changed).senders.len()==2
     assert revised_policy(linked,"--refresh-senders",add.replace("content","send")).is_none()
+    let dormant=raw.replace("content",r#"content","contact_edit"#)
+    let extended=add.replace("content",r#"content","contact_edit"#)
+    assert revised_policy(dormant,"--refresh-senders",extended).is_some()
+    assert revised_policy(dormant,"--refresh-senders",add).is_none()
+    assert revised_policy(raw,"--refresh-senders",extended).is_none()
+    assert revised_policy(raw,"--enable-filters",dormant.replace("content",r#"content","filters"#)).is_none()
     assert revised_policy(linked,"--enable-filters",raw.replace("\"content\"","\"content\",\"filters\"")).is_some()
     assert revised_policy(linked,"--enable-filters",raw.replace("content","filters")).is_none()
 }
