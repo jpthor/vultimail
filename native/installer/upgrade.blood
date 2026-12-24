@@ -164,6 +164,7 @@ fn switch_release(dir:str,files:Vec<ReleaseFile>,rollback:bool) -> bool needs {s
 
 fn upgrade(action:str) -> bool needs {std.os.Libc,std.sys.Process,std.sys.Stdio} fails {std.os.Errno} {
     let base="/opt/vultimail-native"
+    if std.os.exists("$base/container")? {return false}
     if !trusted_release_dir(base,false)? || !trusted_release_dir("$base/libexec",false)? {return false}
     let marker=root_file("$base/installation")?
     let parts=marker.split(" ")

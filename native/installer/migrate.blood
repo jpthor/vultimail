@@ -33,22 +33,22 @@ fn legacy_scope() -> Scope needs { std.os.Libc } fails { std.os.Errno } {
     parse_scope(root_file("/etc/vultimail/config.json")?)
 }
 
-fn legacy_host(bot:str,uid:str) -> bool needs { std.os.Libc, std.sys.Process } fails { std.os.Errno } {
+fn legacy_host(bot:str,uid:str,container:bool) -> bool needs { std.os.Libc, std.sys.Process } fails { std.os.Errno } {
     let old=legacy_scope()?
     if !old.ok || std.json.encode(old.uid)!=uid { return false }
     let groups=output(["/usr/bin/id","-Gn",bot.clone()]) ?? return false
     if !groups.split(" ").contains("vultimail-clients") { return false }
     let dir=std.os.lstat("/var/lib/vultimail-protonlite")?
     if std.sys.stat_mode(dir)!=0o040711 || std.json.encode(std.sys.stat_uid(dir))!=uid { return false }
-    for unit in ["vultimail.socket","vultimail@.service"] {
-        if !std.os.exists("/etc/systemd/system/$unit")? { return false }
+    if !container {
+        for unit in ["vultimail.socket","vultimail@.service"] {
+            if !std.os.exists("/etc/systemd/system/$unit")? { return false }
+        }
     }
     // Migration keeps the current relay until an administrator cuts over.
     let relay="/usr/local/bin/vultimail-mcp"
     if !release_file(relay,"755")? {return false}
-    if output(["/usr/bin/cmp","-s","vultimail-mcp",relay.clone()]).is_some() {return true}
-    let digest=output(["/usr/bin/sha256sum",relay.clone()]) ?? return false
-    digest.starts_with("841da5787d389f3f951c38fa1e4acd545473d8ba3c7868b63fea48dd60904b56  ")
+    (!container && matches_release("vultimail-mcp",relay)) || python_relay(relay)
 }
 
 fn narrower(old:Scope, next:Scope) -> bool {
@@ -95,8 +95,14 @@ fn admin(op:str) -> bool needs { std.sys.Stdio, std.os.Libc } fails { std.os.Err
     while input.len()<=65536 && std.sys.Stdio.read_in_max(mut input,65537-input.len())?>0 {}
     if input.len()>65536 {return false}
     let data=input.to_str() ?? return false
+    let container=std.os.exists("/opt/vultimail-native/container")?
+    if container && op=="--attach-simplelogin" {
+        let proposed=revised_policy(root_file(dest)?,op,data) ?? return false
+        if !exact_container(legacy_scope()?,parse_scope(proposed)) {return false}
+    }
     if policy_command(op) {return change_access(dest,parts[0],op,data)?}
     let next=parse_scope(data)
+    if container && !exact_worker(old,next) {return false}
     if !next.ok || std.json.encode(next.uid)!=parts[0] || next.token==std.text.repeat("0",64) ||
        !alias_ready(data,next) || (migration && !narrower(old,next)) {return false}
     create_private("/etc/$name/config.json",data)?

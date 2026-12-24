@@ -1,0 +1,167 @@
+namespace vminstall
+
+fn python_relay(path:str) -> bool needs {std.sys.Process} {
+    let digest=output(["/usr/bin/sha256sum",path.clone()]) ?? return false
+    digest.starts_with("841da5787d389f3f951c38fa1e4acd545473d8ba3c7868b63fea48dd60904b56  ")
+}
+
+// The migration gate compares sets, without accepting duplicates or dropping
+// a grant to compensate for a changed service. Order can change on enrollment.
+fn same_set(old:Vec<str>,next:Vec<str>) -> bool {
+    if old.len()!=next.len() {return false}
+    let seen:Vec<str>=[]
+    for item in old {
+        if !next.contains(item) || seen.contains(item) {return false}
+        seen.push(item.clone())
+    }
+    true
+}
+
+fn exact_worker(old:Scope,next:Scope) -> bool {
+    old.ok && next.ok && old.uid==next.uid && old.token!=next.token &&
+    old.sl_token!=next.token && next.token!=std.text.repeat("0",64) &&
+    old.event_delete==next.event_delete && !next.grants.contains("acl") &&
+    same_set(old.grants,next.grants) && same_set(old.services,next.services) &&
+    same_set(old.folders,next.folders) && same_set(old.senders,next.senders)
+}
+
+fn exact_container(old:Scope,next:Scope) -> bool {
+    exact_worker(old,next) && alias_token(next) &&
+    (old.sl_token=="")==(next.sl_token=="") &&
+    (next.sl_token=="" || (next.sl_token!=old.token && next.sl_token!=old.sl_token)) &&
+    old.sl_write==next.sl_write && old.sl_forwarding==next.sl_forwarding && old.sl_delete==next.sl_delete
+}
+
+fn absent(path:str) -> bool needs {std.os.Libc,std.sys.Process} fails {std.os.Errno} {
+    !std.os.exists(path)? && output(["/usr/bin/test","-L",path.clone()]).is_none()
+}
+
+fn deploy_container(bot:str,uid:str) -> bool needs {std.os.Libc,std.sys.Process,std.sys.Stdio} fails {std.os.Errno} {
+    let base="/opt/vultimail-native"
+    let config="/etc/vultimail-native"
+    let relay="/usr/local/bin/vultimail-mcp"
+    let account="vultimail-native-worker"
+    if !legacy_host(bot,uid,true)? || !absent(base)? || !absent(config)? ||
+       !trusted_release_dir("/usr/local/bin",false)? ||
+       output(["/usr/bin/getent","passwd",account.clone()]).is_some() ||
+       output(["/usr/bin/getent","group",account.clone()]).is_some() {return false}
+    if legacy_scope()?.sl_token!="" {
+        let st=std.os.lstat("/var/lib/vultimail-simplelogin")?
+        if std.sys.stat_mode(st)!=0o040711 || std.json.encode(std.sys.stat_uid(st))!=uid {return false}
+    }
+    for path in ["/usr/bin/gpg","/usr/share/zoneinfo/UTC","/usr/sbin/useradd","/usr/sbin/nologin","libexec/vultimail-container"] {
+        if !std.os.exists(path)? {return false}
+    }
+    // Never stop the Python stack, traverse the owner's home or replace
+    // /usr/local/bin during provisioning. Retain a protected rollback copy.
+    if !run(["/usr/bin/mkdir","-m755",base.clone()]) ||
+       !run(["/usr/bin/mkdir","-m700",config.clone(),"$base/relays"]) ||
+       !run(["/usr/bin/mkdir","-m755","$base/libexec","$base/licenses"]) ||
+       !run(["/usr/bin/cp","-R","licenses/.","$base/licenses/"]) ||
+       !release_copy("install","$base/install","755") ||
+       !release_copy(relay,"$base/relays/legacy","755") || !python_relay("$base/relays/legacy") ||
+       !release_copy("vultimail-mcp","$base/relays/native","755") ||
+       !matches_release("vultimail-mcp","$base/relays/native") {return false}
+    let digest=output(["/usr/bin/sha256sum","$base/relays/native"]) ?? return false
+    if !create_private("$base/relays/native.sha256",digest)? {return false}
+    for bin in ["vultimail-blood","vultimail-auth","vultimail-aliases","vultimail-dav-blood","vultimail-tools","vultimail-container"] {
+        if !release_copy("libexec/$bin","$base/libexec/$bin","755") {return false}
+    }
+    if !run(["/usr/sbin/useradd","--system","--user-group","--no-create-home","--home-dir","/nonexistent","--shell","/usr/sbin/nologin",account.clone()]) {return false}
+    let worker=output(["/usr/bin/id","-u",account.clone()]) ?? return false
+    if !release_owner(worker) || worker==uid || !create_private("$base/container","$worker $uid")? ||
+       !create_private("$base/installation","$uid vultimail-native")? {return false}
+    std.sys.Stdio.eprintln("Installed container services with worker_uid=$worker. Existing relay and services are unchanged. Complete private enrollment and policy checks before switching.")
+    true
+}
+
+// The root administrator drains the old service and releases the socket
+// first. Do not unlink a socket owned by another process. The reverse path
+// remains available even if native credentials are absent or unreadable.
+fn container_action(op:str) -> bool needs {std.os.Libc,std.sys.Process,std.sys.Stdio} fails {std.os.Errno} {
+    let base="/opt/vultimail-native"
+    let config="/etc/vultimail-native"
+    let relay="/usr/local/bin/vultimail-mcp"
+    let old="$base/relays/legacy"
+    let native="$base/relays/native"
+    if !trusted_release_dir(base,false)? || !trusted_release_dir("$base/relays",true)? ||
+       !trusted_release_dir(config,true)? || !trusted_release_dir("/usr/local/bin",false)? {return false}
+    let lock=std.os.open(config,std.os.O_RDONLY | std.os.O_CLOEXEC | std.os.o_nofollow(),0)?
+    defer std.os.close(move lock)?
+    std.os.flock(lock,.ExclusiveNonBlocking)?
+    let saved=root_file("$base/container")?.split(" ")
+    if saved.len()!=2 || !release_owner(saved[0]) || !release_owner(saved[1]) ||
+       root_file("$base/installation")?!="${saved[1]} vultimail-native" ||
+       !release_file(old,"755")? || !python_relay(old) ||
+       !release_file(relay,"755")? {return false}
+    let rollback=op=="--restore-container"
+    let digest=root_file("$base/relays/native.sha256")?
+    if digest.len()<66 {return false}
+    let before=output(["/usr/bin/sha256sum",relay.clone()]) ?? return false
+    if rollback {
+        // A damaged staged binary must not prevent restoration of the
+        // known legacy relay over an unchanged native installation.
+        if !before.starts_with(digest[0..66]) {return false}
+    } else {
+        if !release_file(native,"755")? {return false}
+        let staged=output(["/usr/bin/sha256sum",native.clone()]) ?? return false
+        if staged!=digest {return false}
+        let worker=output(["/usr/bin/id","-u","vultimail-native-worker"]) ?? return false
+        let legacy=legacy_scope()?
+        let data=root_file("$config/config.json")?
+        let deployed=parse_scope(data)
+        if worker!=saved[0] || std.json.encode(legacy.uid)!=saved[1] ||
+           !alias_ready(data,deployed) || !exact_container(legacy,deployed) {return false}
+        if op=="--check-container" {
+            std.sys.Stdio.eprintln("Container scope matches: ${legacy.grants.len()} grants, ${legacy.senders.len()} senders, ${legacy.folders.len()} folders. Service and alias permissions match.")
+            return true
+        }
+        if op!="--switch-container" || !absent("$config/config.json.previous")? || !absent("$config/config.json.proposed")? {return false}
+    }
+    if !absent("/run/vultimail.sock")? {return false}
+    let to=if rollback {old.clone()} else {native.clone()}
+    if !rollback && !matches_release(relay,old) {return false}
+    let tmp=output(["/usr/bin/mktemp","$relay.container-XXXXXXXXXX"]) ?? return false
+    if !release_copy(to,tmp,"755") || !matches_release(to,tmp) ||
+       output(["/usr/bin/sha256sum",relay.clone()])!=.Some(before.clone()) ||
+       !absent("/run/vultimail.sock")? {
+        std.os.unlink(tmp)?
+        return false
+    }
+    std.os.rename(tmp,relay)?
+    std.os.sync_dir("/usr/local/bin")?
+    std.sys.Stdio.eprintln("Relay replaced. No service was started or stopped.")
+    true
+}
+
+test "container policy equality pins grant names, senders, aliases and independent fresh tokens" {
+    let old=Scope {ok:true,uid:22,grants:["send","draft"],senders:["a@example.org"],token:std.text.repeat("a",64),sl_token:std.text.repeat("b",64),sl_write:true}
+    let next=old.clone()
+    next.token=std.text.repeat("c",64)
+    next.sl_token=std.text.repeat("d",64)
+    next.grants=["draft","send"]
+    assert exact_container(old,next)
+    next.sl_forwarding=true
+    assert !exact_container(old,next)
+    next.sl_forwarding=false
+    next.sl_token=old.sl_token.clone()
+    assert !exact_container(old,next)
+    next.sl_token=std.text.repeat("d",64)
+    next.senders=["b@example.org"]
+    assert !exact_container(old,next)
+    next.senders=old.senders.clone()
+    next.grants=["send","filters"]
+    assert !exact_container(old,next)
+    next.grants=["send"]
+    assert !exact_container(old,next)
+    assert !same_set(["send","send"],["send","draft"])
+    assert !same_set(["send","draft"],["send","send"])
+}
+
+@tag("generated")
+test "container grant substitution cannot preserve authorization" (seed:u64, mut tape:std.Tape) {
+    let i=std.json.encode(tape.pick(65536))
+    let grant="fixture-$i"
+    assert same_set([grant.clone(),"send"],["send",grant.clone()])
+    assert !same_set([grant.clone(),"send"],["send","fixture-$i-changed"])
+}
