@@ -67,8 +67,14 @@ fn drive_store_file(mut a: Account,path: str,encoded: str,mime: str) -> str need
     if !a.drive_grants.contains("upload") || a.drive_root=="" || encoded=="" || encoded.len()>6990508 ||
        mime=="" || mime.len()>255 || clean_text(mime,255)!=mime {return "null"}
     let .Some((folder,name))=drive_split(path) else {return "null"}
-    if drive_rpc("validate","\"Block\":${quoted(encoded)}")!="ok" {return "null"}
     let .Some(parent)=drive_folder(mut a,folder) else {return "null"}
+    drive_store_in(mut a,parent,name,encoded,mime)
+}
+
+fn drive_store_in(mut a: Account,parent: DriveNode,name: str,encoded: str,mime: str) -> str needs { Vault, ProtonCurl, std.sys.Random } {
+    if !a.drive_grants.contains("upload") || !drive_filename(name) || encoded=="" || encoded.len()>6990508 ||
+        mime=="" || mime.len()>255 || clean_text(mime,255)!=mime {return "null"}
+    if drive_rpc("validate","\"Block\":${quoted(encoded)}")!="ok" {return "null"}
     let .Some(rows)=drive_children(mut a,parent) else {return "null"}
     for row in rows {if filter_fold(row.name)==filter_fold(name) {return "null"}}
     let base="/drive/shares/${parent.share}"

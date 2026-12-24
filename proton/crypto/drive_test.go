@@ -85,6 +85,20 @@ func TestDriveFixture(t *testing.T) {
 	folder := record{"State": 1, "Type": 1, "LinkID": "F", "Name": driveWrap(node, []byte("Folder"), address), "NodeKey": nested, "NodePassphrase": driveWrap(node, []byte("pass-nested"), nil), "FolderProperties": record{"NodeHashKey": driveWrap(sub, []byte("nested-hash"), sub)}}
 	write("/drive/shares/S/folders/R/children?Page=0&PageSize=100", record{"Links": []record{file, folder, {"State": 0}}})
 	write("/drive/shares/S/folders/F/children?Page=0&PageSize=100", record{"Links": []record{{"State": 1, "LinkID": "child", "Type": 2, "Name": driveWrap(sub, []byte("Nested.txt"), address)}}})
+	if _, ok := policy["drive_shares"]; ok {
+		public, audience := key("public")
+		versions, archive := key("versions")
+		newFolder := func(name, id, keyName, key string, parent, child *pgp.KeyRing) record {
+			return record{"State": 1, "Type": 1, "LinkID": id, "Name": driveWrap(parent, []byte(name), address), "NodeKey": key, "NodePassphrase": driveWrap(parent, []byte("pass-"+keyName), nil), "FolderProperties": record{"NodeHashKey": driveWrap(child, []byte("folder-hash"), child)}}
+		}
+		write("/drive/shares/S/folders/R/children?Page=0&PageSize=100", record{"Links": []record{folder, newFolder("Public", "P", "public", public, node, audience)}})
+		file["Name"] = driveWrap(sub, []byte("sample.txt"), address)
+		file["NodePassphrase"] = driveWrap(sub, []byte("pass-file"), nil)
+		write("/drive/shares/S/folders/F/children?Page=0&PageSize=100", record{"Links": []record{file, newFolder("VultiMail Versions", "T", "versions", versions, sub, archive)}})
+		for _, id := range []string{"T", "P"} {
+			write("/drive/shares/S/folders/"+id+"/children?Page=0&PageSize=100", record{"Links": []record{}})
+		}
+	}
 	blocks := []record{}
 	for i, part := range []string{"first ", "second!"} {
 		url := fmt.Sprintf("https://cdn.proton.me/%d", i)

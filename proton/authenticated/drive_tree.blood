@@ -13,7 +13,7 @@ struct DriveRow {
 
 fn drive_rpc(kind: str, fields: str) -> str needs { Vault } {
     let data = "{\"Kind\":${quoted(kind)},$fields}"
-    let small = kind=="open" || kind=="validate"
+    let small = kind=="open" || kind=="validate" || kind=="timestamp"
     vault_call("{\"op\":\"drive_crypto\",\"Data\":${quoted(data)}}", if small { 16384 } else { 8388608 })
 }
 
@@ -44,7 +44,7 @@ fn drive_unseal(key: str, data: str) -> str needs { Vault } {
 }
 
 fn drive_filename(name: str) -> bool {
-    safe_path(name) && !name.contains("/") && name==name.trim()
+    std.text.char_count(name)<=255 && safe_path(name) && !name.contains("/") && name==name.trim()
 }
 
 fn drive_path(path: str) -> bool {
@@ -165,6 +165,11 @@ fn drive_child_key(parent: DriveNode, link: std.json.DocNode) -> str needs { Vau
 fn drive_folder(mut a: Account, folder: str) -> Option<DriveNode> needs { Vault, ProtonCurl, std.sys.Random } {
     if a.drive_root=="" || (folder!="" && !a.drive_grants.contains("tree")) || !drive_path(folder) {return .None}
     let path=if a.drive_root=="/" {folder.clone()} else if folder=="" {a.drive_root.clone()} else {drive_join(a.drive_root,folder)}
+    drive_absolute_folder(mut a,path)
+}
+
+// Only the selected tree and validated policy targets may be resolved here.
+fn drive_absolute_folder(mut a: Account,path: str) -> Option<DriveNode> needs { Vault, ProtonCurl, std.sys.Random } {
     if !drive_path(path) {return .None}
     let .Some(node)=drive_root_node(mut a) else {return .None}
     if path!="" {

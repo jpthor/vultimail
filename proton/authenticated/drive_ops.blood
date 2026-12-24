@@ -2,6 +2,8 @@ namespace proton
 
 fn drive_operation(op: str, args: std.json.DocNode) -> bool {
     match op {
+        "list_file_versions" | "snapshot_file" | "restore_file_version" |
+        "list_share_destinations" | "list_shared_files" | "share_file" | "unshare_file" => true,
         "probe" => provider_string(args,"service")=="drive",
         "drive" | "search_files" | "download_file" | "upload_file" |
         "create_folder" | "rename_file" | "trash_file" | "copy_file" => true,
@@ -11,6 +13,8 @@ fn drive_operation(op: str, args: std.json.DocNode) -> bool {
 
 fn drive_permitted(grants: Vec<str>, op: str) -> bool {
     match op {
+        "list_file_versions" | "snapshot_file" | "restore_file_version" => drive_copy_scope(grants) && grants.contains("tree_write"),
+        "list_share_destinations" | "list_shared_files" | "share_file" | "unshare_file" => drive_copy_scope(grants) && grants.contains("shares"),
         "probe" | "drive" => true,
         "search_files" => grants.contains("tree"),
         "download_file" => grants.contains("download"),
@@ -78,6 +82,7 @@ priv fn drive_listing(mut a: Account, op: str, args: std.json.DocNode) -> str ne
         let path=queue[i].clone()
         let .Some(folder)=drive_folder(mut a,path) else {return "null"}
         let .Some(rows)=drive_children(mut a,folder) else {return "null"}
+        if probe && !drive_probe_shares(mut a) {return "null"}
         if probe {return r#"{"ok":true}"#}
         for n in drive_sorted(rows) {
             if n>=rows.len(){return "null"}
@@ -120,7 +125,7 @@ fn drive_new(folder: DriveNode, name: str, kind: str) -> str needs { Vault } {
     drive_rpc(kind,"\"Node\":${folder.key},\"Signer\":${folder.signer},\"Name\":${quoted(name)},\"Data\":${quoted(folder.hash_key)}")
 }
 
-priv fn drive_change(mut a: Account, op: str, args: std.json.DocNode) -> str needs { Vault, ProtonCurl, std.sys.Random } {
+fn drive_change(mut a: Account, op: str, args: std.json.DocNode) -> str needs { Vault, ProtonCurl, std.sys.Random } {
     let creating=op=="create_folder"
     if creating && !owner_fields(args,["name"]) {return "null"}
     if op=="rename_file" && !owner_fields(args,["path","file_id","new_name"]){return "null"}
@@ -177,6 +182,8 @@ fn drive_request(mut a: Account, op: str, args: std.json.DocNode) -> str needs {
             if result=="" {"null"} else {move result}
         },
         "copy_file" | "upload_file" => drive_upload(mut a,op,args),
+        "list_file_versions" | "snapshot_file" | "restore_file_version" => drive_versions(mut a,op,args),
+        "list_share_destinations" | "list_shared_files" | "share_file" | "unshare_file" => drive_publish(mut a,op,args),
         _=>"null",
     }
 }
@@ -196,9 +203,11 @@ struct DriveAccess {
     download: bool = false,
     upload: bool = false,
     edit: bool = false,
+    versions: bool = false,
+    shares: bool = false,
 }
 @derive(Copy)
-enum DriveAction { Tree, Download, Upload, Edit }
+enum DriveAction { Tree, Download, Upload, Edit, Versions, Shares }
 struct DriveModel {}
 
 impl verify.Model<DriveAccess,DriveAction> for DriveModel {
@@ -208,6 +217,8 @@ impl verify.Model<DriveAccess,DriveAction> for DriveModel {
         out.push(.Download)
         out.push(.Upload)
         out.push(.Edit)
+        out.push(.Versions)
+        out.push(.Shares)
     }
     fn step(_m: Self,state: DriveAccess,action: DriveAction) -> Option<DriveAccess> {
         let next=state
@@ -216,6 +227,8 @@ impl verify.Model<DriveAccess,DriveAction> for DriveModel {
             .Download => {next.download = !state.download},
             .Upload => {next.upload = !state.upload},
             .Edit => {next.edit = !state.edit},
+            .Versions => {next.versions = !state.versions},
+            .Shares => {next.shares = !state.shares},
         }
         .Some(next)
     }
@@ -225,6 +238,19 @@ impl verify.Model<DriveAccess,DriveAction> for DriveModel {
         if state.download {grants.push("download")}
         if state.upload {grants.push("upload")}
         if state.edit {grants.push("file_edit")}
+        if state.versions {grants.push("tree_write")}
+        if state.shares {grants.push("shares")}
+        let copy=state.tree && state.download && state.upload && state.edit
+        for name in ["list_share_destinations","list_shared_files","share_file","unshare_file"] {
+            if drive_permitted(grants,name)!=(copy && state.shares) {
+                broken.push(verify.FailureId.invariant("drive",.Custom("incorrect sharing scope")))
+            }
+        }
+        for name in ["list_file_versions","snapshot_file","restore_file_version"] {
+            if drive_permitted(grants,name)!=(copy && state.versions) {
+                broken.push(verify.FailureId.invariant("drive",.Custom("incorrect version scope")))
+            }
+        }
         if drive_permitted(grants,"search_files")!=state.tree ||
            drive_permitted(grants,"download_file")!=state.download ||
            drive_permitted(grants,"create_folder")!=state.upload ||
@@ -240,5 +266,5 @@ impl verify.Model<DriveAccess,DriveAction> for DriveModel {
 
 test "Drive grants remain independent through every policy change" {
     let graph=verify.spec<DriveModel,DriveAccess,DriveAction>(DriveModel {}).explore(verify.ExploreOptions {})
-    assert graph.is_exhausted() && graph.states_len()==16 && graph.generated_edges()==64
+    assert graph.is_exhausted() && graph.states_len()==64 && graph.generated_edges()==384
 }

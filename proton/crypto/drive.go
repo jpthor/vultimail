@@ -216,6 +216,8 @@ func driveCrypto(r *Request) []byte {
 		return nil
 	}
 	switch q.Kind {
+	case "timestamp":
+		return driveJSON(pgp.GetUnixTime())
 	case "encode":
 		if q.Data == "" || len(q.Data) > 5<<20 {
 			return nil

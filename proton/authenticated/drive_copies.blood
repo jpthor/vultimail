@@ -1,0 +1,238 @@
+namespace proton
+
+fn drive_copy_scope(grants:Vec<str>) -> bool {
+    grants.contains("tree") && grants.contains("file_edit") && grants.contains("download") && grants.contains("upload")
+}
+
+fn drive_share_policy(cfg:std.json.DocNode,root:str,grants:Vec<str>) -> Option<Map<str,str>> {
+    let result=Map.new<str,str>()
+    let shares=grants.contains("shares")
+    if (shares || grants.contains("tree_write")) && !drive_copy_scope(grants) {return .None}
+    if root!="/" && !drive_path(root) {return .None}
+    if !shares {
+        if cfg.get("drive_shares").is_some() {return .None}
+        return .Some(move result)
+    }
+    if root=="" || root=="/" {return .None}
+    let .Some(entries)=cfg.get("drive_shares") else {return .None}
+    if !entries.is_object() || entries.len()==0 || entries.len()>32 {return .None}
+    let used: Vec<str> = ["${filter_fold(root)}/"]
+    let keys=Set.new<str>()
+    let it=entries.fields()
+    while it.next(entries) is .Some(field) {
+        let alias=field.key_str()
+        if alias=="" || alias.len()>64 || !keys.insert(filter_fold(alias)) {return .None}
+        for b in std.bytes.of_str(alias) { if !std.text.is_ascii_alnum(b) {return .None} }
+        let .Some(path)=field.value.as_str() else {return .None}
+        if path=="" || !drive_path(path) {return .None}
+        let folded="${filter_fold(path)}/"
+        for prior in used {
+            if folded.starts_with(prior) || prior.starts_with(folded) {return .None}
+        }
+        used.push(move folded)
+        result.insert(alias.clone(),path.clone())
+    }
+    .Some(move result)
+}
+
+
+fn drive_aliases(a:Account) -> Vec<str> {
+    let aliases: Vec<str> = []
+    let doc=obj(std.json.encode(a.drive_shares))
+    if doc.is_empty() {return aliases}
+    let rows=doc.root()
+    let it=rows.fields()
+    while it.next(rows) is .Some(entry) {aliases.push(entry.key_str().clone())}
+    aliases.sort()
+    aliases
+}
+
+fn drive_probe_shares(mut a:Account) -> bool needs { Vault, ProtonCurl, std.sys.Random } {
+    let aliases=drive_aliases(a)
+    if aliases.len()!=a.drive_shares.len() {return false}
+    for alias in aliases {
+        let path=a.drive_shares.get(alias) ?? {return false}
+        let .Some(node)=drive_absolute_folder(mut a,path) else {return false}
+        if drive_children(mut a,node).is_none() {return false}
+    }
+    true
+}
+
+priv fn copy_token(a:Account,parent:DriveNode,row:DriveRow,alias:str) -> str {
+    let id=drive_handle(a,parent,row)
+    if id=="" || alias=="" {return id}
+    fixture_digest("share:$alias:$id")
+}
+
+priv fn copy_page(a:Account,parent:DriveNode,rows:Vec<DriveRow>,args:std.json.DocNode,alias:str,prefix:str) -> str {
+    let offset=unsigned_arg(args,"offset",0)
+    let limit=unsigned_arg(args,"limit",50)
+    if offset>100000 || limit<1 || limit>50 {return "null"}
+    for key in ["limit","offset"] {
+        if args.get(key) is .Some(v) && v.as_u64().is_none() {return "null"}
+    }
+    let items:Vec<str> = []
+    let count=0u64
+    let more=false
+    for row in rows {
+        if row.directory || !row.name.starts_with(prefix) {continue}
+        count+=1
+        if count<=offset {continue}
+        if items.len()>=limit {more=true;break}
+        let id=copy_token(a,parent,row,alias)
+        if id=="" {return "null"}
+        let key=if alias=="" {"\"path\":${quoted(drive_join("VultiMail Versions",row.name))},\"collection\":false"} else {"\"name\":${quoted(row.name)}"}
+        items.push("{$key,\"etag\":\"$id\"}")
+    }
+    "{\"items\":[${std.text.join(items,",")}],\"more\":$more}"
+}
+
+priv fn reviewed_copy(mut a:Account,path:str,tag:str) -> str needs {Vault,ProtonCurl,std.sys.Random} {
+    if tag.len()!=64 {return ""}
+    let .Some((folder,name))=drive_split(path) else {return ""}
+    let .Some(parent)=drive_folder(mut a,folder) else {return ""}
+    let .Some(rows)=drive_children(mut a,parent) else {return ""}
+    for row in rows {
+        if row.name==name && std.crypto.ct_eq(drive_handle(a,parent,row),tag) {
+            return drive_download(mut a,parent,row)
+        }
+    }
+    ""
+}
+
+priv fn put_copy(mut a:Account,node:DriveNode,name:str,data:std.json.DocNode) -> bool needs {Vault,ProtonCurl,std.sys.Random} {
+    let mime=provider_string(data,"type")
+    if mime=="" {mime="application/octet-stream"}
+    drive_store_in(mut a,node,name,provider_string(data,"base64"),mime)==r#"{"created":true}"#
+}
+
+fn drive_publish(mut a:Account,op:str,args:std.json.DocNode) -> str needs { Vault, ProtonCurl, std.sys.Random } {
+    if op=="list_share_destinations" && owner_fields(args,[]) {
+        return "{\"destinations\":${std.json.encode(drive_aliases(a))}}"
+    }
+    let alias=provider_string(args,"alias")
+    let path=a.drive_shares.get(alias) ?? {return "null"}
+    let .Some(node)=drive_absolute_folder(mut a,path) else {return "null"}
+    let name=provider_string(args,"filename")
+    let tag=provider_string(args,"etag")
+    if op=="list_shared_files" && owner_fields(args,["alias","offset","limit"]) {
+        let .Some(rows)=drive_children(mut a,node) else {return "null"}
+        return copy_page(a,node,rows,args,alias,"")
+    }
+    if !drive_filename(name) || tag.len()!=64 {return "null"}
+    if op=="share_file" && owner_fields(args,["alias","filename","path","etag"]) {
+        let data=obj(reviewed_copy(mut a,provider_string(args,"path"),tag))
+        if data.is_empty() || !put_copy(mut a,node,name,data.root()) {return "null"}
+        return "{\"published\":${quoted(name)},\"alias\":${quoted(alias)}}"
+    }
+    if op=="unshare_file" && owner_fields(args,["alias","filename","etag"]) {
+        let .Some(rows)=drive_children(mut a,node) else {return "null"}
+        for row in rows {
+            if row.name!=name || !std.crypto.ct_eq(copy_token(a,node,row,alias),tag) {continue}
+            let raw=drive_api(mut a,"/drive/shares/${node.share}/folders/${node.id}/trash_multiple","POST","{\"LinkIDs\":[${quoted(row.id)}]}")
+            let doc=obj(raw)
+            if !doc.is_empty() && doc.root().get("Responses").is_some() && drive_success(raw,row.id) {
+                return "{\"removed\":${quoted(name)}}"
+            }
+        }
+    }
+    "null"
+}
+
+// Existing snapshots use SHA-256 of the JSON-quoted relative path, with
+// non-ASCII code points escaped in lowercase UTF-16 units.
+priv fn version_unit(unit:u64) -> str {
+    let out="\\u"
+    let hex="0123456789abcdef"
+    for scale in [4096u64,256u64,16u64,1u64] {
+        let digit=(unit/scale)%16
+        out.push(hex[digit..digit+1])
+    }
+    out
+}
+
+fn version_prefix(path:str) -> str {
+    let encoded="\""
+    for ch in path.chars() {
+        let c=ch.to_u64()
+        if c==34 || c==92 {encoded.push("\\")}
+        if c<127 {std.text.push_scalar(mut encoded,ch)}
+        else if c<=65535 {encoded.push(version_unit(c))}
+        else {
+            encoded.push(version_unit(55296+(c-65536)/1024))
+            encoded.push(version_unit(56320+(c-65536)%1024))
+        }
+    }
+    encoded.push("\"")
+    "${fixture_digest(encoded)}-"
+}
+
+fn drive_versions(mut a:Account,op:str,args:std.json.DocNode) -> str needs { Vault, ProtonCurl, std.sys.Random } {
+    let versions="VultiMail Versions"
+    let tag=provider_string(args,"etag")
+    if op=="restore_file_version" {
+        if !owner_fields(args,["snapshot","destination","etag"]) {return "null"}
+        let source=provider_string(args,"snapshot")
+        let dest=provider_string(args,"destination")
+        let .Some((src_folder,_file))=drive_split(source) else {return "null"}
+        let .Some((folder,name))=drive_split(dest) else {return "null"}
+        if src_folder!=versions || filter_fold(dest.split("/")[0])==filter_fold(versions) {return "null"}
+        let data=obj(reviewed_copy(mut a,source,tag))
+        if data.is_empty() {return "null"}
+        let .Some(node)=drive_folder(mut a,folder) else {return "null"}
+        if !put_copy(mut a,node,name,data.root()) {return "null"}
+        return "{\"path\":${quoted(dest)}}"
+    }
+    let path=provider_string(args,"path")
+    if drive_split(path).is_none() {return "null"}
+    let listing=op=="list_file_versions"
+    if listing && !owner_fields(args,["path","offset","limit"]) {return "null"}
+    if !listing && (op!="snapshot_file" || !owner_fields(args,["path","etag"])) {return "null"}
+    let .Some(root)=drive_folder(mut a,"") else {return "null"}
+    let .Some(rows)=drive_children(mut a,root) else {return "null"}
+    let found=false
+    for row in rows {
+        if filter_fold(row.name)!=filter_fold(versions) {continue}
+        if row.name!=versions || !row.directory || found {return "null"}
+        found=true
+    }
+    let prefix=version_prefix(path)
+    if listing {
+        if !found {return copy_page(a,root,[],args,"",prefix)}
+        let .Some(node)=drive_folder(mut a,versions) else {return "null"}
+        let .Some(files)=drive_children(mut a,node) else {return "null"}
+        return copy_page(a,node,files,args,"",prefix)
+    }
+    let data=obj(reviewed_copy(mut a,path,tag))
+    if data.is_empty() {return "null"}
+    let nonce=owner_nonce() ?? return "null"
+    let stamp=std.json.decode<u64>(drive_rpc("timestamp",r#""Data":"""#)) ?? return "null"
+    let name="$prefix$stamp-${nonce[0..16]}"
+    if !found {
+        let create=obj(r#"{"name":"VultiMail Versions"}"#)
+        if drive_change(mut a,"create_folder",create.root())!=r#"{"created":true}"# {return "null"}
+    }
+    let .Some(node)=drive_folder(mut a,versions) else {return "null"}
+    if !put_copy(mut a,node,name,data.root()) {return "null"}
+    "{\"path\":${quoted(drive_join(versions,name))}}"
+}
+
+test "Drive snapshot digests remain compatible with historical paths" {
+    assert version_prefix("sample.txt")=="1be539c8d95e05366aaf6cbead1bc89467f340f4e788a4db9f9102460071af00-"
+    assert version_prefix("X/Zoë 📎.txt")=="673e2ac83881192d834c22e8b4c3a312614a7e0e5ed8911bc19d74f07e9a5f3f-"
+    assert version_prefix("A/\"Sample\".txt")=="ade121456a521f5bb87b5976783c1de07df0b7e7d9b10ca4f83aedd7bbbefd4a-"
+}
+
+test "Drive approved shares are separate from the private tree and one another" {
+    let grants:Vec<str> = ["tree","download","upload","file_edit","shares"]
+    let good=obj(r#"{"drive_shares":{"team":"Public/Board","finance":"Public/Fin"}} "#)
+    assert drive_share_policy(good.root(),"Private",grants).is_some()
+    assert drive_share_policy(good.root(),"/",grants).is_none()
+    assert drive_share_policy(good.root(),"Public",grants).is_none()
+    assert drive_share_policy(good.root(),"Public/Board/Secret",grants).is_none()
+    assert drive_share_policy(good.root(),"Private",["shares"]).is_none()
+    for shares in [r#"{"a":"Private/X"}"#,r#"{"a":"../Public"}"#,r#"{"a":"Docs","b":"docs/x"}"#,r#"{"a":"Docs","A":"More"}"#,r#"{"a":"Docs","b":"Docs"}"#,r#"{"a/b":"Docs"}"#,"{}","null"] {
+        let bad=obj("{\"drive_shares\":$shares}")
+        assert drive_share_policy(bad.root(),"Private",grants).is_none()
+    }
+}
