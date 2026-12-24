@@ -93,12 +93,14 @@ fn index_page(mut a: Account, args: std.json.DocNode, probe: bool) -> str needs 
         if probe { return r#"{"ok":true}"# }
         let it = rows.elems()
         while it.next(rows) is .Some(row) {
-            let name = clean_text(provider_string(row,"Name"),400)
-            let email = clean_text(provider_string(row,"Email"),400)
-            if !filter_fold("$name $email").contains(query) { continue }
+            let raw_name = provider_string(row,"Name")
+            let raw_email = provider_string(row,"Email")
+            if !query.is_empty() && !filter_fold("$raw_name $raw_email").contains(query) { continue }
             count += 1
             if count <= offset { continue }
             if items.len() == limit { return "{\"items\":[${std.text.join(items,",")}],\"more\":true}" }
+            let name = clean_text(raw_name,400)
+            let email = clean_text(raw_email,400)
             let extra=""
             if a.contact_grants.contains("contact_details") {
                 let handle=issue_handle(mut a,"contact",provider_string(row,"ContactID"))

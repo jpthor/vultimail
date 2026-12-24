@@ -262,3 +262,18 @@ func TestContactDuplicatePagination(t *testing.T) {
 		}
 	}
 }
+
+func TestContactIndexSearchBeforeDisplayLimit(t *testing.T) {
+	_, write, call := startContactFixture(t, record{"contacts": true, "worker_contacts": true})
+	prefix := strings.Repeat("x", 400)
+	rows := []record{{"Name": prefix + " NeedLE", "Email": "ab@example.invalid", "ContactID": "private"}}
+	write("emails.json", record{"Code": 1000, "ContactEmails": rows, "Total": len(rows)})
+	page := call("contacts", record{"query": "needle", "limit": 1})
+	items, ok := page["items"].([]any)
+	if !ok || len(items) != 1 {
+		t.Fatal("search omitted match beyond display limit")
+	}
+	if row := items[0].(record); row["name"] != prefix || row["email"] != "ab@example.invalid" || len(row) != 2 {
+		t.Fatal("index search failed display or metadata boundary")
+	}
+}
