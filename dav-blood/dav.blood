@@ -11,6 +11,7 @@ struct Item {
     etag: str = "",
     body: str = "",
     uid: str = "",
+    quarantined: bool = false,
     owner_handle: str = "",
     token: str = "",
     revision: u64 = 0,

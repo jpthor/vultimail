@@ -156,7 +156,7 @@ test "configured refresh keeps only hashed href and tag with bounded deltas" {
     assert removed(empty, parent, since).len() == 1
 }
 
-test "batch contact replies require a pinned complete set of unique vCards" {
+test "batch contact replies require a pinned complete set and quarantine duplicate UIDs" {
     let raw = "BEGIN:VCARD\r\nVERSION:4.0\r\nUID:c1\r\nFN:Name\r\nEND:VCARD\r\n"
     let encoded = std.json.encode(raw)
     let prefix = "{\"account_identity\":\"expected\",\"cards\":["
@@ -164,7 +164,14 @@ test "batch contact replies require a pinned complete set of unique vCards" {
     assert snapshot_cards("$prefix$encoded]}","expected",mut store)
     assert store.items.len() == 5 && store.items[4].body == raw
     assert !snapshot_cards("$prefix$encoded]}","different",mut store)
-    assert !snapshot_cards("$prefix$encoded,$encoded]}","expected",mut store)
+    let conflict=std.json.encode(raw.replace("FN:Name","FN:Conflict"))
+    let first=empty_store(1)
+    let second=empty_store(1)
+    assert snapshot_cards("$prefix$encoded,$conflict]}","expected",mut first)
+    assert snapshot_cards("$prefix$conflict,$encoded]}","expected",mut second)
+    assert first.items.len()==5 && first.items[4].quarantined && first.items[4].etag==second.items[4].etag
+    prefer_committed(mut first,store,"/vulti/contacts/")
+    assert first.items[4].body==raw && first.items[4].quarantined
     assert !snapshot_cards("$prefix$encoded,null]}","expected",mut store)
     assert !snapshot_cards("{}","expected",mut store)
 }

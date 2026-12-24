@@ -59,7 +59,7 @@ func TestPinnedGateway(t *testing.T) {
 	save()
 	server, err := net.Listen("unix", path)
 	must(err)
-	var deleted atomic.Bool
+	var deleted, conflict atomic.Bool
 	var calls atomic.Int32
 	done := make(chan struct{})
 	defer func() { server.Close(); <-done }()
@@ -88,6 +88,9 @@ func TestPinnedGateway(t *testing.T) {
 				switch frame[1] {
 				case "contact_snapshot":
 					resp["cards"] = []string{card}
+					if conflict.Load() {
+						resp["cards"] = []string{strings.Replace(card, "Fixture Contact", "Alternative", 1), card}
+					}
 					if deleted.Load() {
 						resp["cards"] = []string{}
 					}
@@ -184,6 +187,40 @@ func TestPinnedGateway(t *testing.T) {
 	}
 	token, _, _ = strings.Cut(token, "</D:sync-token>")
 	sync(alias, token, 403)
+	conflict.Store(true)
+	grant["scope"] = "contacts-delete"
+	delete(grant, "calendar_identities")
+	save()
+	file := "/vulti/contacts/" + digest("person") + ".vcf"
+	if data := call("GET", file, "", 200); data != card {
+		t.Fatal("lost committed record", data)
+	}
+	call("DELETE", file, "", 409)
+	call("DELETE", file, "", 409)
+	health, e := os.ReadFile(filepath.Join(dir, "health.json"))
+	must(e)
+	var metrics struct {
+		Instance    string
+		Collections map[string]struct {
+			Phase                           string
+			Failed, Blocked, Groups, Report int
+		}
+	}
+	must(json.Unmarshal(health, &metrics))
+	h := metrics.Collections["contacts"]
+	if h.Phase != "quarantine" || h.Failed != 1 || h.Blocked != 2 || h.Groups != 1 || h.Report == 0 || strings.Contains(string(health), "person") || strings.Contains(string(health), ".vcf") {
+		t.Fatal("health boundary")
+	}
+	unauth, e := client.Get(origin + "/")
+	must(e)
+	unauth.Body.Close()
+	if unauth.StatusCode != 401 || metrics.Instance == "" || unauth.Header.Get("X-VultiMail-DAV") != metrics.Instance || unauth.Header.Get("WWW-Authenticate") == "" {
+		t.Fatal("health marker")
+	}
+	conflict.Store(false)
+	grant["scope"] = "all"
+	grant["calendar_identities"] = []string{other}
+	save()
 	stop()
 	files, e := filepath.Glob(filepath.Join(dir, "sync-*.json"))
 	must(e)

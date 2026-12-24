@@ -46,21 +46,51 @@ priv fn record_item(body: str, card: bool) -> Option<Item> {
     })
 }
 
+// A duplicate UID is ambiguous for writes. Keep unrelated resources usable.
+// Choose deterministically on cold start, then prefer the last committed tag.
+fn collect_item(mut snapshot:Store,item:Item) -> bool {
+    let at=find_index(snapshot.items,item.href)
+    if at==snapshot.items.len() {snapshot.items.push(item.clone());return true}
+    if item.uid=="" || snapshot.items[at].uid!=item.uid {return false}
+    if item.etag<snapshot.items[at].etag {
+        snapshot.conflicts.push(snapshot.items[at].clone())
+        snapshot.items[at]=item.clone()
+    } else {snapshot.conflicts.push(item.clone())}
+    snapshot.items[at].quarantined=true
+    true
+}
+
+fn prefer_committed(mut snapshot:Store,history:Store,parent:str) {
+    for item in mut snapshot.items {
+        if item.parent!=parent || !item.quarantined {continue}
+        let idx=find_index(history.items,item.href)
+        if idx==history.items.len() {continue}
+        for choice in snapshot.conflicts {
+            if choice.uid==item.uid && choice.etag==history.items[idx].etag {
+                item.body=choice.body.clone()
+                item.etag=choice.etag.clone()
+                item.window=choice.window.clone()
+                item.title=choice.title.clone()
+                item.owner_handle=choice.owner_handle.clone()
+                break
+            }
+        }
+    }
+}
+
 fn snapshot_cards(raw: str, identity: str, mut snapshot: Store) -> bool {
     let doc = std.json.Doc.parse(raw) ?? return false
     if doc.is_empty() || field(doc.root(),"account_identity") != identity { return false }
     let .Some(rows) = doc.root().get("cards") else { return false }
     if !rows.is_array() || rows.len() > 128 { return false }
     let size = 0u64
-    let names = Set.new<str>()
     let it = rows.elems()
     while it.next(rows) is .Some(row) {
         let body = row.as_str() ?? return false
         size += body.len()
         if size > 1048576 { return false }
         let .Some(item) = record_item(body,true) else { return false }
-        if !names.insert(item.href.clone()) { return false }
-        snapshot.items.push(move item)
+        if !collect_item(mut snapshot,item) {return false}
     }
     true
 }
@@ -102,13 +132,11 @@ priv fn inventory(conn: Connection, cfg: Config, card: bool, mut snapshot: Store
         if !again { break }
     }
     let size = 0u64
-    let names = Set.new<str>()
     for handle in handles {
         let .Some(item) = read_record(conn, cfg, card, handle) else { return false }
         if !card && !overlaps(Window { start: cfg.start.clone(), end: cfg.end.clone() },item.window) { continue }
         size += item.body.len()
-        if size > 1048576 || !names.insert(item.href.clone()) { return false }
-        snapshot.items.push(move item)
+        if size > 1048576 || !collect_item(mut snapshot,item) {return false}
     }
     pinned(conn, cfg, card)
 }
@@ -166,7 +194,7 @@ priv fn challenge() -> str {
     response("401 Unauthorized", "WWW-Authenticate: Basic realm=\"VultiMail\"\r\n", "", false)
 }
 
-fn gateway(mut index: Store, request: Request, body: str) -> str needs {std.sys.Random, std.sys.Clock, std.os.Libc } {
+fn gateway_request(mut index: Store, request: Request, body: str) -> str needs {std.sys.Random, std.sys.Clock, std.os.Libc } {
     let unavailable = error_reply("503 Service Unavailable")
     let raw = private_config(index.config_dir) ?? return unavailable
     let .Some(cfg) = parse_config(raw) else { return unavailable }
@@ -204,6 +232,10 @@ fn gateway(mut index: Store, request: Request, body: str) -> str needs {std.sys.
     if alias!="" && !select_calendar(mut cfg,snapshot,alias) { return error_reply("403 Forbidden") }
     let card = req.path.starts_with("/vulti/contacts/")
     if card || alias!="" {
+        index.tracked=if card {"contacts"} else {alias.clone()}
+        let known=false
+        for h in index.health {if h.name==index.tracked {known=true}}
+        if !known {index.health.push(CollectionHealth {name:index.tracked.clone()})}
         let deadline = std.perf.now_ns() + 30000000000
         let conn = Connection { path: cfg.socket.clone(), uid: cfg.uid, key: cfg.token.clone(), deadline }
         if !inventory(conn, cfg, card, mut snapshot) { return unavailable }
@@ -217,6 +249,12 @@ fn gateway(mut index: Store, request: Request, body: str) -> str needs {std.sys.
         let saved=std.os.exists("${index.config_dir}/sync-$key.json") ?? return unavailable
         if saved && !(restore(mut history,index.config_dir,parent,key) ?? false) { return unavailable }
         if !apply_names(mut snapshot,history,parent) { return unavailable }
+        prefer_committed(mut snapshot,history,parent)
+        for h in mut index.health {
+            if h.name==index.tracked {scanned(mut h,snapshot,parent,std.time.wall_ns()/1000000000)}
+        }
+        let target=find_index(snapshot.items,req.path)
+        if writing && target<snapshot.items.len() && snapshot.items[target].quarantined {return error_reply("409 Conflict")}
         let ci=find_index(history.items,parent)
         let version=history.items[ci].revision
         commit_index(mut history,mut snapshot,parent)

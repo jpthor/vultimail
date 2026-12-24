@@ -1,0 +1,102 @@
+namespace davpilot
+
+struct Fault { key:str, status:u64, stamp:i64 }
+struct CollectionHealth {
+    name:str,
+    phase:str="loading",
+    records:u64=0,
+    scan:i64=0,
+    report:i64=0,
+    write:i64=0,
+    blocked:u64=0,
+    groups:u64=0,
+    conflicts:Vec<str>=[],
+    faults:Vec<Fault>=[],
+    overflow:bool=false,
+}
+
+fn scanned(mut state:CollectionHealth,snapshot:Store,parent:str,now:i64) {
+    state.scan=now
+    state.records=0
+    state.groups=0
+    state.conflicts=[]
+    for item in snapshot.items {
+        if item.parent!=parent {continue}
+        state.records+=1
+        if !item.quarantined {continue}
+        state.groups+=1
+        if state.conflicts.len()<5 {
+            let hash=digest(item.href)
+            state.conflicts.push(hash[0..12].clone())
+        }
+    }
+    state.blocked=snapshot.conflicts.len()+state.groups
+    state.phase=if state.groups==0 {"ready"} else {"quarantine"}
+}
+
+fn activity(mut state:CollectionHealth,method:str,path:str,status:u64,now:i64) {
+    let ok=status/100==2
+    if method=="REPORT" && ok {state.report=now}
+    if method!="PUT" && method!="DELETE" {return}
+    if !ok && status<400 {return}
+    let key=digest(path)
+    state.faults.retain(|f| f.key!=key)
+    if ok {state.write=now;return}
+    if state.faults.len()>=256 {
+        let oldest=state.faults[0].key.clone()
+        state.faults.retain(|f| f.key!=oldest)
+        state.overflow=true
+    }
+    state.faults.push(Fault {key:move key,status,stamp:now})
+}
+
+fn health_record(data:Vec<CollectionHealth>,marker:str) -> str {
+    let rows:Vec<str>=[]
+    for s in data {
+        let recent:Vec<str>=[]
+        for i in 0..s.faults.len() {
+            if i+5<s.faults.len() {continue}
+            let f=s.faults[i]
+            recent.push("[\"${f.key[0..12]}\",${f.status},${f.stamp}]")
+        }
+        let err=if s.phase=="retrying" {"inventory"} else {""}
+        let body="\"phase\":\"${s.phase}\",\"records\":${s.records},\"scan\":${s.scan},\"report\":${s.report},\"write\":${s.write}"
+        body.push(",\"step\":0,\"error\":\"$err\",\"retry\":0,\"blocked\":${s.blocked},\"groups\":${s.groups},\"conflicts\":${std.json.encode(s.conflicts)}")
+        body.push(",\"failed\":${s.faults.len()},\"overflow\":${s.overflow},\"recent\":[${std.text.join(recent,",")}]")
+        rows.push("${std.json.encode(s.name)}:{$body}")
+    }
+    "{\"instance\":\"$marker\",\"collections\":{${std.text.join(rows,",")}}}"
+}
+
+// A diagnostic failure cannot undo or trigger replay of a provider write.
+fn gateway(mut index:Store,request:Request,body:str) -> str needs {std.sys.Random,std.sys.Clock,std.os.Libc} {
+    index.tracked=""
+    let method=request.method.clone()
+    let path=request.path.clone()
+    let reply=gateway_request(mut index,request,body)
+    let marker=digest("dav:${index.epoch}")
+    if index.tracked!="" {
+        let code=std.num.parse_u64(reply[9..12]) ?? 500
+        let now=std.time.wall_ns()/1000000000
+        for h in mut index.health {
+            if h.name==index.tracked {
+                if code==503 {h.phase="retrying"}
+                activity(mut h,method,path,code,now)
+            }
+        }
+        let _=replace_record(index.config_dir,"health",health_record(index.health,marker)) ?? false
+    }
+    if reply.starts_with("HTTP/1.1 401 ") {return "HTTP/1.1 401 Unauthorized\r\nX-VultiMail-DAV: $marker\r\n${reply[27..reply.len()]}"}
+    reply
+}
+
+test "health records deduplicate failed writes and never store resource paths" {
+    let h=CollectionHealth {name:"contacts"}
+    activity(mut h,"PUT","/private.vcf",412,7)
+    activity(mut h,"PUT","/private.vcf",409,8)
+    let text=health_record([h.clone()],"instance")
+    assert !text.contains("private") && !text.contains("412") && text.contains(",409,8]")
+    assert h.faults.len()==1
+    activity(mut h,"DELETE","/private.vcf",204,9)
+    assert h.faults.len()==0 && h.write==9
+}
