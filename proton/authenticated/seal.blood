@@ -71,6 +71,13 @@ fn verify_card_pair(a: Account, raw: str) -> bool needs { Vault } {
     let .Some(cards) = contact.get("Cards") else { return false }
     let encoded = cards.encode()
     if !valid_sealed_cards(encoded) { return false }
+    if cards.len()==2 {
+        let .Some(first)=cards.at(0) else {return false}
+        let .Some(last)=cards.at(1) else {return false}
+        let uid=seal_uid(provider_string(first,"Data"),true)
+        let hidden=with_user(a,provider_string(last,"Data"),"",false)
+        if uid=="" || seal_uid(hidden,false)!=uid {return false}
+    }
     let .Some(keys) = user.root().get("Keys") else { return false }
     if !keys.is_array() || keys.len() > 64 { return false }
     let it = keys.elems()

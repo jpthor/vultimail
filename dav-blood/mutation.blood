@@ -6,22 +6,11 @@ fn can_send_contact(scope: str, path: str, method: str, same_binding: bool) -> b
         child_path("/vulti/contacts/",path) && path.ends_with(".vcf")
 }
 
-// Accept only the owner-supported subset, including on the previous card.
-// Never turn a replacement into a silent loss of unsupported properties.
+// Match the owner's lossless vCard grammar for both current and proposed data.
 fn mutable_card(body: str) -> Option<Metadata> {
     let .Some(meta) = resource(body,true) else { return .None }
-    let unfolded = body.replace("\r\n","\n").replace("\n ","").replace("\n\t","")
-    let singles = Set.new<str>()
-    for line in unfolded.split("\n") {
-        if line == "" { continue }
-        let pair = std.text.splitn(line,":",2)
-        if pair.len() != 2 { return .None }
-        let key = std.text.upper(pair[0])
-        if key == "EMAIL" || key == "TEL" { continue }
-        if key != "BEGIN" && key != "VERSION" && key != "UID" && key != "FN" &&
-           key != "ORG" && key != "TITLE" && key != "NOTE" && key != "END" { return .None }
-        if !singles.insert(move key) { return .None }
-    }
+    let .Some(card) = edit_card(body) else {return .None}
+    if card.uid!=meta.uid {return .None}
     .Some(move meta)
 }
 

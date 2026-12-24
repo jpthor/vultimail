@@ -60,42 +60,17 @@ fn contact_escape(text:str) -> str {
 // Preserve grouped and parameterized lines. Only public field classes may
 // leave the encrypted card. Never synthesize a name or UID for a write.
 fn contact_parts(body:str) -> Option<(str,str)> {
-    if body.len()>262144 || body.contains("\x00") {return .None}
-    let raw=body.replace("\r\n","\n").replace("\n ","").replace("\n\t","")
-    if raw.contains("\r") {return .None}
-    let lines=raw.split("\n")
-    if lines.len()<5 || lines[0]!="BEGIN:VCARD" {return .None}
-    let uid=""
-    let version=""
-    let name=false
-    let closed=false
-    let visible=""
-    let hidden=""
-    for i in 1..lines.len() {
-        let line=lines[i]
-        if closed {
-            if line!="" || i+1!=lines.len() {return .None}
-            continue
-        }
-        if line=="END:VCARD" { closed=true;continue }
-        let .Some((key,value))=part_field(line) else {return .None}
-        if key=="BEGIN" || key=="END" || key=="" {return .None}
-        if key=="UID" {
-            if uid!="" || !line.starts_with("UID:") || !contact_value(value,512) {return .None}
-            uid=value.clone()
-        } else if key=="VERSION" {
-            if version!="" || (line!="VERSION:3.0" && line!="VERSION:4.0") {return .None}
-            version=value.clone()
-        } else if key=="EMAIL" || key=="FN" || key=="PRODID" {
-            if key=="FN" && value.trim()!="" {name=true}
-            if key=="EMAIL" && !address_allowed(value) {return .None}
-            visible.push("${sdk_fold(line)}\r\n")
-        } else { hidden.push("${sdk_fold(line)}\r\n") }
+    let card=edit_card(body) ?? return .None
+    let head="BEGIN:VCARD\r\nVERSION:${card.version}\r\nUID:${card.uid}\r\n"
+    let public=head.clone()
+    for line in card.visible {public.push("${sdk_fold(line)}\r\n")}
+    public.push("END:VCARD\r\n")
+    let private=""
+    if !card.hidden.is_empty() {
+        private.push(head)
+        for line in card.hidden {private.push("${sdk_fold(line)}\r\n")}
+        private.push("END:VCARD\r\n")
     }
-    if !closed || !name || version=="" || uid=="" {return .None}
-    let head="BEGIN:VCARD\r\nVERSION:$version\r\nUID:$uid\r\n"
-    let public="$head${visible}END:VCARD\r\n"
-    let private=if hidden=="" {""} else {"$head${hidden}END:VCARD\r\n"}
     .Some((move public,move private))
 }
 

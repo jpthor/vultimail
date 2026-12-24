@@ -4,44 +4,12 @@ priv const BAD_CARD: str = r#"{"error":"invalid"}"#
 priv const MOVED_CARD: str = r#"{"error":"conflict"}"#
 priv const LOST_CARD: str = r#"{"error":"unavailable"}"#
 
-// Support a conservative, lossless subset. Do not flatten unknown properties,
-// groups, attributes or nested cards into the signed public section.
+// The same parser runs before both DAV and MCP writes. Group and parameter
+// syntax survives, and only the name, email and product fields are public.
 priv fn split_contact(body: str, uid: str) -> Option<(str,str)> {
-    if body.len()>65536 || body.contains("\x00") || uid.is_empty() || uid.len()>512 { return .None }
-    let text = body.replace("\r\n","\n").replace("\n ","").replace("\n\t","")
-    if text.contains("\r") { return .None }
-    let lines = text.split("\n")
-    if lines.len()<5 || lines.len()>260 || lines[0]!="BEGIN:VCARD" ||
-       (lines[1]!="VERSION:3.0" && lines[1]!="VERSION:4.0") { return .None }
-    let head = "BEGIN:VCARD\r\n${lines[1]}\r\nUID:$uid\r\n"
-    let public = head.clone()
-    let private_fields = ""
-    let seen = Set.new<str>()
-    let closed = false
-    for i in 2..lines.len() {
-        let line = lines[i]
-        if closed {
-            if line!="" || i+1!=lines.len() { return .None }
-            continue
-        }
-        if line=="END:VCARD" { closed=true; continue }
-        let colon = line.find(":") ?? { return .None }
-        let key = line[0..colon]
-        let value = line[colon+1..line.len()]
-        if value.trim()=="" || clean_text(value,4096)!=value { return .None }
-        if key!="EMAIL" && key!="TEL" && !seen.insert(key.clone()) { return .None }
-        if key=="UID" {
-            if value!=uid { return .None }
-        } else if key=="EMAIL" || key=="FN" {
-            if key=="EMAIL" && !address_allowed(value) { return .None }
-            public.push("$line\r\n")
-        } else if key=="TEL" || key=="ORG" || key=="TITLE" || key=="NOTE" {
-            private_fields.push("$line\r\n")
-        } else { return .None }
-    }
-    if !closed || !seen.contains("UID") || !seen.contains("FN") { return .None }
-    public.push("END:VCARD\r\n")
-    let hidden = if private_fields=="" { "" } else { "$head${private_fields}END:VCARD\r\n" }
+    if body.len()>65536 || uid=="" || uid.len()>512 {return .None}
+    let .Some((public,hidden))=contact_parts(body) else {return .None}
+    if seal_uid(public,true)!=uid {return .None}
     .Some((move public,move hidden))
 }
 
@@ -61,8 +29,11 @@ priv fn editable_layout(raw: str, uid: str, body: str) -> bool {
     let .Some(first) = cards.at(0) else { return false }
     let .Some((public,_hidden)) = split_contact(body,uid) else { return false }
     // Public properties must already be public. Never promote encrypted fields.
-    if unsigned_arg(first,"Type",0)!=2 || provider_string(first,"Signature").is_empty() ||
-       provider_string(first,"Data")!=public { return false }
+    if unsigned_arg(first,"Type",0)!=2 || provider_string(first,"Signature").is_empty() {return false}
+    // The provider may place UID last or fold lines at another boundary.
+    // Compare projections only after validating the original signed bytes.
+    let .Some((signed,_))=contact_parts(provider_string(first,"Data")) else {return false}
+    if signed!=public {return false}
     if cards.len()==2 {
         let .Some(last) = cards.at(1) else { return false }
         if unsigned_arg(last,"Type",0)!=3 || provider_string(last,"Signature").is_empty() { return false }
@@ -118,7 +89,7 @@ fn contact_change(mut a: Account, args: std.json.DocNode) -> str needs { Vault, 
         let raw=fetch(mut a,"/contacts/v4/contacts/$id")
         let body=opened_resource(mut a,raw,id,false)
         if body!=state.bodies[i] {return MOVED_CARD}
-        if !editable_layout(raw,uid,body) || !verify_card_pair(a,raw) {return BAD_CARD}
+        if !verify_card_pair(a,raw) || !editable_layout(raw,uid,body) {return BAD_CARD}
         prior=fixture_digest(raw)
     }
     if !create && id=="" { return MOVED_CARD }
@@ -142,7 +113,11 @@ test "contact updates preserve privacy and reject unsupported layouts" {
     let .Some((public,hidden)) = split_contact(body,"x") else { assert false; return }
     assert !public.contains("private") && hidden.contains("NOTE:private") && !hidden.contains("FN:")
     assert rendered_uid(body)=="x" && split_contact(body,"y").is_none()
-    for bad in ["EMAIL;TYPE=home","PHOTO","item1.TEL","X-UID","FN","UID","BEGIN"] {
+    for field in ["PHOTO","item1.TEL","TEL;TYPE=work","X-UID","ADR","N"] {
+        let .Some((visible,secret))=split_contact(body.replace("NOTE:", "$field:"),"x") else {assert false;return}
+        assert !visible.contains("private") && secret.contains("$field:private")
+    }
+    for bad in ["EMAIL;TYPE=home","item1.UID","FN","UID","BEGIN"] {
         assert split_contact(body.replace("NOTE:", "$bad:"),"x").is_none()
     }
 }

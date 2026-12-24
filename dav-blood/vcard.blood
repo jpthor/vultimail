@@ -1,0 +1,98 @@
+namespace davpilot
+
+// This parser is shared with the owner. Preserve the complete unfolded
+// content line, including its group, parameter spelling and value.
+struct EditCard {
+    version:str = "",
+    uid:str = "",
+    visible:Vec<str> = [],
+    hidden:Vec<str> = [],
+}
+
+fn vcard_token(token:str) -> bool {
+    if token=="" || token.len()>128 {return false}
+    for c in std.bytes.of_str(token) {
+        if !std.text.is_ascii_alnum(c) && c!='-' && c!='_' {return false}
+    }
+    true
+}
+
+fn vcard_field(line:str) -> Option<(str,str)> {
+    let quoted=false
+    let start=0u64
+    let field=""
+    for i in 0..line.len() {
+        let ch=line.byte(i)
+        if ch==34 {quoted=!quoted;continue}
+        if quoted || (ch!=':' && ch!=';') {continue}
+        let segment=line[start..i].clone()
+        if start==0 {
+            let parts=segment.split(".")
+            if parts.len()>2 {return .None}
+            for token in parts {if !vcard_token(token) {return .None}}
+            field=std.text.upper(parts[parts.len()-1])
+        } else {
+            let pair=std.text.splitn(segment,"=",2)
+            if !vcard_token(pair[0]) || pair.len()!=2 || pair[1]=="" {return .None}
+            // An encoded line with soft line breaks has a different grammar.
+            if std.text.upper(pair[0])=="ENCODING" && std.text.upper(pair[1])=="QUOTED-PRINTABLE" {return .None}
+        }
+        if ch==':' {return .Some((move field,line[i+1..line.len()].clone()))}
+        start=i+1
+    }
+    .None
+}
+
+fn edit_card(body:str) -> Option<EditCard> {
+    if body.len()>262144 {return .None}
+    for ch in body.chars() {
+        if (ch<32 && ch!=9 && ch!=10 && ch!=13) || ch==127 || ch==65534 || ch==65535 {return .None}
+    }
+    let raw=body.replace("\r\n","\n").replace("\n ","").replace("\n\t","")
+    if raw.contains("\r") {return .None}
+    let lines=raw.split("\n")
+    if lines.len()<5 || lines.len()>4096 || lines[0]!="BEGIN:VCARD" {return .None}
+    let result=EditCard {}
+    let name=false
+    let closed=false
+    for i in 1..lines.len() {
+        let line=lines[i]
+        if closed {
+            if line!="" || i+1!=lines.len() {return .None}
+            continue
+        }
+        if line=="END:VCARD" {closed=true;continue}
+        let .Some((key,value))=vcard_field(line) else {return .None}
+        if key=="BEGIN" || key=="END" {return .None}
+        if key=="UID" {
+            if result.uid!="" || !line.starts_with("UID:") || value.trim()=="" || value.len()>512 {return .None}
+            result.uid=value.clone()
+        } else if key=="VERSION" {
+            if result.version!="" || (line!="VERSION:3.0" && line!="VERSION:4.0") {return .None}
+            result.version=value.clone()
+        } else if key=="FN" || key=="EMAIL" || key=="PRODID" {
+            if key=="FN" {
+                if name || value.trim()=="" {return .None}
+                name=true
+            }
+            if key=="EMAIL" && (!value.contains("@") || value.trim()!=value || value.contains(" ")) {return .None}
+            result.visible.push(line.clone())
+        } else {
+            // All other fields, including unfamiliar vendor extensions, are
+            // kept inside the encrypted card. Do not fetch PHOTO or URI data.
+            result.hidden.push(line.clone())
+        }
+    }
+    if !closed || !name || result.uid=="" || result.version=="" {return .None}
+    .Some(move result)
+}
+
+test "phone vCards keep grouped fields, URI values and labels out of the visible card" {
+    let sample="BEGIN:VCARD\r\nVERSION:3.0\r\nUID:x\r\nFN:Zoë\r\nN:Family;Zoë;;;\r\nitem1.TEL;TYPE=CELL;TYPE=VOICE:tel:+001 (02) 5\r\n 55;ext=3\r\nitem1.X-ABLabel:Work\r\nitem2.ADR;LABEL=\"House: 2\":;;2 Test Road;;;;\r\nEND:VCARD\r\n"
+    let card=edit_card(sample) ?? {assert false;return}
+    assert card.visible.len()==1 && card.hidden.len()==4
+    assert card.hidden[1]=="item1.TEL;TYPE=CELL;TYPE=VOICE:tel:+001 (02) 555;ext=3"
+    assert edit_card(sample.replace("item1.TEL","item1.UID")).is_none()
+    assert edit_card(sample.replace("item1.TEL","item1.BEGIN")).is_none()
+    assert edit_card(sample.replace("TYPE=CELL","TYPE=\"CELL")).is_none()
+}

@@ -233,7 +233,10 @@ test "configured write decisions separate contact edits from removal and calenda
 test "unsupported contact data never enters a remote mutation" {
     let basic = "BEGIN:VCARD\r\nVERSION:4.0\r\nUID:person\r\nFN:Name\r\nTEL:+001 020\r\nEND:VCARD\r\n"
     assert mutable_card(basic).is_some()
-    for field in ["FN", "UID", "PHOTO", "TEL;TYPE=home", "item1.EMAIL", "X-UNKNOWN"] {
+    for field in ["PHOTO", "TEL;TYPE=home", "item1.TEL", "X-UNKNOWN", "ADR", "N"] {
+        assert mutable_card(basic.replace("TEL:", "$field:")).is_some()
+    }
+    for field in ["FN", "UID", "item1.UID", "TEL;TYPE", "item1.EMAIL", "X INVALID"] {
         assert mutable_card(basic.replace("TEL:", "$field:")).is_none()
     }
 }
