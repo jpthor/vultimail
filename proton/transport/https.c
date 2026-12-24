@@ -33,7 +33,7 @@ uint64_t vm_proton_https(const uint8_t *uid, size_t uid_len,
     vm_proton_finish(NULL, 0);
     static const char origin[] = "https://mail.proton.me/api";
     char url[sizeof(origin)+2048];
-    if (slots != 2 || !len || len > 2048 || route[0] != '/' || body_len > 65536 ||
+    if (slots != 2 || !len || len > 2048 || route[0] != '/' || body_len > 1048576 ||
         uid_len > 512 || token_len > 8192 || capacity > 8388608) return 0;
     for (size_t i = 0; i < len; ++i)
         if (route[i] <= 32 || route[i] >= 127 || route[i] == '\\' || route[i] == '#') return 0;
@@ -75,7 +75,8 @@ uint64_t vm_proton_https(const uint8_t *uid, size_t uid_len,
         if (!uid_len || !token_len) goto done;
         SET(CURLOPT_CUSTOMREQUEST, "DELETE");
     } else if (body_len) {
-        if (len >= sizeof("/mail/") - 1 && !memcmp(route, "/mail/", sizeof("/mail/") - 1)) {
+        if ((len >= sizeof("/mail/") - 1 && !memcmp(route, "/mail/", sizeof("/mail/") - 1)) ||
+            (len >= sizeof("/contacts/v4/contacts/") - 1 && !memcmp(route, "/contacts/v4/contacts/", sizeof("/contacts/v4/contacts/") - 1))) {
             if (!uid_len || !token_len) goto done;
             SET(CURLOPT_CUSTOMREQUEST, "PUT");
         }

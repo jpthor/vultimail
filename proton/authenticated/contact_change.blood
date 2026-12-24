@@ -1,0 +1,167 @@
+namespace proton
+
+priv const BAD_CARD: str = r#"{"error":"invalid"}"#
+priv const MOVED_CARD: str = r#"{"error":"conflict"}"#
+priv const LOST_CARD: str = r#"{"error":"unavailable"}"#
+
+// Support a conservative, lossless subset. Do not flatten unknown properties,
+// groups, attributes or nested cards into the signed public section.
+priv fn split_contact(body: str, uid: str) -> Option<(str,str)> {
+    if body.len()>65536 || body.contains("\x00") || uid.is_empty() || uid.len()>512 { return .None }
+    let text = body.replace("\r\n","\n").replace("\n ","").replace("\n\t","")
+    if text.contains("\r") { return .None }
+    let lines = text.split("\n")
+    if lines.len()<5 || lines.len()>260 || lines[0]!="BEGIN:VCARD" ||
+       (lines[1]!="VERSION:3.0" && lines[1]!="VERSION:4.0") { return .None }
+    let head = "BEGIN:VCARD\r\n${lines[1]}\r\nUID:$uid\r\n"
+    let public = head.clone()
+    let private_fields = ""
+    let seen = Set.new<str>()
+    let closed = false
+    for i in 2..lines.len() {
+        let line = lines[i]
+        if closed {
+            if line!="" || i+1!=lines.len() { return .None }
+            continue
+        }
+        if line=="END:VCARD" { closed=true; continue }
+        let colon = line.find(":") ?? { return .None }
+        let key = line[0..colon]
+        let value = line[colon+1..line.len()]
+        if value.trim()=="" || clean_text(value,4096)!=value { return .None }
+        if key!="EMAIL" && key!="TEL" && !seen.insert(key.clone()) { return .None }
+        if key=="UID" {
+            if value!=uid { return .None }
+        } else if key=="EMAIL" || key=="FN" {
+            if key=="EMAIL" && !address_allowed(value) { return .None }
+            public.push("$line\r\n")
+        } else if key=="TEL" || key=="ORG" || key=="TITLE" || key=="NOTE" {
+            private_fields.push("$line\r\n")
+        } else { return .None }
+    }
+    if !closed || !seen.contains("UID") || !seen.contains("FN") { return .None }
+    public.push("END:VCARD\r\n")
+    let hidden = if private_fields=="" { "" } else { "$head${private_fields}END:VCARD\r\n" }
+    .Some((move public,move hidden))
+}
+
+priv fn rendered_uid(body: str) -> str {
+    let text = body.replace("\r\n ","").replace("\r\n\t","")
+    let lines = text.split("\r\n")
+    if lines.len()<4 || !lines[2].starts_with("UID:") { return "" }
+    lines[2][4..lines[2].len()].clone()
+}
+
+priv fn editable_layout(raw: str, uid: str, body: str) -> bool {
+    let doc = obj(raw)
+    if doc.is_empty() { return false }
+    let .Some(record) = doc.root().get("Contact") else { return false }
+    let .Some(cards) = record.get("Cards") else { return false }
+    if !cards.is_array() || cards.len()<1 || cards.len()>2 { return false }
+    let .Some(first) = cards.at(0) else { return false }
+    let .Some((public,_hidden)) = split_contact(body,uid) else { return false }
+    // Public properties must already be public. Never promote encrypted fields.
+    if unsigned_arg(first,"Type",0)!=2 || provider_string(first,"Signature").is_empty() ||
+       provider_string(first,"Data")!=public { return false }
+    if cards.len()==2 {
+        let .Some(last) = cards.at(1) else { return false }
+        if unsigned_arg(last,"Type",0)!=3 || provider_string(last,"Signature").is_empty() { return false }
+    }
+    true
+}
+
+priv fn created_card(reply: HttpReply) -> bool {
+    if reply.status<200 || reply.status>=300 { return false }
+    let doc = obj(reply.body)
+    if doc.is_empty() { return false }
+    let code = unsigned_arg(doc.root(),"Code",0)
+    if code!=1000 && code!=1001 { return false }
+    let .Some(rows) = doc.root().get("Responses") else { return false }
+    if !rows.is_array() || rows.len()!=1 { return false }
+    let .Some(row) = rows.at(0) else { return false }
+    let .Some(result) = row.get("Response") else { return false }
+    let .Some(card) = result.get("Contact") else { return false }
+    unsigned_arg(result,"Code",0)==1000 && !result.get("Error").is_some() && valid_handle(provider_string(card,"ID"))
+}
+
+priv fn contact_permission(write: bool, remove: bool, empty_body: bool, creating: bool) -> bool {
+    if empty_body { return remove && !creating }
+    write
+}
+
+fn contact_change(mut a: Account, args: std.json.DocNode) -> str needs { Vault, ProtonCurl, std.sys.Random } {
+    if args.len()!=5 || !owner_fields(args,["address","account_identity","uid","expected","content"]) ||
+       !std.crypto.ct_eq(binding(a,false),provider_string(args,"account_identity")) ||
+       filter_fold(provider_string(args,"address"))!=filter_fold(a.address) { return BAD_CARD }
+    let it = args.fields()
+    while it.next(args) is .Some(f) { if !f.value.is_str() { return BAD_CARD } }
+    let uid = provider_string(args,"uid")
+    let expected = provider_string(args,"expected")
+    let content = provider_string(args,"content")
+    let create = expected.is_empty()
+    let deleting = content.is_empty()
+    if !contact_permission(a.contact_write,a.contact_delete,deleting,create) ||
+       uid.is_empty() || uid.len()>512 || uid!=clean_text(uid,512) || (!create && expected.len()!=64) { return BAD_CARD }
+
+    let list = obj(fetch(mut a,"/contacts/v4/contacts?Page=0&PageSize=500"))
+    if list.is_empty() { return LOST_CARD }
+    let .Some(rows) = list.root().get("Contacts") else { return LOST_CARD }
+    if !rows.is_array() || rows.len()>128 || unsigned_arg(list.root(),"Total",129)!=rows.len() ||
+        (create && rows.len()==128) { return LOST_CARD }
+    let generation = fixture_digest(a.access)
+    let id = ""
+    let prior = ""
+    let seen = Set.new<str>()
+    let size = 0u64
+    let deadline = std.perf.now_ns()+20000000000
+    let contacts = rows.elems()
+    while contacts.next(rows) is .Some(row) {
+        let source = provider_string(row,"ID")
+        if !valid_handle(source) || !seen.insert(source.clone()) || std.perf.now_ns()>=deadline { return LOST_CARD }
+        let raw = fetch(mut a,"/contacts/v4/contacts/$source")
+        let body = opened_resource(mut a,raw,source,false)
+        size += body.len()
+        let actual = rendered_uid(body)
+        if actual=="" || size>1048576 { return LOST_CARD }
+        if uid!=actual { continue }
+        if create || id!="" || fixture_digest(body)!=expected { return MOVED_CARD }
+        if !editable_layout(raw,uid,body) || !verify_card_pair(a,raw) { return BAD_CARD }
+        prior = fixture_digest(raw)
+        id = source.clone()
+    }
+    if !create && id=="" { return MOVED_CARD }
+    let cards = ""
+    if !deleting {
+        let .Some((public,hidden)) = split_contact(content,uid) else { return BAD_CARD }
+        cards = seal_cards(a,public,hidden)
+        if cards.is_empty() { return LOST_CARD }
+    }
+    if !create && fixture_digest(fetch(mut a,"/contacts/v4/contacts/$id"))!=prior { return MOVED_CARD }
+    if a.failed || generation!=fixture_digest(a.access) || std.perf.now_ns()>=deadline { return LOST_CARD }
+    // A failed PUT/POST may already have committed. Never retry a mutation.
+    a.contact_cache = ContactCache {}
+    let reply = proton_write_contact(a.uid,a.access,id,cards)
+    let ok = if create { created_card(reply) } else { mail_committed(reply,id) }
+    if ok { r#"{"accepted":true}"# } else { LOST_CARD }
+}
+
+test "contact updates preserve privacy and reject unsupported layouts" {
+    let body = "BEGIN:VCARD\r\nVERSION:4.0\r\nUID:x\r\nFN:Test\r\nNOTE:private\r\nEND:VCARD\r\n"
+    let .Some((public,hidden)) = split_contact(body,"x") else { assert false; return }
+    assert !public.contains("private") && hidden.contains("NOTE:private") && !hidden.contains("FN:")
+    assert rendered_uid(body)=="x" && split_contact(body,"y").is_none()
+    for bad in ["EMAIL;TYPE=home","PHOTO","item1.TEL","X-UID","FN","UID","BEGIN"] {
+        assert split_contact(body.replace("NOTE:", "$bad:"),"x").is_none()
+    }
+}
+
+test "delete cannot be inferred from create or update permission" {
+    for write in [false,true] {
+        for remove in [false,true] {
+            for create in [false,true] {
+                assert contact_permission(write,remove,false,create)==write
+                assert contact_permission(write,remove,true,create)==(remove && !create)
+            }
+        }
+    }
+}

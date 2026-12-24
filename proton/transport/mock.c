@@ -36,7 +36,9 @@ uint64_t vm_proton_https(const uint8_t *uid, size_t uid_len,
     } else {
         int change = EQ(route,len,"/mail/v4/messages/label") || EQ(route,len,"/mail/v4/messages/unlabel") ||
                      EQ(route,len,"/mail/v4/messages/read") || EQ(route,len,"/mail/v4/messages/unread");
-        if (!!body_len != (EQ(route,len,"/auth/v4/2fa") || change)) return 0;
+        int create = EQ(route,len,"/contacts/v4/contacts");
+        int modify = body_len && contains(route,len,"/contacts/v4/contacts/");
+        if (!!body_len != (EQ(route,len,"/auth/v4/2fa") || change || create || modify)) return 0;
         if (EQ(token, token_len, "expired-token")) {
             static const char denied[] = "{\"Code\":0}";
             if (capacity < sizeof(denied)-1) return 0;
@@ -68,6 +70,25 @@ uint64_t vm_proton_https(const uint8_t *uid, size_t uid_len,
         else if (EQ(route,len,"/core/v4/keys/salts")) file = "salts";
         else if (EQ(route,len,"/calendar/v1")) file = "calendars";
         else if (contains(route,len,"/mail/v4/messages?")) file = "messages";
+        else if (create || modify) {
+            if (EQ(route,len,"/contacts/v4/contacts/delete")) {
+                if (!contains(body,body_len,"\"IDs\":[")) return 0;
+                file = "contact_delete";
+            } else {
+                if (!contains(body,body_len,"\"Cards\":[") || !contains(body,body_len,"BEGIN PGP SIGNATURE")) return 0;
+                file = create ? "contact_create" : "contact_update";
+            }
+            const char *capture = getenv("VM_CONTACT_CAPTURE");
+            if (capture && !strcmp(capture,"1")) {
+                char path[4096];
+                int n = snprintf(path,sizeof(path),"%s/%s.request",dir,file);
+                if (n < 0 || (size_t)n >= sizeof(path)) return 0;
+                FILE *request = fopen(path, "wbx");
+                if (!request) return 0;
+                size_t written = fwrite(body,1,body_len,request);
+                if (fclose(request) || written != body_len) return 0;
+            }
+        }
         else if (contains(route,len,"/contacts/v4/contacts?")) file = "contacts";
         else if (contains(route,len,"/contacts/v4/contacts/emails?")) file = "emails";
         else if (contains(route,len,"/contacts/v4/contacts/")) file = "contact";

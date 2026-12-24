@@ -89,6 +89,9 @@ fn account_frame(raw: [u8], mut a: Account, worker: bool) -> str needs { Vault, 
     let policy = Access { mail: a.mail, content: a.content, organize: a.organize, calendar: !worker && !a.calendar.is_empty(), contacts: !worker && a.contact_access,
         bound: !a.failed && !a.users.is_empty() && !a.addresses.is_empty() }
     if args.is_object() && policy.bound && suite_route(op,args,worker) { return suite_call(mut a,op,args) }
+    if op == "write_contact" && args.is_object() && policy.bound && policy.contacts && !worker {
+        return contact_change(mut a,args)
+    }
     if !args.is_object() || !can_request(policy,op) { return "null" }
     if op == "mail" && a.mail { return metadata(mut a, args) }
     if op == "list_folders" || op == "read_email" || policy.organize && mail_mutation(op) { return mail_action(mut a, op, args) }

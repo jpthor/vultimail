@@ -43,8 +43,9 @@ exercises the control flow. No production login or keyring is needed.
 
 Blood validates the API path and each allowed query key before dispatch.
 Account scope and permission checks belong to the authenticated owner.
-The transport accepts enumerated GETs, fixed authentication operations and
-four mail PUT endpoints for read status and labels. It constrains HTTPS to
+The transport accepts enumerated GETs, fixed authentication operations,
+four mail PUT endpoints for read status and labels, and single-contact
+create, update and delete requests. It constrains HTTPS to
 the compiled Proton Mail origin, checks
 certificates and hostnames, disables proxies, redirects and netrc, and never
 logs response data. The owner controls refresh and retries. The FFI returns
@@ -91,3 +92,22 @@ Inspect the source folder before attempting another action.
 The [mail tests](../../tests/test_authenticated_mail.py) exercise only the
 mock-linked owner with temporary inputs and ephemeral OpenPGP keys. Real
 account and provider interoperability are unverified.
+
+## Contact mutations
+
+The owner and gateway must both authorize a change. The Blood transport
+constructs a single-contact POST with overwrite disabled, a PUT targeting
+one contact ID, or a PUT with one ID at the delete endpoint. Contact
+deletion is permanent. No mutation is automatically retried.
+
+The owner signs the public vCard and signs and encrypts the optional
+private section with the active primary user key. The two cards must have
+the same UID. The editor supports a restricted field set. Before replacing
+or deleting an existing card, the owner verifies detached signatures under
+one active user key and compares the current record with its snapshot.
+An unsupported layout or failed verification stops the change. The
+provider can still change between the final check and the network write.
+
+The mock build alone accepts `VM_CONTACT_CAPTURE=1` to capture synthetic
+requests for assertions in the private test directory. Tests use one
+exclusive file per operation. An existing file prevents a second capture.

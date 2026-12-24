@@ -28,7 +28,7 @@ if "$check"; then
     "$stage/response-test"
     (cd ../crypto && GOFLAGS= GOWORK=off go test -mod=readonly -count=1 -run ^TestBoundedOutput$ .)
     (cd ../crypto && GOFLAGS= GOWORK=off go test -mod=readonly -tags vmfixture -count=1 \
-        -run '^(TestPacketBridge|TestMailboxDerivationAndConfirmation|TestFixtureVault)$' .)
+        -run '^(TestPacketBridge|TestCardSeal|TestMailboxDerivationAndConfirmation|TestFixtureVault)$' .)
 fi
 for file in ../blood/*.blood; do
     case "$file" in

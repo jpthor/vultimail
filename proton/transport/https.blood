@@ -197,3 +197,44 @@ fn custom_label_id(id: str) -> bool {
     }
     false
 }
+
+fn contact_write_id(id: str) -> bool {
+    valid_handle(id) && id != "delete" && id != "emails" && id != "export" && id != "import" && id != "merge"
+}
+
+fn valid_sealed_cards(cards: str) -> bool {
+    if cards.is_empty() || cards.len() > 1048000 { return false }
+    let doc = obj(cards)
+    if doc.is_empty() || !doc.root().is_array() || doc.root().len() < 1 || doc.root().len() > 2 { return false }
+    for n in 0..doc.root().len() {
+        let .Some(card) = doc.root().at(n) else { return false }
+        if !owner_fields(card,["Type","Data","Signature"]) || unsigned_arg(card,"Type",0) != n + 2 { return false }
+        let signature = provider_string(card,"Signature")
+        if !signature.starts_with("-----BEGIN PGP SIGNATURE-----") { return false }
+        let data = provider_string(card,"Data")
+        if n == 0 && seal_uid(data,true) == "" { return false }
+        if n == 1 && !data.starts_with("-----BEGIN PGP MESSAGE-----") { return false }
+    }
+    true
+}
+
+// Caller owns the review, precondition and authorization checks. Never
+// replay an uncertain write or permit a caller-selected method or path.
+fn proton_write_contact(uid: str, access: str, id: str, cards: str) -> HttpReply needs { ProtonCurl } {
+    if !valid_handle(uid) || !http_token(access) || (id != "" && !contact_write_id(id)) { return HttpReply {} }
+    if cards == "" {
+        if id == "" { return HttpReply {} }
+        return http_execute(uid,access,"/contacts/v4/contacts/delete","{\"IDs\":[\"$id\"]}")
+    }
+    if !valid_sealed_cards(cards) { return HttpReply {} }
+    if id == "" {
+        return http_execute(uid,access,"/contacts/v4/contacts","{\"Contacts\":[{\"Cards\":$cards}],\"Overwrite\":0,\"Labels\":0}")
+    }
+    http_execute(uid,access,"/contacts/v4/contacts/$id","{\"Cards\":$cards}")
+}
+
+test "contact writes reject reserved routes and unsigned input" {
+    for id in ["delete","export","emails","a?id","../x","a/b",""] { assert !contact_write_id(id) }
+    assert contact_write_id("fixture-id")
+    for data in ["[]","{}","[{}]",r#"[{"Type":2,"Data":"BEGIN:VCARD","Signature":"invalid"}]"#] { assert !valid_sealed_cards(data) }
+}

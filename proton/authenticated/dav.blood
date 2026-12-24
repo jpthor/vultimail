@@ -117,7 +117,7 @@ fn read_resource(mut a: Account, args: std.json.DocNode, event: bool) -> str nee
     "{\"path\":\"$token\",\"content\":${quoted(content)},\"etag\":\"${fixture_digest(content)}\"}"
 }
 
-priv fn opened_resource(mut a: Account, raw: str, id: str, event: bool) -> str needs { Vault, ProtonCurl, std.sys.Random } {
+fn opened_resource(mut a: Account, raw: str, id: str, event: bool) -> str needs { Vault, ProtonCurl, std.sys.Random } {
     let doc = obj(raw)
     if doc.is_empty() { return "" }
     let key = if event { "Event" } else { "Contact" }
