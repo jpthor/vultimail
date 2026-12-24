@@ -14,6 +14,7 @@ trap 'rm -rf -- "$stage"' EXIT
 export VM_STATIC_LIBS="$PWD/$stage/static"
 mkdir "$VM_STATIC_LIBS"
 native/static-libs.sh "$VM_STATIC_LIBS"
+(cd native/alias-fixture && blood check && blood test && blood build --release -o ../../dist/test-alias-peer)
 blood/build-linux.sh
 blood/verify-linux.sh
 tests/verify_worker.sh

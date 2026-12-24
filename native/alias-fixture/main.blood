@@ -1,0 +1,31 @@
+namespace aliasfixture
+
+// Single synthetic alias-statistics request in the disposable install test.
+// No provider library, network endpoint, production socket or account files.
+fn serve(path:str) -> bool needs {std.os.Libc} fails {std.os.Errno} {
+    if !path.starts_with("/tmp/vm-alias-test.") || !path.ends_with("/peer/sl_socket") || path.contains("..") {return false}
+    let listener=std.os.unix_listen_with_mode(path,1,0o600)?
+    defer std.os.close(move listener)?
+    if std.os.term_poll(listener.borrow().raw_fd(),std.os.POLLIN,10000)<=0 {return false}
+    let fd=std.os.unix_accept(listener)?
+    defer std.os.close(move fd)?
+    let data=std.bytes.Bytes.new()
+    while data.len()<4096 {
+        if std.os.term_poll(fd.borrow().raw_fd(),std.os.POLLIN,3000)<=0 {return false}
+        if data.read_from_fd_upto(fd,4096-data.len())?==0 {return false}
+        if std.bytes.find_byte(data,0,data.len(),'\n')<data.len() {break}
+    }
+    let raw=data.to_str() ?? return false
+    if !raw.ends_with("\n") || !raw.contains("\"name\":\"simplelogin_stats\"") || !raw.contains(std.text.repeat("b",64)) {return false}
+    std.os.write_all(fd,std.bytes.of_str("{\"aliases\":1}\n"))?
+    true
+}
+pub fn main() -> u8 needs {std.os.Libc,std.sys.Env} {
+    let args=std.os.args()
+    if args.len()==1 && (serve(args[0]) ?? false) {0} else {1}
+}
+test "fixture cannot open the operational path" {
+    provide {std.os.Libc} {
+        assert !serve("/var/lib/vultimail-simplelogin/adapter.sock")?
+    }
+}

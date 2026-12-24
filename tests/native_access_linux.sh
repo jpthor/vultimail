@@ -49,14 +49,8 @@ d=$(mktemp -d /tmp/vm-alias-test.XXXXXXXX)
 chmod 711 "$d"
 install -d -m700 -o vmtestowner "$d/peer"
 install -m600 "$config" "$d/peer/config.json"
-cat >"$d/check" <<'SCRIPT'
-#!/bin/bash
-read -r request
-[[ $request == *'"name":"simplelogin_stats"'* && $request == *"$(printf 'b%.0s' {1..64})"* ]] || exit 1
-printf '{"aliases":1}\n'
-SCRIPT
-chmod 755 "$d/check"
-runuser -u vmtestowner -- socat "UNIX-LISTEN:$d/peer/sl_socket" "EXEC:$d/check" &
+install -m755 "$(dirname "$0")/../dist/test-alias-peer" "$d/check"
+runuser -u vmtestowner -- "$d/check" "$d/peer/sl_socket" &
 peer=$!
 for i in {1..100}; do [[ -S $d/peer/sl_socket ]] && break; sleep .02; done
 [[ -S $d/peer/sl_socket ]]

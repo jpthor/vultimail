@@ -1,0 +1,6 @@
+Package {
+    name: "aliasfixture"
+    version: "0.1.0"
+    entry: "aliasfixture.main"
+    ffi: .Some { value: Ffi { symbols: [] } }
+}
