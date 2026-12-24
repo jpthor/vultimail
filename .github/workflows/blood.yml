@@ -95,5 +95,9 @@ jobs:
         run: tests/check_auth.sh
       - name: Compare native and Python fixture performance
         run: .venv/bin/python benchmarks/compare.py --owner-python "$RUNNER_TEMP/owner/bin/python" --auth-mock --encrypted-dav --pairs 1
-      - name: Verify the native package without installing services
-        run: native/package-linux.sh
+      - name: Build from the Python-free native source distribution
+        run: |
+          native/export-source.sh
+          tar -xzf dist/vultimail-native-source.tar.gz -C "$RUNNER_TEMP"
+          cd "$RUNNER_TEMP/vultimail-source"
+          ./install.sh --build

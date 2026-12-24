@@ -8,7 +8,7 @@
 
 Follow the [host prerequisites](CONNECTOR.md#before-installing) and close MCP clients. From the extracted directory run
 
-    sudo ./install.sh
+    sudo ./install-legacy.sh
     vultimail-login
 
 For an installer running as the bot with a separate, non-admin login owner, follow the [Grok Bot upgrade instructions](CONNECTOR.md#grok-bot-upgrade-with-a-separate-login-owner).
@@ -42,7 +42,7 @@ The encrypted session is stored under `~/.config/vultimail/protonlite-session.FI
 
 ## Send a calendar invitation
 
-**Upgrade both processes.** Finish writes, pause phone sync and disconnect MCP clients. For an existing delegated installation the administrator runs `sudo ./install.sh box --owner protonbridge` with the current bot and owner names. Omit `--owner` if there is no delegation. The DAV-only and calendar-refresh shortcuts do not install the invitation SDK. On systemd, the existing login owner privately runs `systemctl --user restart vultimail-protonlite.service`. For standalone installations the owner can use `vultimail-login` privately and reuse the saved session. Reconnect MCP and follow the [connector check](CONNECTOR.md#check-and-connect-the-bot). After checks pass, restart a managed systemd gateway with `sudo systemctl restart vultimail-dav-managed.service` and verify `sudo vultimail-dav --status` before resuming sync. Keep the existing enrollment, route, profiles and device pairings.
+**Upgrade both processes.** Finish writes, pause phone sync and disconnect MCP clients. For an existing delegated installation the administrator runs `sudo ./install-legacy.sh box --owner protonbridge` with the current bot and owner names. Omit `--owner` if there is no delegation. The DAV-only and calendar-refresh shortcuts do not install the invitation SDK. On systemd, the existing login owner privately runs `systemctl --user restart vultimail-protonlite.service`. For standalone installations the owner can use `vultimail-login` privately and reuse the saved session. Reconnect MCP and follow the [connector check](CONNECTOR.md#check-and-connect-the-bot). After checks pass, restart a managed systemd gateway with `sudo systemctl restart vultimail-dav-managed.service` and verify `sudo vultimail-dav --status` before resuming sync. Keep the existing enrollment, route, profiles and device pairings.
 
 1. Check `capabilities(check_services=true)` for connected Calendar, the permitted `service_permissions.calendar.invitation_actions` and `from_addresses`. The owner process requires both the relevant calendar grant and `send`. Confirm the alias with `list_calendars`. Shared calendars need edit access. The organizer must be an approved active sending address for the enrolled account.
 2. Preview the request with `sender` and a complete `attendees` list. Use `create_event` to invite guests to a new event. A local weekly meeting with four occurrences can be previewed with this request.
@@ -67,7 +67,7 @@ These changes use the [Proton attendee update fields](https://github.com/ProtonM
 
 Filter access starts **off** for new, existing and headless enrollments, including read-write accounts. The grant exposes account-wide rule definitions to all connector clients and lets them change future mail routing. Enable it only on a trusted, writable enrollment.
 
-1. Finish writes, pause managed DAV sync and disconnect MCP clients. Upgrade the **full connector** on the agent host. For a delegated install the administrator runs `sudo ./install.sh box --owner protonbridge` with the original bot and owner names. Follow the [upgrade guide](CONNECTOR.md#grok-bot-upgrade-with-a-separate-login-owner) for other installations. The standalone VultiDAV droplet needs no change.
+1. Finish writes, pause managed DAV sync and disconnect MCP clients. Upgrade the **full connector** on the agent host. For a delegated install the administrator runs `sudo ./install-legacy.sh box --owner protonbridge` with the original bot and owner names. Follow the [upgrade guide](CONNECTOR.md#grok-bot-upgrade-with-a-separate-login-owner) for other installations. The standalone VultiDAV droplet needs no change.
 2. As the existing login owner, run `vultimail-setup --filters` privately without sudo. Type `ENABLE` to grant access, or press Enter to cancel. The adapter restarts and checks that it can list filters. Leave the enrollment and phone pairings in place.
 3. Reconnect MCP and check `capabilities` for `filters` under `mail_actions` and all three operations below. Check managed DAV before resuming sync. Run the same private command and type `DISABLE` to revoke access. Existing server rules continue to run.
 
@@ -89,7 +89,7 @@ For bot mail, use `"field":"recipient"` and the complete address as `value`, wit
 
 Use this to change which active Proton addresses the connector may use for outgoing mail and calendar invitations. It requires an existing send grant. The selection applies to every connector client. It preserves the enrollment token, calendar aliases, Drive, Contacts and SimpleLogin permissions, and managed DAV pairings.
 
-1. Finish writes, pause phone sync and disconnect MCP clients. To upgrade a delegated installation, the administrator runs `sudo ./install.sh box --owner protonbridge` from the updated checkout with the existing account names. The full installer updates the delegated command rules. Omit `--owner` on installations without delegation.
+1. Finish writes, pause phone sync and disconnect MCP clients. To upgrade a delegated installation, the administrator runs `sudo ./install-legacy.sh box --owner protonbridge` from the updated checkout with the existing account names. The full installer updates the delegated command rules. Omit `--owner` on installations without delegation.
 2. As the existing login owner, run `vultimail-setup --refresh-senders` privately without sudo. This also works after headless enrollment. Allow the command to list active sending addresses from the saved account. ProtonLite restarts briefly.
 3. Enter the complete set of sender numbers separated by spaces. Review both lists. Omitted addresses lose authorization. Type `APPLY` to confirm or press Enter to cancel. No messages or invitations are sent.
 4. The command restarts and probes ProtonLite before updating the connector and retiring old connections. Reconnect MCP, run the [connector check](CONNECTOR.md#check-and-connect-the-bot) and verify `from_addresses`. Check managed DAV status before resuming sync. If setup fails, keep sync paused and verify both services before retrying.

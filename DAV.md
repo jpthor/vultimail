@@ -33,7 +33,7 @@ The dashboard shows at most five conflict fingerprints per collection. Match a f
 Detailed contact read diagnostics and calendar identity checks require the current MCP worker and ProtonLite owner service. On installations that predate this feature, use the **full installer**. The `--dav-only` and `--calendar-refresh` shortcuts leave older components in place.
 
 1. Finish active writes, pause phone sync and disconnect other MCP clients. Record the current profiles with `sudo vultimail-dav --status`. Confirm which calendars the existing devices should see before the first upgraded start. Keep the same enrollment and calendar mapping during the upgrade.
-2. From the updated checkout, the administrator runs `sudo ./install.sh box --owner protonbridge`. Substitute the existing bot and login owner. Omit `--owner` for a non-delegated installation. Keep the existing route and device pairings. Avoid `--stop` and `--reset`.
+2. From the updated checkout, the administrator runs `sudo ./install-legacy.sh box --owner protonbridge`. Substitute the existing bot and login owner. Omit `--owner` for a non-delegated installation. Keep the existing route and device pairings. Avoid `--stop` and `--reset`.
 3. On systemd, the existing login owner privately runs `systemctl --user restart vultimail-protonlite.service`. On a standalone host the owner can run `vultimail-login` privately and reuse the saved session. Reconnect MCP, follow the [connector check](CONNECTOR.md#check-and-connect-the-bot) and verify the configured aliases and their `identities` in `list_calendars` if CalDAV is enabled. Stop on a failed check.
 4. The administrator runs `sudo systemctl restart vultimail-dav-managed.service` on systemd. For a running standalone gateway, use `sudo vultimail-dav --enable-calendar` to reload an existing CalDAV configuration or `sudo vultimail-dav --disable-calendar` to keep Contacts alone. Verify `sudo vultimail-dav --status` and `sudo vultimail-dav --health` before resuming sync.
 
@@ -93,13 +93,13 @@ Running `--enable-calendar` without profiles retains the configured set. To serv
 
 Use a private administrator terminal. These commands install a separate DAV environment and start one contacts-only gateway. Phones can read, create and edit contacts. Calendar sync and phone-initiated deletion stay disabled.
 
-- **New installations** — Run `sudo ./install.sh box` with your bot username and complete [interactive](README.md#interactive-quick-start) or [headless](HEADLESS.md) enrollment with read-write Contacts enabled. The normal installer includes the DAV commands and leaves them inactive.
-- **Already enrolled** — For phone-only contacts, [upgrade the connector and owner service](IMPORT.md#upgrade) before connecting the new gateway. The DAV-only installer cannot upgrade those components. When the connector already provides `list_contact_records`, `sudo ./install.sh box --dav-only` can refresh just the DAV tools. Stop any earlier manual worker before switching to managed pairing. Managed pairing state is separate and requires fresh pairing.
+- **New installations** — Run `sudo ./install-legacy.sh box` with your bot username and complete [interactive](README.md#interactive-quick-start) or [headless](HEADLESS.md) enrollment with read-write Contacts enabled. The normal installer includes the DAV commands and leaves them inactive.
+- **Already enrolled** — For phone-only contacts, [upgrade the connector and owner service](IMPORT.md#upgrade) before connecting the new gateway. The DAV-only installer cannot upgrade those components. When the connector already provides `list_contact_records`, `sudo ./install-legacy.sh box --dav-only` can refresh just the DAV tools. Stop any earlier manual worker before switching to managed pairing. Managed pairing state is separate and requires fresh pairing.
 
 To update an existing managed systemd gateway with a current connector, run these commands from the new checkout. This keeps the device pairing and Funnel route intact. The `--stop` command removes the managed configuration and is unnecessary for this upgrade.
 
 ```sh
-sudo ./install.sh box --dav-only
+sudo ./install-legacy.sh box --dav-only
 sudo systemctl restart vultimail-dav-managed.service
 sudo vultimail-dav --status
 ```

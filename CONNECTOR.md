@@ -16,10 +16,10 @@ Use Ubuntu 22.04+ or Debian 12+, a trusted owner with sudo, a separate unprivile
 
 From a trusted copy of the package run
 
-    sudo ./install.sh
+    sudo ./install-legacy.sh
     vultimail-login
 
-Enter the existing bot username or pass it directly with `sudo ./install.sh box`. Review existing members of `vultimail-clients` on shared hosts. The installer installs hash-locked Python dependencies and the bundled SDK in separate environments and starts the listener. For [agent-triggered setup](ENROLLMENT.md) use the delegated installer and let the bot run `vultimail-connect` once armed. For interactive setup the owner runs the login wizard in a private terminal without sudo.
+Enter the existing bot username or pass it directly with `sudo ./install-legacy.sh box`. Review existing members of `vultimail-clients` on shared hosts. The installer installs hash-locked Python dependencies and the bundled SDK in separate environments and starts the listener. For [agent-triggered setup](ENROLLMENT.md) use the delegated installer and let the bot run `vultimail-connect` once armed. For interactive setup the owner runs the login wizard in a private terminal without sudo.
 
 Choose an existing GPG key or press Enter to create one. Complete Proton sign-in and select services and senders. SimpleLogin can be connected during setup or later with `vultimail-setup --simplelogin`. See [native permissions and recovery](PROTONLITE.md). Continue to [check and connect the bot](#check-and-connect-the-bot).
 
@@ -29,7 +29,7 @@ For a paired Vulti agent under `box` and no interactive owner terminal, follow [
 
 When an administrator installs from `box` and the trusted login account is `protonbridge` without general sudo, specify both existing accounts. Disconnect MCP clients for the listener restart. The installer accepts explicit names without an interactive prompt.
 
-    sudo ./install.sh box --owner protonbridge
+    sudo ./install-legacy.sh box --owner protonbridge
 
 **Schedule a short outage.** Before installing, confirm the owner has a private terminal, writable home and access to their GPG keyring. The installer archives the previous Bridge configuration as root-only `/etc/vultimail/retired-config.json` and preserves blocked senders. It leaves the separate Bridge installation and session alone. Only the native provider can serve MCP requests. After installation the owner can [arm agent enrollment](ENROLLMENT.md) as `protonbridge`. Grok then runs `vultimail-connect` as `box`. Alternatively the owner can sign in manually with `vultimail-login`.
 

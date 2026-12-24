@@ -3,7 +3,7 @@
 ## Upgrade the VultiMail agent host
 
 1. Finish writes, pause any managed DAV sync that uses this adapter and disconnect MCP clients. Leave the independent VultiDAV VPS running.
-2. Install from the verified checkout with the existing bot and login owner. A delegated installation using `box` and `protonbridge` uses `sudo ./install.sh box --owner protonbridge`. Use the actual account names. See the [connector upgrade guide](CONNECTOR.md#grok-bot-upgrade-with-a-separate-login-owner). This requires a full connector update, including the bundled ProtonLite wheel, worker and delegated command rules. Keep the enrollment and phone pairings.
+2. Install from the verified checkout with the existing bot and login owner. A delegated installation using `box` and `protonbridge` uses `sudo ./install-legacy.sh box --owner protonbridge`. Use the actual account names. See the [connector upgrade guide](CONNECTOR.md#grok-bot-upgrade-with-a-separate-login-owner). This requires a full connector update, including the bundled ProtonLite wheel, worker and delegated command rules. Keep the enrollment and phone pairings.
 3. The **login owner** chooses each optional grant independently in a private terminal without sudo. These permissions apply to every connector client. Type `ENABLE` to opt in, `DISABLE` to revoke an active grant or Enter to cancel. Each change restarts the private adapter. If a permission is already present, leave it alone.
 
 | Owner command | What it enables | Prerequisites |

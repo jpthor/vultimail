@@ -16,7 +16,7 @@ A successful result means the owner service has signed in, checked the selected 
 
 ## Owner preparation
 
-Install with an explicit owner, for example `sudo ./install.sh box --owner protonbridge`. The trusted owner and bot must be distinct. Review [the delegated privileges and upgrade outage](CONNECTOR.md#grok-bot-upgrade-with-a-separate-login-owner). Anyone with unrestricted sudo can access owner files. Remove unrestricted administrative access from the bot before relying on that boundary.
+Install with an explicit owner, for example `sudo ./install-legacy.sh box --owner protonbridge`. The trusted owner and bot must be distinct. Review [the delegated privileges and upgrade outage](CONNECTOR.md#grok-bot-upgrade-with-a-separate-login-owner). Anyone with unrestricted sudo can access owner files. Remove unrestricted administrative access from the bot before relying on that boundary.
 
 As the trusted owner, create `~/.config/vultimail` with mode 0700. Prepare two files there. The owner must own both regular files. Symlinks are refused.
 

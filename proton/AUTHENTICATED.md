@@ -3,8 +3,8 @@
 The owner runs Blood for authorization, account binding, session refresh,
 mail and contact operations and conversion to DAV records. Native dependencies include
 libcurl, Proton's Go SRP and OpenPGP libraries, and GnuPG for local session
-storage. The owner and gateway run without Python. The production installer
-still provisions the Python services.
+storage. The owner and gateway run without Python. The native installer leaves services disabled.
+The separate legacy installer provisions Python services.
 
 ## Offline validation
 
@@ -42,10 +42,11 @@ account or automatically retries a failed login. The owner needs a working
 | token | Private IPC secret, 64 random hexadecimal characters |
 | mail | Enable mail, defaulting to inbox metadata |
 | folders | Allowed system folders, defaulting to INBOX |
-| grants | Optional array of `content`, `organize`, `folders`, `draft`, `send`, `attachments` and `filters`. See [mail operations](transport/README.md#mail-operations) |
-| senders | Exact approved addresses required for draft or send. See [delivery limits](transport/OUTGOING.md) |
+| grants | Optional array of `content`, `organize`, `folders`, `draft`, `send`, `schedule`, `attachments` and `filters`. See [mail operations](transport/README.md#mail-operations) |
+| senders | Exact approved addresses required for draft or send. Scheduling also requires `send` and host tzdata. See [delivery limits](transport/OUTGOING.md) |
 | drive_root | Set to a safe relative folder path or explicitly allow the whole root with `/`. Omit to disable Drive |
-| drive_grants | Subset of `tree`, `download`, `upload`, `file_edit` |
+| drive_grants | Subset of `tree`, `download`, `upload`, `file_edit`, `tree_write`, `shares`. Each of the last two requires all four base grants |
+| drive_shares | Approved alias to dedicated folder map. See [Drive sharing and snapshots](transport/DRIVE.md) |
 | calendar_write, calendar_delete | Independent DAV write and delete switches for the pinned calendar. Device authorization is also required |
 | worker_event_create, worker_event_edit, worker_event_delete | Independent MCP event permissions for the pinned calendar |
 | blocked_senders | Array of blocked sender addresses or domains |
@@ -89,7 +90,7 @@ Unsupported challenges stop enrollment. Calendar key signatures are checked.
 Record rendering does not establish authenticity of every record signature.
 
 The [coverage matrix](../native/COVERAGE.md) lists outstanding workflows.
-Calendar writes support standalone UTC events without attendees. Reads
-cover a 31-day window with limited daily and weekly recurrence. There is no general migration of existing policies.
+Calendar writes support UTC events and recurring series masters without
+attendees. See [recurrence limits](../dav-blood/README.md). There is no general migration of existing policies.
 Keep the existing services for production until the necessary workflows
 and deployment checks are covered.

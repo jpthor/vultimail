@@ -17,7 +17,7 @@ A wildcard selects calendars present at enrollment. To add a later share or chan
 
 Use this when ProtonLite already has read-write grants and the bot has a paired Vulti agent. This operation uses only the SimpleLogin record. It keeps the existing Proton login, GPG key, service grants and owner enrollment profile. It refuses metadata-only accounts and existing SimpleLogin credentials. For credential replacement use the owner's interactive `vultimail-setup --simplelogin` instead.
 
-1. Update the installed commands from the updated checkout as administrator with `sudo ./install.sh box --owner protonbridge`. Substitute the current bot and login owner. Skip this step if the updated commands and delegation are already installed. The installer restarts the connector.
+1. Update the installed commands from the updated checkout as administrator with `sudo ./install-legacy.sh box --owner protonbridge`. Substitute the current bot and login owner. Skip this step if the updated commands and delegation are already installed. The installer restarts the connector.
 2. Share a separate Vulti secret key of type **API key** for SimpleLogin. Keep credentials out of JSON, chat and shell arguments. Close any other Vulti MCP process using this pairing. The same bot-side trust requirements above apply.
 3. As the bot, save this profile as `~/.config/vultimail/simplelogin-agent.json` with mode 0600 in a 0700 directory. Use the exact shared record ID and title. The `key` field below is the **title** displayed by Vulti. Never put the API key value in this profile. Use `[]` for alias reads only. The example enables alias creation and toggling. Add `"forwarding"` or `"delete"` only with separate authorization.
 
@@ -54,7 +54,7 @@ If the bot already has a full read-write `agent.json` containing both SimpleLogi
 
 ## Prepare the profile
 
-Install the updated package as an administrator with `sudo ./install.sh box --owner protonbridge`. The bot must have a paired Vulti agent and Java available. Close any other Vulti MCP process using that pairing during setup. The owner must approve the exact login and services. Do not paste credentials or one-time codes into the profile.
+Install the updated package as an administrator with `sudo ./install-legacy.sh box --owner protonbridge`. The bot must have a paired Vulti agent and Java available. Close any other Vulti MCP process using that pairing during setup. The owner must approve the exact login and services. Do not paste credentials or one-time codes into the profile.
 
 As `box`, save the following as `~/.config/vultimail/agent.json` with mode 0600 inside a private 0700 directory. Adjust the executable path and use the exact shared record ID, site and username. For Ask-first records the owner can find IDs using Vulti's filtered shared list. The first example enables metadata only. For aliases, use the [SimpleLogin example](#one-shot-setup-with-simplelogin) instead.
 
