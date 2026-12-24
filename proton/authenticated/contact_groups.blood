@@ -4,6 +4,7 @@ struct ContactGroup {
     name:str,id:str,
     members:Vec<str> = [],
     ids:Vec<str> = [],
+    bindings:Vec<str> = [],
 }
 struct ContactIndex {
     groups:Vec<ContactGroup> = [],
@@ -13,7 +14,7 @@ struct ContactIndex {
 // IDs are opaque outside the owner. Include both email IDs and displayed names
 // in the snapshot so a changed index invalidates any pending replacement.
 fn group_etag(g:ContactGroup) -> str {
-    fixture_digest("[${quoted(g.id)},${quoted(g.name)},${std.json.encode(g.ids)},${std.json.encode(g.members)}]")
+    fixture_digest("[${quoted(g.id)},${quoted(g.name)},${std.json.encode(g.bindings)},${std.json.encode(g.members)}]")
 }
 fn group_wire(mut a:Account,g:ContactGroup) -> str {
     let path=issue_handle(mut a,"group",g.id)
@@ -75,6 +76,7 @@ fn contact_index(mut a:Account,duplicates:bool) -> Option<ContactIndex> needs { 
                     let .Some(pos)=positions.lookup(group) else {continue}
                     if !unique.insert(group.clone()) {return .None}
                     result.groups[pos].members.push(email.clone())
+                    result.groups[pos].bindings.push("$id:$email")
                     result.groups[pos].ids.push(id.clone())
                 }
             }
@@ -82,6 +84,7 @@ fn contact_index(mut a:Account,duplicates:bool) -> Option<ContactIndex> needs { 
         if page*1000+rows.len()==total {
             for i in 0..result.groups.len() {
                 result.groups[i].members.sort()
+                result.groups[i].bindings.sort()
                 result.groups[i].ids.sort()
             }
             return .Some(move result)

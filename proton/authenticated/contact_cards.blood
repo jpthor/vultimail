@@ -161,6 +161,21 @@ fn contact_patch(body:str,args:std.json.DocNode) -> str {
     out
 }
 
+// Only bounded numbers and fixed categories cross the owner socket on a
+// failed upload. Include every unconfirmed chunk, including unsent work.
+fn contact_failure(reply:HttpReply,code:u64,done:u64,total:u64) -> str {
+    let fields="\"contact_error\":\"ContactCreateError\""
+    if reply.status>=100 && reply.status<=599 {fields.push(",\"http\":${reply.status}")}
+    if reply.status==429 && reply.retry_after<=300 {fields.push(",\"retry_after\":${reply.retry_after}")}
+    if code<1000000 && code!=1000 && code!=1001 {fields.push(",\"code\":$code")}
+    if done<total && total<=10 {
+        let indices:Vec<u64>=[]
+        for n in done..total {indices.push(n+1)}
+        fields.push(",\"acknowledged\":$done,\"total\":$total,\"unconfirmed\":${std.json.encode(indices)}")
+    }
+    "{$fields}"
+}
+
 fn contact_create_cards(mut a:Account,values:Vec<str>,bulk:bool) -> str needs { Vault, ProtonCurl } {
     if values.len()==0 || values.len()>100 || (!bulk && values.len()!=1) {return "null"}
     let entries:Vec<str>=[]
@@ -171,6 +186,9 @@ fn contact_create_cards(mut a:Account,values:Vec<str>,bulk:bool) -> str needs { 
         if total>2097152 {return "null"}
         let .Some((public,private))=contact_parts(body) else {return "null"}
         if !seen.insert(seal_uid(public,true)) {return "null"}
+        if public.contains("\r\nVERSION:4.0\r\n") && !public.contains("\r\nPRODID:") {
+            public=public.replace("\r\nVERSION:4.0\r\n","\r\nVERSION:4.0\r\nPRODID:-//protonlite//EN\r\n")
+        }
         let signed=seal_cards(a,public,private)
         if !valid_sealed_cards(signed) {return "null"}
         entries.push("{\"Cards\":$signed}")
@@ -187,20 +205,26 @@ fn contact_create_cards(mut a:Account,values:Vec<str>,bulk:bool) -> str needs { 
         let extra=if bulk {",\"Import\":1"} else {""}
         let payload="{\"Contacts\":[${std.text.join(chunk,",")}],\"Overwrite\":0,\"Labels\":0$extra}"
         let reply=http_write(a.uid,a.access,"POST","/contacts/v4/contacts",payload)
-        if reply.status<200 || reply.status>=300 {return "null"}
+        let done=(offset-chunk.len())/10
+        let total=(entries.len()+9)/10
         let doc=obj(reply.body)
-        if doc.is_empty() {return "null"}
-        let code=unsigned_arg(doc.root(),"Code",0)
-        if code!=1000 && code!=1001 {return "null"}
-        let .Some(rows)=doc.root().get("Responses") else {return "null"}
-        if !rows.is_array() || rows.len()!=chunk.len() {return "null"}
+        if doc.is_empty() {return contact_failure(reply,std.u64.MAX,done,total)}
+        let code=unsigned_arg(doc.root(),"Code",std.u64.MAX)
+        let failure=contact_failure(reply,code,done,total)
+        if reply.status<200 || reply.status>=300 || (doc.root().get("Code").is_some() && code!=1000 && code!=1001) {return failure}
+        let .Some(rows)=doc.root().get("Responses") else {return failure}
+        if !rows.is_array() || rows.len()!=chunk.len() {return failure}
         let it=rows.elems()
         while it.next(rows) is .Some(row) {
-            let .Some(res)=row.get("Response") else {return "null"}
-            if unsigned_arg(res,"Code",0)!=1000 || res.get("Error").is_some() {return "null"}
-            let .Some(card)=res.get("Contact") else {return "null"}
+            let .Some(res)=row.get("Response") else {return contact_failure(reply,unsigned_arg(row,"Code",std.u64.MAX),done,total)}
+            let status=unsigned_arg(res,"Code",std.u64.MAX)
+            if (res.get("Code").is_some() && status!=1000) ||
+                (res.get("Error") is .Some(err) && !err.is_null() && (err.as_str() ?? "invalid")!="") {
+                return contact_failure(reply,status,done,total)
+            }
+            let .Some(card)=res.get("Contact") else {return failure}
             let handle=issue_handle(mut a,"contact",provider_string(card,"ID"))
-            if handle=="" || paths.contains(handle) {return "null"}
+            if handle=="" || paths.contains(handle) {return failure}
             paths.push(move handle)
         }
     }

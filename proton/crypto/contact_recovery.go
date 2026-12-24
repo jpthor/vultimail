@@ -15,6 +15,7 @@ import (
 	"sort"
 	"syscall"
 	"time"
+	"unicode/utf16"
 )
 
 var recoveryName = regexp.MustCompile("^[0-9]{10}-[a-f0-9]{32}$")
@@ -26,7 +27,7 @@ func recoveryDirectory(account string) (string, error) {
 	if !filepath.IsAbs(base) || account == "" || len(account) > 512 || os.Geteuid() == 0 {
 		return "", os.ErrPermission
 	}
-	for _, part := range []string{"", "contact-recovery", fmt.Sprintf("%x", sha256.Sum256([]byte(account)))} {
+	for _, part := range []string{"", "contact-recovery", fmt.Sprintf("%x", sha256.Sum256(legacyJSON(account)))} {
 		if part != "" {
 			base = filepath.Join(base, part)
 			if err := os.Mkdir(base, 0700); err != nil && !os.IsExist(err) {
@@ -68,6 +69,9 @@ func loadRecovery(ring *pgp.KeyRing, dir, account, id string) []byte {
 	if err != nil || int64(len(data)) != info.Size() {
 		return nil
 	}
+	if len(data) > 0 && data[0] == 91 {
+		return legacyRecovery(ring, data, account, id)
+	}
 	msg, err := pgp.NewPGPMessageFromArmored(string(data))
 	if err != nil {
 		return nil
@@ -85,6 +89,9 @@ func loadRecovery(ring *pgp.KeyRing, dir, account, id string) []byte {
 }
 
 func contactRecovery(r *Request) []byte {
+	if r.Expected == "legacy-digest" {
+		return legacyCards(r.Data)
+	}
 	dir, err := recoveryDirectory(r.Username)
 	if err != nil {
 		return nil
@@ -161,4 +168,74 @@ func contactRecovery(r *Request) []byte {
 		return nil
 	}
 	return []byte(id)
+}
+
+// Older owners stored signed, encrypted v1 arrays. Preserve the canonical JSON
+// used by their directory and post-write hashes, including ASCII escapes.
+func legacyJSON(value any) []byte {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if enc.Encode(value) != nil {
+		return nil
+	}
+	var out bytes.Buffer
+	for _, c := range utf16.Encode([]rune(string(bytes.TrimSuffix(buf.Bytes(), []byte("\n"))))) {
+		if c >= 127 {
+			fmt.Fprintf(&out, "\\u%04x", c)
+		} else {
+			out.WriteByte(byte(c))
+		}
+	}
+	return out.Bytes()
+}
+
+func legacyCards(data string) []byte {
+	var cards []struct {
+		Data, Signature string
+		Type            int
+	}
+	if json.Unmarshal([]byte(data), &cards) != nil || len(cards) < 1 || len(cards) > 2 {
+		return nil
+	}
+	for i, c := range cards {
+		if c.Type != 2+i || c.Data == "" || c.Signature == "" {
+			return nil
+		}
+	}
+	return []byte(fmt.Sprintf("%x", sha256.Sum256(legacyJSON(cards))))
+}
+
+func legacyRecovery(ring *pgp.KeyRing, data []byte, account, id string) []byte {
+	var pair []string
+	if json.Unmarshal(data, &pair) != nil || len(pair) != 2 {
+		return nil
+	}
+	msg, err := pgp.NewPGPMessageFromArmored(pair[0])
+	if err != nil {
+		return nil
+	}
+	sig, err := pgp.NewPGPSignatureFromArmored(pair[1])
+	if err != nil {
+		return nil
+	}
+	plain, err := ring.Decrypt(msg, nil, pgp.GetUnixTime())
+	if err != nil {
+		return nil
+	}
+	defer clear(plain.GetBinary())
+	if ring.VerifyDetached(plain, sig, pgp.GetUnixTime()) != nil {
+		return nil
+	}
+	var fields []json.RawMessage
+	if json.Unmarshal(plain.GetBinary(), &fields) != nil || len(fields) != 4 {
+		return nil
+	}
+	for i, expected := range []string{"contact-recovery-v1", account, id} {
+		var text string
+		if json.Unmarshal(fields[i], &text) != nil || text != expected {
+			return nil
+		}
+	}
+	return fields[3]
 }

@@ -162,3 +162,62 @@ func TestContactWorkflows(t *testing.T) {
 		t.Fatal("undo did not write")
 	}
 }
+
+func TestContactWorkflowsCompatibility(t *testing.T) {
+	var ring *pgp.KeyRing
+	dir, write, call := startContactFixture(t, record{"contacts": true, "worker_contacts": true, "contact_grants": []string{"contact_details", "contact_edit", "contact_create", "groups"}}, func(_ func(string, record), r *pgp.KeyRing) { ring = r })
+	response := func(id string) record { return record{"Response": record{"Contact": record{"ID": id}, "Error": nil}} }
+	const card = "BEGIN:VCARD\r\nVERSION:4.0\r\nUID:u\r\nFN:Sample\r\nNOTE:Private\r\nEND:VCARD\r\n"
+	write("contact_bulk.json", record{"Code": 1001, "Responses": []record{response("new")}})
+	result := call("create_contacts", record{"vcards": []string{card}})
+	if result == nil || len(result["paths"].([]any)) != 1 {
+		t.Fatal("valid import failed", result)
+	}
+	capture := filepath.Join(dir, "contact_bulk.request")
+	data := fixture[[]byte](t)(os.ReadFile(capture))
+	if bytes.Contains(data, []byte("Private")) || !bytes.Contains(data, []byte("PRODID:")) || os.Remove(capture) != nil {
+		t.Fatal("unsafe import")
+	}
+	batch := []string{}
+	responses := []record{}
+	for i := 0; i < 11; i++ {
+		id := string(rune('A' + i))
+		batch = append(batch, strings.Replace(card, "UID:u", "UID:"+id, 1))
+		if i < 10 {
+			responses = append(responses, response(id))
+		}
+	}
+	// The mock exclusively creates each capture. The second upload fails.
+	write("contact_bulk.json", record{"Code": 1001, "Responses": responses})
+	partial := call("create_contacts", record{"vcards": batch})
+	if partial["acknowledged"] != float64(1) || partial["total"] != float64(2) || partial["unconfirmed"].([]any)[0] != float64(2) {
+		t.Fatal("partial upload lost", partial)
+	}
+	if string(legacyJSON("é & 🚀")) != `"\u00e9 & \ud83d\ude80"` {
+		t.Fatal("non-canonical JSON")
+	}
+	var current struct {
+		Contact struct{ Cards json.RawMessage }
+	}
+	if json.Unmarshal(fixture[[]byte](t)(os.ReadFile(filepath.Join(dir, "contact.json"))), &current) != nil {
+		t.Fatal("malformed synthetic data")
+	}
+	old := sealCards(ring, "BEGIN:VCARD\r\nVERSION:4.0\r\nUID:c1\r\nFN:Name c1\r\nEND:VCARD\r\n", "")
+	item := record{"target": "c1", "before": json.RawMessage(old), "after": string(legacyCards(string(current.Contact.Cards))), "review": record{"target_name": []string{"Name c1"}, "added": []string{"NOTE:Private"}}}
+	const id = "1700000000-00112233445566778899aabbccddeeff"
+	text := legacyJSON([]any{"contact-recovery-v1", "fixture-owner", id, []record{item}})
+	pair := legacyJSON([]string{driveWrap(ring, text, nil), driveSign(ring, text)})
+	t.Setenv("VULTIMAIL_AUTH_DIR", dir)
+	folder := fixture[string](t)(recoveryDirectory("fixture-owner"))
+	if os.WriteFile(filepath.Join(folder, id), pair, 0600) != nil {
+		t.Fatal("write recovery fixture")
+	}
+	review := call("undo_contact_batch", record{"snapshot_id": id})
+	if review["requires_confirmation"] != true || review["items"].([]any)[0].(record)["status"] != "restore" {
+		t.Fatal("legacy review failed", review)
+	}
+	other := "1700000001-00112233445566778899aabbccddeeff"
+	if os.WriteFile(filepath.Join(folder, other), pair, 0600) != nil || call("undo_contact_batch", record{"snapshot_id": other}) != nil {
+		t.Fatal("substituted recovery accepted")
+	}
+}

@@ -160,14 +160,20 @@ fn undo_merges(mut a:Account,prior:RuleReview,token:str,id:str) -> str needs {Va
         let handle=issue_handle(mut a,"contact",target)
         if handle=="" || !seen.insert(target.clone()) {return "null"}
         let .Some(before)=row.get("before") else {return "null"}
-        let .Some(name)=row.get("target_name") else {return "null"}
-        let .Some(added)=row.get("added") else {return "null"}
         let .Some(current)=contact_read(mut a,target,false) else {return "null"}
+        let review=row.get("review") ?? row
+        let .Some(name)=review.get("target_name") else {return "null"}
+        let .Some(added)=review.get("added") else {return "null"}
         let changes=before.encode()
         let digest=recovery_digest(changes)
         let actual=recovery_digest(current.sealed)
         if digest=="" {return "null"}
-        let status=if actual==digest {"already_original"} else if actual!="" && actual==provider_string(row,"after") {"restore"} else {"conflict"}
+        let matched=actual!="" && actual==provider_string(row,"after")
+        if row.get("review").is_some() && actual!="" {
+            let fingerprint=vault_call("{\"op\":\"contact_recovery\",\"Expected\":\"legacy-digest\",\"Data\":${quoted(current.sealed)}}",64)
+            matched=fingerprint.len()==64 && fingerprint==provider_string(row,"after")
+        }
+        let status=if actual==digest {"already_original"} else if matched {"restore"} else {"conflict"}
         let item="{\"target\":${quoted(handle)},\"target_name\":${name.encode()},\"status\":\"$status\",\"remove\":${added.encode()}}"
         items.push(item.clone())
         tags.push(current.tag.clone())

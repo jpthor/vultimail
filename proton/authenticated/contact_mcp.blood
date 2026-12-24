@@ -42,11 +42,15 @@ fn contact_mcp(mut a:Account,op:str,args:std.json.DocNode) -> str needs { Vault,
     if op=="check_contact_account" {
         let expected=filter_fold(provider_string(args,"address"))
         if !address_allowed(expected) {return "null"}
-        let doc=obj(a.addresses)
-        if doc.is_empty() || !doc.root().is_array() {return "null"}
-        let it=doc.root().elems()
-        while it.next(doc.root()) is .Some(row) {
-            if unsigned_arg(row,"Status",0)==1 && filter_fold(provider_string(row,"Email"))==expected {return r#"{"matches":true}"#}
+        let doc=obj(fetch(mut a,"/core/v4/addresses"))
+        if doc.is_empty() {return "null"}
+        let .Some(items)=doc.root().get("Addresses") else {return "null"}
+        if !items.is_array() {return "null"}
+        let it=items.elems()
+        while it.next(items) is .Some(row) {
+            if unsigned_arg(row,"Status",0)==1 && filter_fold(provider_string(row,"Email"))==expected {
+                return "{\"matches\":true,\"account_identity\":\"${binding(a,false)}\"}"
+            }
         }
         return r#"{"matches":false}"#
     }
@@ -67,7 +71,8 @@ fn contact_mcp(mut a:Account,op:str,args:std.json.DocNode) -> str needs { Vault,
         if !contact_value(name,400) || !address_allowed(email) {return "null"}
         let uid=owner_nonce() ?? return "null"
         let body="BEGIN:VCARD\r\nVERSION:4.0\r\nUID:$uid\r\nFN:${contact_escape(name)}\r\nEMAIL:$email\r\nEND:VCARD\r\n"
-        if contact_create_cards(mut a,[move body],false)=="null" { return "null" }
+        let created=obj(contact_create_cards(mut a,[move body],false))
+        if created.is_empty() || provider_string(created.root(),"path")=="" {return "null"}
         return r#"{"created":true}"#
     }
     if op=="save_contact" && path=="" {
@@ -81,7 +86,10 @@ fn contact_mcp(mut a:Account,op:str,args:std.json.DocNode) -> str needs { Vault,
     if op=="get_contact" {return contact_details(card.body,card.tag)}
     if op=="read_contact" {return "{\"path\":${quoted(handle)},\"content\":${quoted(card.body)},\"etag\":${quoted(card.tag)}}"}
     let expected=provider_string(args,if typed {"snapshot"} else {"etag"})
-    if !std.crypto.ct_eq(card.tag,expected) || !verify_card_pair(a,card.raw) {return "null"}
+    if !std.crypto.ct_eq(card.tag,expected) {
+        return if op=="save_contact" {r#"{"contact_error":"ContactConflict"}"#} else {"null"}
+    }
+    if !verify_card_pair(a,card.raw) {return "null"}
     let cards=""
     if op=="save_contact" || op=="update_contact" {
         let next=if typed { contact_patch(card.body,args) } else {provider_string(args,"vcard")}
