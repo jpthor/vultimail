@@ -136,6 +136,10 @@ Mappings survive deletion to prevent filename reuse by a different UID.
 
 ### Owner commands
 
+First follow [private DAV preparation](../proton/ENROLLMENT.md#prepare-a-dav-device).
+The owner exports `candidate.json` with `--dav-candidate` while its
+service is stopped. Start that service before enrolling the gateway.
+
 Run the installed `vultimail-dav-blood` as the gateway owner with
 `VULTIDAV_CONFIG_DIR` set. In the source build the executable is `davpilot`.
 The following commands use the native JSON configuration above.
@@ -143,7 +147,8 @@ The following commands use the native JSON configuration above.
 - `enroll` installs a private `candidate.json` as the initial `config.json`.
   It requires an already enrolled native owner, an empty devices array
   and matching contact, account and calendar pins. It refuses to replace
-  existing configuration.
+  existing configuration. Use `enroll --contacts-only` for a plan with
+  an empty calendar list.
 - `check` validates the private configuration offline. `serve` runs the
   configured gateway. Omitting the command still starts the gateway.
 - `pair phone https://dav.example.invalid` adds a unique device with
@@ -200,7 +205,9 @@ per user and distinct lowercase HTTPS origins for DAV and browser setup.
 is enrolled.
 
 Each user needs a separate 0700 subdirectory of the state root, named by
-their label. Stage the native owner's pinned `candidate.json` there and run
+their label. Use [dedicated DAV-only owners](../proton/ENROLLMENT.md#dedicated-dav-only-owners-for-a-family)
+to give each account an independent service and private socket. Export
+each owner's pinned `candidate.json` into its gateway state directory and run
 `enroll LABEL`. The exact address, titles, colors and alias order must match
 the TOML. The first calendar uses `default`, followed by `calendar-2` and
 so on. The gateway does not import old plaintext account sessions or device
