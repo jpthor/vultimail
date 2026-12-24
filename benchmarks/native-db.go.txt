@@ -1,0 +1,36 @@
+package main
+
+import (
+	"fmt"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+func TestTimedIssuer(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "issuer.sqlite")
+	run := func() {
+		d := openInviteStore(path)
+		if d == nil {
+			t.Fatal("open")
+		}
+		defer d.close()
+		if !d.exec("BEGIN IMMEDIATE") {
+			t.Fatal("begin")
+		}
+		k := d.key()
+		if k == nil {
+			t.Fatal("issuer key")
+		}
+		keyClearInvite(k)
+		if !d.exec("COMMIT") {
+			t.Fatal("commit")
+		}
+	}
+	run()
+	start := time.Now()
+	for i := 0; i < 200; i++ {
+		run()
+	}
+	fmt.Println("issuer", time.Since(start).Nanoseconds()/200)
+}

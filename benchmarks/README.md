@@ -1,5 +1,7 @@
 # Linux benchmarks
 
+
+[Blood package comparison](NATIVE-PORTS.md) covers the SQLite, HTTP, compression and time zone changes.
 The [latest audit](AUDIT.md) compares the unified Linux ARM64 release with
 the previous native package and the archived Python implementation. It
 includes the raw measurements and a separate cache diagnostic.
