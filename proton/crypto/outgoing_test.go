@@ -94,6 +94,12 @@ func TestOutgoingFixture(t *testing.T) {
 	if dir == "" {
 		t.Skip("synthetic fixture directory only")
 	}
+	prepareOutgoing(t, dir)
+}
+
+func prepareOutgoing(t *testing.T, dir string) *pgp.KeyRing {
+	t.Helper()
+	t.Setenv("VM_RECORD_FIXTURE", dir)
 	// Existing fixture guard requires the public test identity and private temporary directory.
 	TestRecordFixture(t)
 	own, r, public := mailFixture(t)
@@ -125,4 +131,5 @@ func TestOutgoingFixture(t *testing.T) {
 	msg := fixture[*pgp.PGPMessage](t)(own.Encrypt(pgp.NewPlainMessageFromString("Forwarded fixture text"), nil))
 	body := fixture[string](t)(msg.GetArmored())
 	write("message", record{"Code": 1000, "Message": record{"ID": "m1", "Time": 1735689600, "Subject": "Forwarded fixture subject", "Body": body, "ToList": []record{{"Address": "reader@example.invalid"}}, "Sender": record{"Address": address}, "AddressID": "fixture-address", "LabelIDs": []string{"0"}, "Attachments": []record{att}}})
+	return own
 }
