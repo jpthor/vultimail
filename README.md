@@ -12,6 +12,8 @@ and QR renderer. Blood handles HTTP framing, compression, time zones and SQLite 
 1. Follow the [Linux installation guide](native/README.md). Build as an
    unprivileged user with `./install.sh --build`. For a legacy systemd
    installation, read the migration procedure before installing.
+   For an existing connector under tini, use the
+   [container migration and rollback guide](native/CONTAINER.md).
 2. The human login owner completes [private enrollment](proton/ENROLLMENT.md).
    Migration requires a fresh private login. It leaves the old session in place.
 3. The administrator provisions the worker configuration and schedules

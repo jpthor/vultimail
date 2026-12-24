@@ -5,8 +5,10 @@ This package includes the VultiMail MCP worker, the ProtonLite owner
 the import and backup utility, the installer and systemd units. Each service keeps its own permissions.
 The Blood relay and DAV pairing code renderer are built in. The Linux
 executables include their third-party libraries. The host still supplies
-glibc, systemd, GnuPG, CA certificates, time zone data and standard shell
-tools. No Python runtime is needed.
+glibc, GnuPG, CA certificates, time zone data and standard shell
+tools. No Python runtime is needed. The default deployment uses systemd.
+For an existing Python connector under tini, use the included Blood
+supervisor and [container migration procedure](native/CONTAINER.md).
 
 ## First run
 

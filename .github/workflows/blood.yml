@@ -53,6 +53,13 @@ jobs:
           sudo bash tests/native_access_linux.sh --disposable-guest
           tar -xzf dist/vultimail-native-linux-${{ matrix.arch }}.tar.gz
           sudo bash tests/native_upgrade_linux.sh --disposable-guest "$PWD/vultimail-native"
+      - name: Exercise the package under tini with networking disabled
+        run: |
+          cd "$RUNNER_TEMP/vultimail-source"
+          docker build -t vm-tini - < tests/native_container.Dockerfile
+          docker run --rm --init --network=none \
+            -v "$PWD/vultimail-native:/suite:ro" -v "$PWD/tests:/tests:ro" \
+            vm-tini bash /tests/native_container_linux.sh --disposable-container /suite
       - name: Collect verified suite
         run: |
           mkdir -p "$RUNNER_TEMP/verified"

@@ -1,6 +1,8 @@
 # Native Linux installation
 
-Use an Ubuntu or Debian systemd host on ARM64 or x86-64. This
+For an existing container without systemd, follow
+[container migration and rollback](CONTAINER.md). The instructions
+below cover Ubuntu or Debian systemd hosts on ARM64 or x86-64. This
 installer deploys the programs and units. Enrollment, private policy and
 activation are separate. Use the migration option for an existing systemd connector.
 
@@ -22,7 +24,7 @@ TLS proxy configuration. The DAV server generates its own QR codes.
 DAV uses pinned Blood bsqlite for SQLite files and Blood time for TZif rules.
 The sqlite3 CLI is used only to check database compatibility during testing.
 The release links OpenSSL statically. Blood std.compress handles gzip and deflate.
-The release check rejects shared third-party libraries in all seven executables.
+The release check rejects shared third-party libraries in all eight executables.
 Rebuild and redeploy when those libraries receive security updates.
 Python is absent from the application and runtime.
 

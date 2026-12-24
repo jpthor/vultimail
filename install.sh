@@ -7,6 +7,7 @@ case ${1:-} in
         echo 'Build as a regular user with ./install.sh --build'
         echo 'Fresh Linux host: sudo ./install.sh BOT_LINUX_USER --owner OWNER_LINUX_USER'
         echo 'Legacy systemd connector: append --migrate to stage alongside the existing service.'
+        echo 'Existing standalone connector under tini: append --migrate-container. See native/CONTAINER.md.'
         exit 0 ;;
     --build)
         [[ $# == 1 && $EUID != 0 ]] || { echo 'Build as a regular user.' >&2; exit 2; }
@@ -14,7 +15,7 @@ case ${1:-} in
 esac
 [[ $EUID == 0 ]] || { echo 'Run the installer with sudo.' >&2; exit 1; }
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
-[[ ( $# == 3 || ( $# == 4 && $4 == --migrate ) ) && $2 == --owner && $1 != -* ]] || { echo 'See ./install.sh --help' >&2; exit 2; }
+[[ ( $# == 3 || ( $# == 4 && ( $4 == --migrate || $4 == --migrate-container ) ) ) && $2 == --owner && $1 != -* ]] || { echo 'See ./install.sh --help' >&2; exit 2; }
 case "$(uname -sm)" in
     'Linux aarch64') arch=arm64 ;;
     'Linux x86_64') arch=x86_64 ;;
