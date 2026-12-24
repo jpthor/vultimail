@@ -30,6 +30,16 @@ fn master_parts(text:str,uid:str,address:str,previous:bool,sequence:u64) -> Opti
     let finish=sdk_fold("DTEND;TZID=${civil.zone.name}:${civil.finish[0..15]}")
     parts.timing=parts.timing.replace("\r\nDTSTART:${civil.start}\r\n","\r\n$start\r\n")
         .replace("\r\nDTEND:${civil.finish}\r\n","\r\n$finish\r\n")
+    for i in 0..parts.excluded.len() {
+        let local=parts.excluded[i]
+        let utc=zone_instant(civil.zone,local) ?? return .None
+        if utc>parts.window.until {return .None}
+        let text=utc_text(local)
+        if text.len()!=16 {return .None}
+        let line=sdk_fold("EXDATE;TZID=${civil.zone.name}:${text[0..15]}")
+        parts.timing=parts.timing.replace("\r\nEXDATE:$text\r\n","\r\n$line\r\n")
+        parts.excluded[i]=utc
+    }
     parts.window.start=civil.utc_start.clone()
     parts.window.end=civil.utc_end.clone()
     parts.timezone=civil.zone.name.clone()
@@ -552,5 +562,20 @@ test "all-day writes preserve exclusive bounds and exact date exclusions" {
         body.replace("EXDATE;VALUE=DATE:20241225","EXDATE:20241225T000000Z"),
         body.replace("EXDATE;VALUE=DATE:20241225","EXDATE;VALUE=DATE:20241230")] {
         assert cal_parts(bad,"day","a@example.invalid",false,0).is_none()
+    }
+}
+
+test "local exclusions resolve once through daylight changes and stay in the signed card" {
+    provide {std.os.Libc} {
+        let card="BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:e1\r\nDTSTAMP:20240301T090000Z\r\nDTSTART;TZID=America/New_York:20240309T100000\r\nDTEND;TZID=America/New_York:20240309T110000\r\nRRULE:FREQ=DAILY;COUNT=4\r\nEXDATE;TZID=America/New_York:20240310T100000\r\nSUMMARY:Morning\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        let local="EXDATE;TZID=America/New_York:20240310T100000"
+        let input=master_parts(card,"e1","a@example.invalid",false,0) ?? {assert false;return}
+        assert input.excluded.len()==1 && utc_text(input.excluded[0])=="20240310T140000Z"
+        assert input.timing.contains(local)
+        let from_utc=master_parts(card.replace(local,"EXDATE:20240310T140000Z"),"e1","a@example.invalid",false,0) ?? {assert false;return}
+        assert from_utc.timing==input.timing
+        for value in ["$local\r\nEXDATE:20240310T140000Z","EXDATE:20240310T150000Z","EXDATE;TZID=Europe/Paris:20240310T100000"] {
+            assert master_parts(card.replace(local,value),"e1","a@example.invalid",false,0).is_none()
+        }
     }
 }

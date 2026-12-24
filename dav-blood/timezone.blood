@@ -171,8 +171,28 @@ fn local_times(text:str) -> Option<CivilEvent> needs {std.os.Libc} {
     let start=""
     let finish=""
     let normalized=""
+    let exclusions:Vec<str> = []
+    let in_event=false
     for line in source.split("\n") {
-        if line.starts_with("EXDATE") || line.starts_with("RECURRENCE-ID") {return .None}
+        if line=="BEGIN:VEVENT" {in_event=true}
+        if line=="END:VEVENT" {in_event=false}
+        if line.starts_with("RECURRENCE-ID") {return .None}
+        if line.starts_with("EXDATE") {
+            if !in_event {return .None}
+            let pair=std.text.splitn(line,":",2)
+            if pair.len()!=2 {return .None}
+            let local=pair[0].starts_with("EXDATE;TZID=")
+            if local {
+                let name=pair[0][12..pair[0].len()]
+                if !zone_name(name) || (zone!="" && name!=zone) {return .None}
+                zone=name.clone()
+            } else if pair[0]!="EXDATE" && pair[0]!="EXDATE;VALUE=DATE-TIME" {return .None}
+            for value in pair[1].split(",") {
+                if exclusions.len()>=128 || (local && !utc_stamp("${value}Z")) || (!local && !utc_stamp(value)) {return .None}
+                exclusions.push(value.clone())
+            }
+            continue
+        }
         if line.starts_with("DTSTART;") || line.starts_with("DTEND;") {
             let pair=std.text.splitn(line,":",2)
             if pair.len()!=2 || !utc_stamp("${pair[1]}Z") {return .None}
@@ -197,6 +217,18 @@ fn local_times(text:str) -> Option<CivilEvent> needs {std.os.Libc} {
     if start=="" || finish=="" || finish<=start {return .None}
     let rules=zone_rules(zone) ?? return .None
     let .Some((lo,hi))=resolved_range(rules,start,finish) else {return .None}
+    let lines=""
+    let seen=Set.new<i64>()
+    for value in exclusions {
+        let local=if value.len()==15 {seconds("${value}Z") ?? return .None} else {
+            let at=seconds(value) ?? return .None
+            at+(active_shift(rules,at) ?? return .None)
+        }
+        let resolved=zone_instant(rules,local) ?? return .None
+        if (value.len()==16 && utc_text(resolved)!=value) || !seen.insert(resolved) {return .None}
+        lines.push("EXDATE:${utc_text(local)}\r\n")
+    }
+    if lines!="" {normalized=normalized.replace("\r\nEND:VEVENT\r\n","\r\n${lines}END:VEVENT\r\n")}
     .Some(CivilEvent {zone:move rules,normalized:move normalized,start:move start,finish:move finish,utc_start:utc_text(lo),utc_end:utc_text(hi)})
 }
 

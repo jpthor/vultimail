@@ -357,11 +357,13 @@ signed clear section carries the timing and organizer. The signed encrypted
 section carries the title, location and description. Edits retain the
 original shared key packet. Only events matching this canonical signed
 layout are editable. Unsupported inputs include attendees, invitations,
-alarms, local exceptions and additional VEVENT properties.
+alarms, local detached overrides and additional VEVENT properties.
 
 Use RRULE for a series master, for example `FREQ=WEEKLY;BYDAY=MO,TH;COUNT=8`
 starting on Monday or Thursday. Signed EXDATE values must denote distinct
-occurrences. The owner rejects conflicting remote recurrence metadata,
+occurrences. For a local series, use the same TZID as DTSTART or the
+equivalent UTC instant. The owner resolves the offset on each excluded
+date. The owner rejects conflicting remote recurrence metadata,
 unsigned exclusions and replacements that remove the rule. Replacing the
 master changes the entire series, including future occurrences. Deleting
 it removes the entire series.

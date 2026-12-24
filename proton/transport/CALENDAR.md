@@ -51,7 +51,7 @@ WKST. Monthly and yearly rules support BYMONTH, signed BYMONTHDAY, weekday
 lists and BYSETPOS. Use a single explicit month for yearly position
 selection and an explicit month list for numbered yearly weekdays.
 The initial date must satisfy the rule. Local times before 1970, embedded zone definitions,
-local EXDATEs, local detached overrides, arbitrary BY filters, all-day
+local detached overrides, arbitrary BY filters, all-day
 invitations and range overrides remain unsupported. Detached UTC solo
 events follow the [DAV rules](../../dav-blood/README.md).
 
