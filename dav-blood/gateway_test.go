@@ -65,6 +65,7 @@ func TestPinnedGateway(t *testing.T) {
 	bulkEntered, bulkRelease := make(chan struct{}), make(chan struct{})
 	var pauseBulk atomic.Bool
 	var calls atomic.Int32
+	answers := make(chan func(any, row) row, 2)
 	done := make(chan struct{})
 	defer func() { server.Close(); <-done }()
 	go func() {
@@ -87,6 +88,12 @@ func TestPinnedGateway(t *testing.T) {
 				if !ok {
 					t.Error("missing parameters")
 					return
+				}
+				select {
+				case reply := <-answers:
+					json.NewEncoder(conn).Encode(reply(frame[1], a))
+					return
+				default:
 				}
 				resp := row{"account_identity": account}
 				switch frame[1] {
@@ -257,6 +264,140 @@ func TestPinnedGateway(t *testing.T) {
 	sync := func(collection, token string, want int) string {
 		return call("REPORT", "/vulti/"+collection+"/", `<sync-collection xmlns="DAV:"><sync-token>`+token+`</sync-token><sync-level>1</sync-level><prop><getetag/></prop></sync-collection>`, want)
 	}
+	// Reuse is conditional on the owner confirming the exact request. Check
+	// owner round trips directly so a stale local reply cannot pass on timing.
+	const collection = "/vulti/contacts/"
+	const query = `<C:addressbook-query xmlns:C="urn:ietf:params:xml:ns:carddav" xmlns:D="DAV:"><D:prop><D:getetag/><C:address-data/></D:prop><C:filter/></C:addressbook-query>`
+	grant["scope"] = "contacts-delete"
+	delete(grant, "calendar_identities")
+	save()
+	lease := digest("test report")
+	complete := row{"account_identity": account, "cards": []string{card}, "report_lease": lease}
+	confirmed := row{"account_identity": account, "unchanged": true, "report_lease": lease}
+	expectSnapshot := func(wantLease bool, reply row) {
+		answers <- func(op any, args row) row {
+			got, present := args["report_lease"]
+			if op != "contact_snapshot" || args["account_identity"] != account || present != wantLease || present && got != lease {
+				t.Error("wrong report lease or account")
+			}
+			return reply
+		}
+	}
+	report := func(body string, wantLease bool, reply row, status int) string {
+		t.Helper()
+		before := calls.Load()
+		expectSnapshot(wantLease, reply)
+		got := call("REPORT", collection, body, status)
+		if calls.Load() != before+1 || len(answers) != 0 || strings.Contains(got, lease) || status != 207 && strings.Contains(got, "Fixture Contact") {
+			t.Fatal("report skipped owner validation, retried or disclosed private data")
+		}
+		return got
+	}
+	first := report(query, false, complete, 207)
+	if !strings.Contains(first, "Fixture Contact") || report(query, true, confirmed, 207) != first {
+		t.Fatal("warm report differs from cold inventory")
+	}
+	// Owners may withdraw the lease by returning fresh data instead of an
+	// acknowledgment. A legacy snapshot with no lease cannot be reused.
+	changed := strings.Replace(card, "Fixture Contact", "New Contact", 1)
+	replacement := report(query, true, row{"account_identity": account, "cards": []string{changed}}, 207)
+	if !strings.Contains(replacement, "New Contact") || strings.Contains(replacement, "Fixture Contact") {
+		t.Fatal("discarded a new owner snapshot")
+	}
+	report(query, false, complete, 207)
+	if strings.Contains(report(strings.Replace(query, "<C:address-data/>", "", 1), false, complete, 207), "Fixture Contact") {
+		t.Fatal("report reused a different projection")
+	}
+	report(query, false, complete, 207)
+	report(query, true, row{"contact_error": "APIError", "http": 429, "retry_after": 53}, 429)
+	report(query, false, complete, 207)
+	report(query, true, row{"account_identity": other, "unchanged": true, "report_lease": lease}, 503)
+	report(query, false, complete, 207)
+	report(query, true, row{"account_identity": account, "unchanged": true, "report_lease": digest("different")}, 503)
+	report(query, false, complete, 207)
+
+	// A write always scans afresh. Do not carry a previously confirmed card
+	// through a successful deletion or back into an empty owner snapshot.
+	expectSnapshot(false, complete)
+	answers <- func(op any, args row) row {
+		if op != "write_contact" || args["uid"] != "person" || args["expected"] != digest(card) || args["content"] != "" {
+			t.Error("wrong delete intent")
+		}
+		return row{"accepted": true}
+	}
+	del, err := http.NewRequest("DELETE", origin+collection+digest("person")+".vcf", nil)
+	must(err)
+	del.Header.Set("Authorization", auth)
+	del.Header.Set("If-Match", `"`+digest(card)+`"`)
+	delResp, err := client.Do(del)
+	must(err)
+	delResp.Body.Close()
+	if delResp.StatusCode != 204 || len(answers) != 0 {
+		t.Fatal("delete against warm report failed", delResp.StatusCode)
+	}
+	if strings.Contains(report(query, false, row{"account_identity": account, "cards": []string{}}, 207), "Fixture Contact") {
+		t.Fatal("deleted card returned from warm report")
+	}
+
+	// Both the checkpoint and the device must still be valid when a delayed
+	// owner acknowledgment arrives. Reject concurrent scans of this collection.
+	duringValidation := func(change func(), status int) {
+		t.Helper()
+		report(query, false, complete, 207)
+		checking, resume := make(chan struct{}), make(chan struct{})
+		answers <- func(op any, args row) row {
+			if op != "contact_snapshot" || args["report_lease"] != lease {
+				t.Error("expected a warm query")
+			}
+			close(checking)
+			select {
+			case <-resume:
+			case <-time.After(3 * time.Second):
+				t.Error("warm report blocked invalidation")
+			}
+			return confirmed
+		}
+		warm, err := http.NewRequest("REPORT", origin+collection, strings.NewReader(query))
+		must(err)
+		warm.Header.Set("Authorization", auth)
+		warm.Header.Set("Depth", "1")
+		revoked := make(chan bool, 1)
+		go func() {
+			r, e := client.Do(warm)
+			if e != nil {
+				revoked <- false
+				return
+			}
+			defer r.Body.Close()
+			body, e := io.ReadAll(r.Body)
+			revoked <- e == nil && r.StatusCode == status && !strings.Contains(string(body), "Fixture Contact")
+		}()
+		select {
+		case <-checking:
+		case <-time.After(3 * time.Second):
+			t.Fatal("warm report skipped owner")
+		}
+		call("REPORT", collection, query, 503)
+		change()
+		close(resume)
+		if !<-revoked {
+			t.Fatal("warm response survived concurrent invalidation")
+		}
+	}
+	ledger := filepath.Join(dir, "sync-"+digest(`["`+account+`","/vulti/contacts/",""]`)+".json")
+	checkpoint, err := os.ReadFile(ledger)
+	must(err)
+	duringValidation(func() { must(os.WriteFile(ledger, []byte("{}"), 0600)) }, 503)
+	must(os.WriteFile(ledger, checkpoint, 0600))
+	duringValidation(func() {
+		config["devices"] = []row{}
+		save()
+	}, 403)
+	call("REPORT", collection, query, 401)
+	grant["scope"] = "all"
+	grant["calendar_identities"] = []string{other}
+	config["devices"] = []row{grant}
+	save()
 	block.Store(true)
 	slow, err := http.NewRequest("GET", origin+"/vulti/calendar-2/"+digest("sample")+".ics", nil)
 	must(err)
