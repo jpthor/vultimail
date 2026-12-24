@@ -241,6 +241,8 @@ func TestPinnedGateway(t *testing.T) {
 		}
 	}
 	options(true)
+	call("OPTIONS", "/vulti/contacts/", "", 200)
+	call("OPTIONS", "/vulti/calendar-2/", "", 200)
 	meta := call("PROPFIND", "/vulti/", "", 207)
 	if strings.Contains(meta, "/vulti/default/") || !strings.Contains(meta, "Work &amp; travel") || !strings.Contains(meta, "#123456FF") {
 		t.Fatal("incorrect scoped discovery")
@@ -276,6 +278,21 @@ func TestPinnedGateway(t *testing.T) {
 	}
 	call("PROPFIND", "/vulti/", "", 207)
 	call("GET", "/vulti/calendar-2/"+digest("sample")+".ics", "", 503)
+	// The real owner handles requests serially. Unlike the synthetic peer,
+	// it cannot answer contact queries during a calendar scan.
+	queued := calls.Load()
+	phone, e := http.NewRequest("PROPFIND", origin+"/vulti/contacts/", nil)
+	must(e)
+	phone.Header.Set("Authorization", auth)
+	phone.Header.Set("Depth", "0")
+	static, e := client.Do(phone)
+	must(e)
+	staticData, e := io.ReadAll(static.Body)
+	static.Body.Close()
+	must(e)
+	if static.StatusCode != 207 || !strings.Contains(string(staticData), "Proton Contacts") || calls.Load() != queued {
+		t.Fatal("discovery queued behind serialized owner")
+	}
 	body := sync("contacts", "", 207)
 	close(release)
 	if <-finished != 200 {
