@@ -4,6 +4,7 @@ struct Fault { key:str, status:u64, stamp:i64 }
 struct CollectionHealth {
     name:str,
     phase:str="loading",
+    retry:i64=0,
     records:u64=0,
     scan:i64=0,
     report:i64=0,
@@ -17,6 +18,7 @@ struct CollectionHealth {
 
 fn scanned(mut state:CollectionHealth,snapshot:Store,parent:str,now:i64) {
     state.scan=now
+    state.retry=0
     state.records=0
     state.groups=0
     state.conflicts=[]
@@ -32,6 +34,16 @@ fn scanned(mut state:CollectionHealth,snapshot:Store,parent:str,now:i64) {
     }
     state.blocked=snapshot.conflicts.len()+state.groups
     state.phase=if state.groups==0 {"ready"} else {"quarantine"}
+}
+
+fn scan_failure(mut state:CollectionHealth,reply:str,now:i64) {
+    state.phase="retrying"
+    state.retry=0
+    let marker="\r\nRetry-After: "
+    let parts=reply.split(marker)
+    if parts.len()!=2 {return}
+    let seconds=std.num.parse_u64(parts[1].split("\r\n")[0]) ?? return
+    if seconds>0 && seconds<=300 {state.retry=now+seconds.to_i64()}
 }
 
 fn activity(mut state:CollectionHealth,method:str,path:str,status:u64,now:i64) {
@@ -61,7 +73,7 @@ fn health_record(data:Vec<CollectionHealth>,marker:str) -> str {
         }
         let err=if s.phase=="retrying" {"inventory"} else {""}
         let body="\"phase\":\"${s.phase}\",\"records\":${s.records},\"scan\":${s.scan},\"report\":${s.report},\"write\":${s.write}"
-        body.push(",\"step\":0,\"error\":\"$err\",\"retry\":0,\"blocked\":${s.blocked},\"groups\":${s.groups},\"conflicts\":${std.json.encode(s.conflicts)}")
+        body.push(",\"step\":0,\"error\":\"$err\",\"retry\":${s.retry},\"blocked\":${s.blocked},\"groups\":${s.groups},\"conflicts\":${std.json.encode(s.conflicts)}")
         body.push(",\"failed\":${s.faults.len()},\"overflow\":${s.overflow},\"recent\":[${std.text.join(recent,",")}]")
         rows.push("${std.json.encode(s.name)}:{$body}")
     }

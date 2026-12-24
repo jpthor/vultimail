@@ -153,8 +153,9 @@ fn handle_request(gate:std.sync.Mutex<ServerState>,req:Request,body:str) -> str 
     let .Some(work)=p.job else {return result}
     let reply=scan_request(mut work,body)
     let status=std.num.parse_u64(reply[9..12]) ?? 500
-    if status==503 {work.health.phase="retrying"}
-    activity(mut work.health,req.method,req.path,status,std.time.wall_ns()/1000000000)
+    let now=std.time.wall_ns()/1000000000
+    if status==503 || status==429 {scan_failure(mut work.health,reply,now)}
+    activity(mut work.health,req.method,req.path,status,now)
     let key="${p.tenant}:${work.health.name}"
     gate.with {mut s=>
         let _=s.active.remove(key)

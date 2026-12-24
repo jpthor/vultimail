@@ -5,6 +5,14 @@ namespace proton
 struct CardInventory { ids:Vec<str>=[], bodies:Vec<str>=[] }
 
 fn inventory_cards(mut a:Account,deadline:u64,writing:bool) -> Option<CardInventory> needs {Vault,ProtonCurl,std.sys.Random} {
+    a.fetch_error=""
+    let result=scan_cards(mut a,deadline,writing)
+    // A failed or incomplete scan must never seed the next inventory.
+    if writing || result.is_none() {a.contact_cache=ContactCache {}}
+    result
+}
+
+priv fn scan_cards(mut a:Account,deadline:u64,writing:bool) -> Option<CardInventory> needs {Vault,ProtonCurl,std.sys.Random} {
     let generation=fixture_digest(a.access)
     let seen=Set.new<str>()
     let cards=CardInventory {}
@@ -63,11 +71,15 @@ fn inventory_cards(mut a:Account,deadline:u64,writing:bool) -> Option<CardInvent
     let until=if a.contact_cache.until>now {a.contact_cache.until} else {now+5000000000}
     let next=ContactCache {until}
     let size=0u64
+    let reused=false
     for id in cards.ids {
         if std.perf.now_ns()>=deadline {return .None}
         let key=revisions.get(id) ?? ""
         let body=exported.get(id) ?? ""
-        if !bulk && key!="" && now<a.contact_cache.until {body=a.contact_cache.bodies.get(key) ?? ""}
+        if !bulk && key!="" {
+            body=cached_card(a.contact_cache,key,std.perf.now_ns())
+            if body!="" {reused=true}
+        }
         if body=="" {
             let raw=fetch(mut a,"/contacts/v4/contacts/$id")
             if raw=="" {return .None}
@@ -81,7 +93,9 @@ fn inventory_cards(mut a:Account,deadline:u64,writing:bool) -> Option<CardInvent
         if key!="" {next.bodies.insert(key.clone(),body.clone())}
         cards.bodies.push(move body)
     }
-    if a.failed || generation!=fixture_digest(a.access) || std.perf.now_ns()>=deadline {return .None}
+    let finished=std.perf.now_ns()
+    if a.failed || generation!=fixture_digest(a.access) || finished>=deadline ||
+        (reused && finished>=a.contact_cache.until) {return .None}
     if !writing {a.contact_cache=move next}
     .Some(move cards)
 }

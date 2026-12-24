@@ -60,7 +60,7 @@ func TestPinnedGateway(t *testing.T) {
 	save()
 	server, err := net.Listen("unix", path)
 	must(err)
-	var deleted, conflict, bulk, block atomic.Bool
+	var deleted, conflict, bulk, block, throttle atomic.Bool
 	entered, release := make(chan struct{}), make(chan struct{})
 	var calls atomic.Int32
 	done := make(chan struct{})
@@ -91,6 +91,10 @@ func TestPinnedGateway(t *testing.T) {
 				case "check_contact_account":
 					resp["matches"] = a["address"] == "mock@example.invalid"
 				case "contact_snapshot":
+					if throttle.Load() {
+						resp = row{"contact_error": "APIError", "http": 429, "retry_after": 53}
+						break
+					}
 					resp["cards"] = []string{card}
 					if conflict.Load() {
 						resp["cards"] = []string{strings.Replace(card, "Fixture Contact", "Alternative", 1), card}
@@ -294,6 +298,32 @@ func TestPinnedGateway(t *testing.T) {
 		t.Fatal("health marker")
 	}
 	conflict.Store(false)
+	throttle.Store(true)
+	start := calls.Load()
+	req, e := http.NewRequest("GET", origin+file, nil)
+	must(e)
+	req.Header.Set("Authorization", auth)
+	resp, e := client.Do(req)
+	must(e)
+	limited, e := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	must(e)
+	if resp.StatusCode != 429 || resp.Header.Get("Retry-After") != "53" || len(limited) != 0 || calls.Load() != start+1 {
+		t.Fatal("throttled scan retried, lost delay or served prior data")
+	}
+	health, e = os.ReadFile(filepath.Join(dir, "health.json"))
+	must(e)
+	var throttled struct {
+		Collections map[string]struct {
+			Phase string
+			Retry int64
+		}
+	}
+	must(json.Unmarshal(health, &throttled))
+	if status := throttled.Collections["contacts"]; status.Phase != "retrying" || status.Retry < time.Now().Unix()+45 {
+		t.Fatal("scan retry missing from health")
+	}
+	throttle.Store(false)
 	grant["scope"] = "all"
 	grant["calendar_identities"] = []string{other}
 	save()

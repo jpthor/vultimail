@@ -14,8 +14,40 @@ fn mutable_card(body: str) -> Option<Metadata> {
     .Some(move meta)
 }
 
+// Only the status and a bounded numeric delay can cross the DAV boundary.
+// A transport failure may follow a committed mutation. Never replay it.
+fn contact_failure(raw:str,writing:bool) -> str {
+    if raw.len()>512 {return ""}
+    let doc=std.json.Doc.parse(raw) ?? return ""
+    if doc.is_empty() || !doc.root().is_object() {return ""}
+    let row=doc.root()
+    if row.get("accepted").is_some() || row.get("cards").is_some() {return ""}
+    let kind=field(row,"contact_error")
+    if kind!="APIError" && kind!="ReadTimeout" && kind!="ConnectionError" {return ""}
+    let http=0u64
+    if row.get("http") is .Some(code) {http=code.as_u64() ?? 0}
+    if http==429 {
+        let wait=60u64
+        if row.get("retry_after") is .Some(delay) {
+            let n=delay.as_u64() ?? 60
+            if n<=300 {wait=if n==0 {1u64} else {n}}
+        }
+        return response("429 Too Many Requests","Retry-After: $wait\r\n","",false)
+    }
+    if writing {
+        if http==401 || http==403 {return error_reply("403 Forbidden")}
+        if http==409 {return error_reply("409 Conflict")}
+        if http==412 {return error_reply("412 Precondition Failed")}
+        if http==400 || http==422 {return error_reply("422 Unprocessable Entity")}
+    }
+    if http>=400 && http<500 && http!=408 {return error_reply("503 Service Unavailable")}
+    response("503 Service Unavailable","Retry-After: 30\r\n","",false)
+}
+
 priv fn submission_reply(raw: str, creating: bool) -> str {
     let uncertain = error_reply("502 Bad Gateway")
+    let failure=contact_failure(raw,true)
+    if failure!="" {return failure}
     let doc = std.json.Doc.parse(raw) ?? return uncertain
     if doc.is_empty() || !doc.root().is_object() || doc.root().len() != 1 { return uncertain }
     if doc.root().get("accepted") is .Some(value) && (value.as_bool() ?? false) {
@@ -26,9 +58,26 @@ priv fn submission_reply(raw: str, creating: bool) -> str {
     match field(doc.root(),"error") {
         "invalid" => error_reply("400 Bad Request"),
         "conflict" => error_reply("412 Precondition Failed"),
-        "unavailable" => error_reply("503 Service Unavailable"),
+        "unavailable" => response("503 Service Unavailable","Retry-After: 30\r\n","",false),
         _ => uncertain,
     }
+}
+
+test "DAV contact failures expose only bounded retry signals and never acknowledge ambiguity" {
+    let limited=contact_failure(r#"{"contact_error":"APIError","http":429,"retry_after":53,"private":"secret"}"#,false)
+    assert limited.starts_with("HTTP/1.1 429 ") && limited.contains("Retry-After: 53\r\n") && !limited.contains("secret")
+    for value in ["301","-5","null",r#""1\r\nInjected""#] {
+        let reply=submission_reply("{\"contact_error\":\"APIError\",\"http\":429,\"retry_after\":$value}",true)
+        assert reply.contains("Retry-After: 60\r\n") && !reply.contains("Injected")
+    }
+    let forbidden=r#"{"contact_error":"APIError","http":403}"#
+    assert !contact_failure(forbidden,false).contains("Retry-After:")
+    assert submission_reply(forbidden,false).starts_with("HTTP/1.1 403 ")
+    assert submission_reply(r#"{"contact_error":"APIError","http":409}"#,false).starts_with("HTTP/1.1 409 ")
+    assert submission_reply(r#"{"contact_error":"APIError","http":412}"#,false).starts_with("HTTP/1.1 412 ")
+    assert submission_reply(r#"{"contact_error":"APIError","http":422}"#,false).starts_with("HTTP/1.1 422 ")
+    assert submission_reply(r#"{"contact_error":"ReadTimeout"}"#,false).contains("Retry-After: 30\r\n")
+    assert submission_reply(r#"{"accepted":true,"contact_error":"ReadTimeout"}"#,true).starts_with("HTTP/1.1 502 ")
 }
 
 fn submit_contact(conn: Connection, cfg: Config, snapshot: Store, req: Request,

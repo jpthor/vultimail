@@ -76,7 +76,10 @@ fn contact_change(mut a: Account, args: std.json.DocNode) -> str needs { Vault, 
 
     let generation=fixture_digest(a.access)
     let deadline=std.perf.now_ns()+20000000000
-    let state=inventory_cards(mut a,deadline,true) ?? return LOST_CARD
+    let .Some(state)=inventory_cards(mut a,deadline,true) else {
+        if a.fetch_error!="" {return a.fetch_error.clone()}
+        return LOST_CARD
+    }
     if create && state.ids.len()>=4096 {return LOST_CARD}
     let id=""
     let prior=""
@@ -87,6 +90,7 @@ fn contact_change(mut a: Account, args: std.json.DocNode) -> str needs { Vault, 
         if create || id!="" || fixture_digest(state.bodies[i])!=expected {return MOVED_CARD}
         id=state.ids[i].clone()
         let raw=fetch(mut a,"/contacts/v4/contacts/$id")
+        if raw=="" {if a.fetch_error!="" {return a.fetch_error.clone()};return LOST_CARD}
         let body=opened_resource(mut a,raw,id,false)
         if body!=state.bodies[i] {return MOVED_CARD}
         if !verify_card_pair(a,raw) || !editable_layout(raw,uid,body) {return BAD_CARD}
@@ -99,13 +103,19 @@ fn contact_change(mut a: Account, args: std.json.DocNode) -> str needs { Vault, 
         cards = seal_cards(a,public,hidden)
         if cards.is_empty() { return LOST_CARD }
     }
-    if !create && fixture_digest(fetch(mut a,"/contacts/v4/contacts/$id"))!=prior { return MOVED_CARD }
+    if !create {
+        let raw=fetch(mut a,"/contacts/v4/contacts/$id")
+        if raw=="" {if a.fetch_error!="" {return a.fetch_error.clone()};return LOST_CARD}
+        if fixture_digest(raw)!=prior {return MOVED_CARD}
+    }
     if a.failed || generation!=fixture_digest(a.access) || std.perf.now_ns()>=deadline { return LOST_CARD }
     // A failed PUT/POST may already have committed. Never retry a mutation.
     a.contact_cache = ContactCache {}
     let reply = proton_write_contact(a.uid,a.access,id,cards)
     let ok = if create { created_card(reply) } else { mail_committed(reply,id) }
-    if ok { r#"{"accepted":true}"# } else { LOST_CARD }
+    if ok {return r#"{"accepted":true}"#}
+    if reply.status>=400 || reply.timed_out {return read_failure(reply)}
+    LOST_CARD
 }
 
 test "contact updates preserve privacy and reject unsupported layouts" {

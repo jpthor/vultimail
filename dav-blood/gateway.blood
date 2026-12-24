@@ -102,13 +102,18 @@ fn snapshot_cards(raw: str, identity: str, mut snapshot: Store) -> bool {
     true
 }
 
-priv fn inventory(conn: Connection, cfg: Config, card: bool, mut snapshot: Store) -> bool needs { std.os.Libc } {
+priv fn inventory(conn: Connection, cfg: Config, card: bool, mut snapshot: Store, mut failure:str) -> bool needs { std.os.Libc } {
     if card {
         let args = "{\"address\":${std.json.encode(cfg.address)},\"account_identity\":\"${cfg.account_identity}\"}"
         let raw = call(conn,"contact_snapshot",args)
         // Legacy fixture owners return null for an unknown operation.
         // Transport errors and failed snapshots must never trigger a retry.
-        if raw != "null" { return snapshot_cards(raw,cfg.account_identity,mut snapshot) }
+        if raw != "null" {
+            if snapshot_cards(raw,cfg.account_identity,mut snapshot) {return true}
+            let reply=contact_failure(raw,false)
+            if reply!="" {failure=move reply}
+            return false
+        }
     }
     if !pinned(conn, cfg, card) { return false }
     let handles: Vec<str> = []
@@ -305,7 +310,7 @@ fn scan_request(mut work:ScanWork,body:str) -> str needs {std.sys.Clock,std.os.L
     let event_write=work.event_write
     let deadline = std.perf.now_ns() + 30000000000
     let conn = Connection { path: cfg.socket.clone(), uid: cfg.uid, key: cfg.token.clone(), deadline }
-    if !inventory(conn, cfg, card, mut snapshot) { return unavailable }
+    if !inventory(conn, cfg, card, mut snapshot,mut unavailable) { return unavailable }
     // Fail closed if the owner revoked the device or replaced the
     // configuration during a multi-call inventory.
     let current = private_config(work.dir) ?? return unavailable

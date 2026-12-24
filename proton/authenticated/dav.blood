@@ -219,9 +219,13 @@ fn cached_card(cache: ContactCache, key: str, now: u64) -> str {
 
 priv fn contact_snapshot(mut a: Account, account: str) -> str needs { Vault, ProtonCurl, std.sys.Random } {
     let deadline = std.perf.now_ns() + 30000000000
-    let cards=inventory_cards(mut a,deadline,false) ?? return "{}"
+    let .Some(cards)=inventory_cards(mut a,deadline,false) else {
+        if a.fetch_error!="" {return a.fetch_error.clone()}
+        return "{}"
+    }
     let result="{\"account_identity\":\"$account\",\"cards\":${std.json.encode(cards.bodies)}}"
-    if result.len()>=8388608 {"{}"} else {result}
+    if result.len()>=8388608 {a.contact_cache=ContactCache {};return "{}"}
+    result
 }
 
 test "cached decryption requires identical source and unexpired generation" {
