@@ -148,7 +148,15 @@ def dispatch(reader, operation, args):
                 raise ValueError()
             reply = None
         elif operation == "verify_dav_reply" and set(args) == {"message_id"}:
-            reply = reader.message("INBOX", args["message_id"], decrypt=False)
+            # Use the source attached to the search handle. Never retry the
+            # same handle against another folder or grant access by its name.
+            token = args["message_id"]
+            folder, _ = reader.lookup[token]
+            if folder != "INBOX" and not (
+                folder == "Folders/bot" and "folders" in reader.policy["grants"]
+            ):
+                raise PermissionError()
+            reply = reader.message(folder, token, decrypt=False)
             address = reply.sender.address
         else:
             raise PermissionError()

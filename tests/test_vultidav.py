@@ -572,6 +572,51 @@ class FamilyInvitations(unittest.TestCase):
         self.assertFalse((self.root / result["account"]).exists())
         self.assertNotIn("receipt", result)
 
+    def folder_handle(self, name):
+        import asyncio
+
+        self.policy["grants"].append("folders")
+        self.client.list_labels.return_value = [
+            {"Type": 3, "ID": "personal-folder", "Name": name}
+        ]
+        self.reply.labels = ["personal-folder"]
+        self.reply.subject = "Re: " + self.info["subject"]
+        self.reply.unread = False
+        self.client.list_messages.return_value = [self.reply]
+        result = asyncio.run(
+            self.host.call_tool(
+                "search_emails", {"folder": "Folders/" + name, "query": self.recipient}
+            )
+        )[1]
+        return result["messages"][0]["message_id"]
+
+    def test_bot_folder_reply_uses_search_handle_and_checks_membership(self):
+        from mcp.server.fastmcp.exceptions import ToolError
+
+        self.message_id = self.folder_handle("bot")
+        self.assertTrue(self.verify()["verified"])
+        self.reply.labels = ["0"]
+        with self.assertRaises(ToolError):
+            self.verify()
+        self.delivery.assert_called_once()
+        self.client.send.assert_called_once()
+        for call in self.client.read_message.call_args_list:
+            self.assertIs(call.kwargs["decrypt"], False)
+
+    def test_other_folder_and_revoked_folder_grant_cannot_verify(self):
+        from mcp.server.fastmcp.exceptions import ToolError
+
+        self.message_id = self.folder_handle("other")
+        with self.assertRaises(ToolError):
+            self.verify()
+        self.policy["grants"].remove("folders")
+        self.message_id = self.folder_handle("bot")
+        self.policy["grants"].remove("folders")
+        with self.assertRaises(ToolError):
+            self.verify()
+        self.client.read_message.assert_not_called()
+        self.delivery.assert_not_called()
+
     def test_registration_retry_never_sends_another_email(self):
         from mcp.server.fastmcp.exceptions import ToolError
 

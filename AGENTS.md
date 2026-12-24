@@ -1,5 +1,13 @@
 # VultiMail agent access
 
+## Owner-approved sender setup
+
+When the owner explicitly authorizes an exact sending address and account, the agent may use Proton's address settings in the owner's signed-in browser to create or verify that address. Confirm the account and domain before saving. Preserve the default sender and existing addresses. Leave sign-in and any authentication challenges to the owner. Never extract cookies or credentials.
+
+With explicit permission to approve the new sender, the agent may run only `vultimail-setup --refresh-senders` as the existing login owner on the connector host. Preserve all existing approvals and add only the requested address. Stop if the account or proposed changes differ, or if private authentication is required. Verify the resulting senders through MCP. This exception to the browser and setup restrictions below grants no permission to access mailbox contents, send mail, or reset enrollment.
+
+## Mailbox and service access
+
 Use only the local command `/usr/local/bin/vultimail-mcp` over MCP stdio for mailbox access. Pass no arguments or credentials. Use the check in [CONNECTOR.md](CONNECTOR.md#check-and-connect-the-bot) to verify access.
 
 For initial setup, when the owner has approved agent enrollment, run `/usr/local/bin/vultimail-connect` once as the bot without arguments, sudo, input or a terminal. This is the agent's setup trigger. It cannot read mail or choose permissions. If Proton requires a CAPTCHA, leave the connection running and tell the owner to run `vultimail-setup --verify` privately as the login owner. Never request or open the verification link. After success follow the connector check. If unavailable or unsuccessful, stop and report the status. Never invoke or inspect a credential helper, use a password manager directly for this connection, or retry a declined request.
