@@ -1,7 +1,7 @@
 # Staged authenticated Proton owner
 
 The owner runs Blood for authorization, account binding, session refresh,
-read requests and conversion to DAV records. Native dependencies include
+mail and contact operations and conversion to DAV records. Native dependencies include
 libcurl, Proton's Go SRP and OpenPGP libraries, and GnuPG for local session
 storage. The owner and gateway run without Python. The production installer
 still provisions the Python services.
@@ -40,11 +40,17 @@ account or automatically retries a failed login. The owner needs a working
 | fingerprint | Full 40 or 64 hexadecimal digit GPG fingerprint |
 | user_id, address | Expected Proton user ID and active address |
 | token | Private IPC secret, 64 random hexadecimal characters |
-| mail | Permit recent inbox metadata |
+| mail | Enable mail, defaulting to inbox metadata |
+| folders | Allowed system folders, defaulting to INBOX |
+| grants | Optional array of content, organize and folders permissions. See [mail operations](transport/README.md#mail-operations) |
 | blocked_senders | Array of blocked sender addresses or domains |
 | contacts | Permit contact reads |
 | calendar_id | Pinned calendar ID, empty to disable |
-| worker_uid | Optional nonzero numeric UID for the separate metadata worker |
+| worker_uid | Optional nonzero numeric UID for the separate worker |
+| worker_contacts | Allow MCP email index queries when contacts are enabled |
+| worker_calendar | Allow MCP summaries of the pinned calendar |
+| contact_write | Allow the DAV owner to create and replace supported signed contacts |
+| contact_delete | Independently allow permanent DAV contact deletion |
 
 By default the socket is `$VULTIMAIL_AUTH_DIR/socket` with mode 0600.
 The [configured DAV gateway](../dav-blood/README.md) runs as the owner,
@@ -54,9 +60,19 @@ to loopback. Keep the owner directory separate from the gateway configuration.
 Specifying a different worker UID with mail enabled selects the shared
 `/var/lib/vultimail-protonlite/adapter.sock` instead. The parent directory
 must belong to the owner with mode 0711. The service refuses to replace
-an existing shared socket. It checks the kernel peer UID and token and
-restricts the worker to inbox metadata. This option conflicts with an
+an existing shared socket. It checks the kernel peer UID and token. The
+worker has no access to raw DAV documents or DAV mutations. Explicit
+mail grants may enable decryption and message changes. Set the worker's
+discovery configuration to match the owner's authorized subset. This option conflicts with an
 installed owner using that path. Do not point it at a running installation.
+
+The [CardDAV write path](../dav-blood/README.md#opt-in-contact-mutations)
+requires separate device and owner opt-ins. Only a small canonical
+vCard layout can be modified. The owner checks signatures before editing
+or deleting and makes a final source comparison before submitting. Updates
+are not atomic with that check. Contact deletion is permanent. The example
+Caddy configuration permits only reads. The [SimpleLogin service](aliases/README.md)
+uses an independent socket and policy.
 
 ## Release limitations
 
@@ -67,8 +83,9 @@ operation remain unvalidated. Enrollment needs a separate private launcher.
 Unsupported challenges stop enrollment. Calendar key signatures are checked.
 Record rendering does not establish authenticity of every record signature.
 
-The inbox searches the latest 100 entries, returning at most 50. There is
-no authenticated message body, send, remote mutation, Drive or SimpleLogin
-support here. Configured DAV is read-only, with bounded collections and a
-31-day window. Recurring events are unsupported. Keep the existing services
-for production until these limitations and deployment checks are resolved.
+The native owner lacks outgoing mail, drafts, attachment downloads,
+Drive, filter management and full calendar operations. Calendar DAV
+is read-only with a 31-day window, all-day events and a subset of daily
+and weekly recurrence. There is no general migration of existing policies.
+Keep the existing services for production until the necessary workflows
+and deployment checks are covered.

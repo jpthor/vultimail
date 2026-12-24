@@ -621,7 +621,7 @@ class BloodDAV(unittest.TestCase):
                     "PUT", self.request(path, "OPTIONS", scope="write")[1]["Allow"]
                 )
 
-    def configured(self, fixed_port=None):
+    def configured(self, fixed_port=None, rpc=None):
         import json
         import secrets
 
@@ -629,20 +629,42 @@ class BloodDAV(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         root = Path(directory.name)
         addr = root / "socket"
-        owner = subprocess.Popen(
-            [os.environ["VULTIMAIL_OWNER_BIN"]],
-            env={
-                "VULTIMAIL_OWNER_FIXTURE_DIR": directory.name,
-                "VULTIMAIL_OWNER_FIXTURE_SCOPE": "full",
-            },
-        )
-        self.addCleanup(owner.wait, timeout=5)
-        self.addCleanup(owner.terminate)
-        deadline = time.monotonic() + 5
-        while not addr.is_socket():
-            self.assertIsNone(owner.poll())
-            self.assertLess(time.monotonic(), deadline)
-            time.sleep(0.01)
+        if rpc is None:
+            owner = subprocess.Popen(
+                [os.environ["VULTIMAIL_OWNER_BIN"]],
+                env={
+                    "VULTIMAIL_OWNER_FIXTURE_DIR": directory.name,
+                    "VULTIMAIL_OWNER_FIXTURE_SCOPE": "full",
+                },
+            )
+            self.addCleanup(owner.wait, timeout=5)
+            self.addCleanup(owner.terminate)
+            deadline = time.monotonic() + 5
+            while not addr.is_socket():
+                self.assertIsNone(owner.poll())
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.01)
+        else:
+            import socketserver
+            import threading
+
+            class Handler(socketserver.StreamRequestHandler):
+                def handle(self):
+                    token, op, args = json.loads(self.rfile.readline())
+                    if token != "a" * 64:
+                        return
+                    result = rpc(op, args)
+                    if result is not None:
+                        self.wfile.write(json.dumps(result).encode() + b"\n")
+
+            owner = socketserver.UnixStreamServer(str(addr), Handler)
+            thread = threading.Thread(
+                target=owner.serve_forever, args=(0.02,), daemon=True
+            )
+            thread.start()
+            self.addCleanup(owner.server_close)
+            self.addCleanup(thread.join, timeout=5)
+            self.addCleanup(owner.shutdown)
         scope = secrets.token_urlsafe(32)
         token = base64.b64encode(f"vulti:fixture-{scope}".encode())
         device = {
@@ -778,3 +800,99 @@ class BloodDAV(unittest.TestCase):
             ).returncode,
             2,
         )
+
+    def test_configured_contact_writes(self):
+        def digest(s):
+            return hashlib.sha256(s.encode()).hexdigest()
+
+        identity = digest('["account","fixture-owner"]')
+        path = CONTACTS + digest("friend") + ".vcf"
+        body = "BEGIN:VCARD\r\nVERSION:4.0\r\nUID:friend\r\nFN:Old\r\nTEL:+001 020\r\nEND:VCARD\r\n"
+        updated = body.replace("FN:Old", "FN:New")
+        calls, cards = [], []
+        revoke = False
+        reply = {"accepted": True}
+
+        def owner(op, args):
+            if op == "contact_snapshot":
+                if revoke:
+                    replace(devices=[])
+                return {"account_identity": identity, "cards": cards}
+            calls.append((op, args))
+            if reply and len(reply) == 1 and reply.get("accepted") is True:
+                cards[:] = [args["content"]] if args["content"] else []
+            return reply
+
+        _, scope, device, replace = self.configured(rpc=owner)
+
+        def grant(name):
+            replace(devices=[device | {"scope": name}])
+
+        def put(value, match="", href=path):
+            guard = {"If-Match": match} if match else {"If-None-Match": "*"}
+            return self.request(href, "PUT", body=value, scope=scope, **guard)[0]
+
+        def delete(tag):
+            return self.request(path, "DELETE", scope=scope, **{"If-Match": tag})[0]
+
+        self.assertEqual(put(body), 403)
+        grant("contacts-write")
+        allow = self.request(CONTACTS, "OPTIONS", scope=scope)[1]["Allow"]
+        self.assertIn("PUT", allow)
+        self.assertNotIn("DELETE", allow)
+        self.assertEqual(put(body, href=EVENT), 403)
+        self.assertEqual(put(body, href=CARD), 409)
+        self.assertEqual(put(body.replace("TEL:", "TEL;TYPE=cell:")), 400)
+        self.assertEqual(self.request(path, "PUT", body=body, scope=scope)[0], 428)
+        self.assertEqual(calls, [])
+        self.assertEqual(put(body), 201)
+        self.assertEqual(
+            calls,
+            [
+                (
+                    "write_contact",
+                    {
+                        "account_identity": identity,
+                        "address": "fixture@example.invalid",
+                        "uid": "friend",
+                        "expected": "",
+                        "content": body,
+                    },
+                )
+            ],
+        )
+        self.assertEqual(put(body), 412)
+        tag = self.request(path, "GET", scope=scope)[1]["ETag"]
+        self.assertEqual(delete(tag), 403)
+        self.assertEqual(put(updated, "*"), 412)
+        self.assertEqual(put(updated.replace("UID:friend", "UID:other"), tag), 409)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(put(updated, tag), 204)
+        self.assertEqual(calls[-1][1]["expected"], digest(body))
+        self.assertEqual(calls[-1][1]["content"], updated)
+        self.assertEqual(put(updated, tag), 412)
+        grant("contacts-delete")
+        self.assertEqual(delete(tag), 412)
+        tag = self.request(path, "GET", scope=scope)[1]["ETag"]
+        self.assertEqual(delete(tag), 204)
+        self.assertEqual(calls[-1][1]["content"], "")
+        self.assertEqual(calls[-1][1]["expected"], digest(updated))
+        self.assertEqual(len(calls), 3)
+        for response, code in [
+            (None, 502),
+            ({"error": "conflict"}, 412),
+            ({"accepted": 1}, 502),
+            ({"error": "invalid"}, 400),
+            ({"error": "unavailable"}, 503),
+            ({"accepted": True, "error": "invalid"}, 502),
+        ]:
+            reply = response
+            before = len(calls)
+            self.assertEqual(put(body), code)
+            self.assertEqual(len(calls), before + 1)
+        reply = {"accepted": True}
+        revoke = True
+        before = len(calls)
+        self.assertEqual(put(body), 403)
+        self.assertEqual(len(calls), before)
+        self.assertEqual(put(body), 401)

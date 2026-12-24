@@ -1,0 +1,87 @@
+namespace davpilot
+
+fn can_send_contact(scope: str, path: str, method: str, same_binding: bool) -> bool {
+    same_binding && (scope == "contacts-write" || scope == "contacts-delete") &&
+        (method == "PUT" || (method == "DELETE" && scope == "contacts-delete")) &&
+        child_path("/vulti/contacts/",path) && path.ends_with(".vcf")
+}
+
+// Accept only the owner-supported subset, including on the previous card.
+// Never turn a replacement into a silent loss of unsupported properties.
+fn mutable_card(body: str) -> Option<Metadata> {
+    let .Some(meta) = resource(body,true) else { return .None }
+    let unfolded = body.replace("\r\n","\n").replace("\n ","").replace("\n\t","")
+    let singles = Set.new<str>()
+    for line in unfolded.split("\n") {
+        if line == "" { continue }
+        let pair = std.text.splitn(line,":",2)
+        if pair.len() != 2 { return .None }
+        let key = std.text.upper(pair[0])
+        if key == "EMAIL" || key == "TEL" { continue }
+        if key != "BEGIN" && key != "VERSION" && key != "UID" && key != "FN" &&
+           key != "ORG" && key != "TITLE" && key != "NOTE" && key != "END" { return .None }
+        if !singles.insert(move key) { return .None }
+    }
+    .Some(move meta)
+}
+
+priv fn submission_reply(raw: str, creating: bool) -> str {
+    let uncertain = error_reply("502 Bad Gateway")
+    let doc = std.json.Doc.parse(raw) ?? return uncertain
+    if doc.is_empty() || !doc.root().is_object() || doc.root().len() != 1 { return uncertain }
+    if doc.root().get("accepted") is .Some(value) && (value.as_bool() ?? false) {
+        // The owner may reserialize fields. Only a fresh GET can supply a
+        // representation tag. Never send a second mutation on a lost reply.
+        return response(if creating { "201 Created" } else { "204 No Content" },"","",false)
+    }
+    match field(doc.root(),"error") {
+        "invalid" => error_reply("400 Bad Request"),
+        "conflict" => error_reply("412 Precondition Failed"),
+        "unavailable" => error_reply("503 Service Unavailable"),
+        _ => uncertain,
+    }
+}
+
+fn submit_contact(conn: Connection, cfg: Config, snapshot: Store, req: Request,
+        body: str, dir: str, raw: str) -> str needs { std.os.Libc } {
+    let index = find_index(snapshot.items,req.path)
+    let creating = index == snapshot.items.len()
+    let deleting = req.method == "DELETE"
+    let prior = if creating { "" } else { snapshot.items[index].etag.clone() }
+    let guard = Intent { writable: req.writable && (!deleting || req.deletable), deleting }
+    let denied = precondition(guard,prior,req.matching,req.etag)
+    if denied != "" { return error_reply(denied) }
+    let expected = ""
+    let uid = ""
+    if !creating {
+        let old = snapshot.items[index]
+        if mutable_card(old.body).is_none() { return error_reply("409 Conflict") }
+        uid = old.uid.clone()
+        expected = digest(old.body)
+    }
+    if deleting {
+        if !body.is_empty() { return error_reply("400 Bad Request") }
+    } else {
+        if req.content_type != "" && req.content_type != "text/vcard" {
+            return error_reply("415 Unsupported Media Type")
+        }
+        let .Some(card) = mutable_card(body) else { return error_reply("400 Bad Request") }
+        if (!creating && uid != card.uid) || req.path != "/vulti/contacts/${digest(card.uid)}.vcf" {
+            return error_reply("409 Conflict")
+        }
+        uid = card.uid.clone()
+        let total = body.len()
+        let count = 1u64
+        for item in snapshot.items {
+            if item.kind == "card" && item.href != req.path {
+                count += 1
+                total += item.body.len()
+            }
+        }
+        if count > 128 || total > 1048576 { return error_reply("507 Insufficient Storage") }
+    }
+    let args = "{\"account_identity\":\"${cfg.account_identity}\",\"address\":${std.json.encode(cfg.address)},\"uid\":${std.json.encode(uid)},\"expected\":\"$expected\",\"content\":${std.json.encode(body)}}"
+    let current = private_config(dir) ?? return error_reply("503 Service Unavailable")
+    if current != raw { return error_reply("403 Forbidden") }
+    submission_reply(call(conn,"write_contact",args),creating)
+}

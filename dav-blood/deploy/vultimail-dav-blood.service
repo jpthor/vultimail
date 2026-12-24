@@ -1,5 +1,5 @@
 [Unit]
-Description=VultiMail Blood read-only DAV gateway on loopback
+Description=VultiMail Blood DAV gateway on loopback
 ConditionPathExists=%h/.config/vultimail-dav-blood/config.json
 
 [Service]

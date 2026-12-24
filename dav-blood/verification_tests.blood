@@ -206,3 +206,27 @@ test "direct recurrence lookup agrees with explicit instance membership" (seed: 
     for n in 0..count { if 1 + n * interval == date { found = true } }
     assert overlaps(range,meta.window) == found
 }
+
+test "configured write decisions separate contact edits from removal and calendar access" {
+    let path = "/vulti/contacts/test.vcf"
+    for scope in ["contacts", "calendar", "all", "contacts-write", "contacts-delete", ""] {
+        for bound in [true,false] {
+            let update = bound && (scope == "contacts-write" || scope == "contacts-delete")
+            let remove = bound && scope == "contacts-delete"
+            assert can_send_contact(scope,path,"PUT",bound) == update
+            assert can_send_contact(scope,path,"DELETE",bound) == remove
+            for denied in ["/vulti/contacts/", "/vulti/default/test.vcf", "/vulti/contacts/../test.vcf", "/vulti/contacts/x.ics"] {
+                assert !can_send_contact(scope,denied,"PUT",bound)
+                assert !can_send_contact(scope,denied,"DELETE",bound)
+            }
+        }
+    }
+}
+
+test "unsupported contact data never enters a remote mutation" {
+    let basic = "BEGIN:VCARD\r\nVERSION:4.0\r\nUID:person\r\nFN:Name\r\nTEL:+001 020\r\nEND:VCARD\r\n"
+    assert mutable_card(basic).is_some()
+    for field in ["FN", "UID", "PHOTO", "TEL;TYPE=home", "item1.EMAIL", "X-UNKNOWN"] {
+        assert mutable_card(basic.replace("TEL:", "$field:")).is_none()
+    }
+}

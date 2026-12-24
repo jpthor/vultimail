@@ -20,7 +20,7 @@ without Python. Initial dependency fetching needs network access.
 | MCP | Blood on Linux | Same worker, tested over a private socket with the Blood owner |
 | SDK | Pinned Python wheel | `proton/build/vultimail-sdk` handles local JSON operations on stdio |
 | Owner | Python provider | `proton/build/vultimail-owner` serves synthetic messages, folder operations, reviewed cleanup, contacts and calendar reads |
-| DAV | Radicale and Waitress | [Blood server](../dav-blood/README.md) with guarded in-memory writes, sync and optional read-only owner snapshot |
+| DAV | Radicale and Waitress | [Blood server](../dav-blood/README.md) with sync, calendar reads and opt-in conditional contact writes |
 
 The SDK accepts one UTF-8 JSON object per line, up to 8 MiB. For example
 

@@ -70,7 +70,9 @@ priv fn property(item: Item, key: str, req: Request) -> str {
     } else if key == "D:current-user-privilege-set" {
         value = "<D:privilege><D:read/></D:privilege>"
         if req.writable && item.kind != "root" && item.kind != "principal" {
-            value.push("<D:privilege><D:write/></D:privilege>")
+            if req.deletable { value.push("<D:privilege><D:write/></D:privilege>") }
+            else if item.kind == "contacts" { value.push("<D:privilege><D:bind/></D:privilege>") }
+            else { value.push("<D:privilege><D:write-content/></D:privilege>") }
         }
     } else if item.kind == "principal" && (key == "D:principal-URL" ||
         (key == "C:calendar-home-set" && req.access != "contacts") ||
@@ -211,7 +213,9 @@ fn dispatch(mut store: Store, req: Request, body: str) -> str {
     for item in store.items {
         if item.href != req.path { continue }
         if req.method == "OPTIONS" {
-            let writes = if req.writable && item.kind != "root" && item.kind != "principal" { ", PUT, DELETE" } else { "" }
+            let writes = if req.writable && item.kind != "root" && item.kind != "principal" {
+                if req.deletable { ", PUT, DELETE" } else { ", PUT" }
+            } else { "" }
             return response("200 OK", "Allow: OPTIONS, PROPFIND, REPORT, GET, HEAD$writes\r\nDAV: 1, sync-collection\r\n", "", false)
         }
         if req.method == "REPORT" && item.kind != "calendar" && item.kind != "contacts" {

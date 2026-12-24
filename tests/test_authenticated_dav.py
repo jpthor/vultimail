@@ -48,7 +48,7 @@ class AuthenticatedDAV(unittest.TestCase):
             time.sleep(0.01)
         return owner
 
-    def start_dav(self, account=ACCOUNT, calendar=CALENDAR):
+    def start_dav(self, account=ACCOUNT, calendar=CALENDAR, scope="all"):
         config = {
             "socket": str(self.socket),
             "uid": os.getuid(),
@@ -58,7 +58,7 @@ class AuthenticatedDAV(unittest.TestCase):
             "address": ADDRESS,
             "start": "20261224T000000Z",
             "end": "20261225T000000Z",
-            "devices": [{"authorization_sha256": digest(self.auth), "scope": "all"}],
+            "devices": [{"authorization_sha256": digest(self.auth), "scope": scope}],
         }
         config_file = self.root / "config.json"
         config_file.write_text(json.dumps(config))
@@ -77,14 +77,14 @@ class AuthenticatedDAV(unittest.TestCase):
             self.assertTrue(selector.select(timeout=5))
             self.port = int(server.stdout.readline())
 
-    def request(self, path, method="GET", body=b""):
+    def request(self, path, method="GET", body=b"", **headers):
         http_conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=8)
         try:
             http_conn.request(
                 method,
                 path,
                 body=body,
-                headers={"Authorization": self.auth, "Depth": "1"},
+                headers={"Authorization": self.auth, "Depth": "1", **headers},
             )
             response = http_conn.getresponse()
             return response.status, response.headers, response.read()
@@ -108,6 +108,74 @@ class AuthenticatedDAV(unittest.TestCase):
             env={**os.environ, "VM_RECORD_FIXTURE": str(self.root)},
             check=True,
             timeout=120,
+        )
+
+    def test_contact_write_requires_owner_approval(self):
+        self.start_owner()
+        self.start_dav(scope="contacts-delete")
+        _, headers, _ = self.request(CONTACT)
+        self.assertEqual(
+            self.request(CONTACT, "DELETE", **{"If-Match": headers["ETag"]})[0], 400
+        )
+
+    def test_signed_contact_write_roundtrip(self):
+        self.encrypted_records()
+
+        def save(name, data):
+            path = self.root / (name + ".json")
+            path.write_text(json.dumps(data))
+            path.chmod(0o600)
+
+        cfg = json.loads((self.root / "policy.json").read_bytes())
+        save("policy", dict(cfg, contact_write=True, contact_delete=True))
+        save("contacts", {"Code": 1000, "Total": 0, "Contacts": []})
+        response = {"Code": 1000, "Contact": {"ID": "c1"}}
+        save("contact_create", {"Code": 1001, "Responses": [{"Response": response}]})
+        save("contact_update", response)
+        save(
+            "contact_delete",
+            {"Code": 1001, "Responses": [{"ID": "c1", "Response": {"Code": 1000}}]},
+        )
+        self.env["VM_CONTACT_CAPTURE"] = "1"
+        self.start_owner()
+        self.start_dav(scope="contacts-delete")
+        card = b"BEGIN:VCARD\r\nVERSION:4.0\r\nUID:c1\r\nFN:Sample\r\nNOTE:private value\r\nEND:VCARD\r\n"
+        self.assertEqual(
+            self.request(CONTACT, "PUT", card, **{"If-None-Match": "*"})[0], 201
+        )
+        create = json.loads((self.root / "contact_create.request").read_bytes())
+        self.assertEqual(create["Overwrite"], 0)
+        cards = create["Contacts"][0]["Cards"]
+        self.assertEqual([part["Type"] for part in cards], [2, 3])
+        self.assertTrue(
+            all("BEGIN PGP SIGNATURE" in part["Signature"] for part in cards)
+        )
+        self.assertNotIn("private value", json.dumps(create))
+        self.assertIn("BEGIN PGP MESSAGE", cards[1]["Data"])
+        # Feed the actual encrypted request back through the native read path.
+        save("contacts", {"Code": 1000, "Total": 1, "Contacts": [{"ID": "c1"}]})
+        save("contact", {"Code": 1000, "Contact": {"ID": "c1", "Cards": cards}})
+        status, headers, body = self.request(CONTACT)
+        self.assertEqual((status, body), (200, card))
+        guard = {"If-Match": headers["ETag"]}
+        new = card.replace(b"Sample", b"Updated")
+        tampered = [dict(cards[0], Signature=cards[1]["Signature"]), cards[1]]
+        save("contact", {"Code": 1000, "Contact": {"ID": "c1", "Cards": tampered}})
+        self.assertEqual(self.request(CONTACT, "PUT", new, **guard)[0], 400)
+        self.assertFalse((self.root / "contact_update.request").exists())
+        save("contact", {"Code": 1000, "Contact": {"ID": "c1", "Cards": cards}})
+        self.assertEqual(self.request(CONTACT, "PUT", new, **guard)[0], 204)
+        update = json.loads((self.root / "contact_update.request").read_bytes())
+        save("contact", {"Code": 1000, "Contact": {"ID": "c1", **update}})
+        self.assertEqual(self.request(CONTACT, "DELETE", **guard)[0], 412)
+        status, headers, body = self.request(CONTACT)
+        self.assertEqual((status, body), (200, new))
+        self.assertEqual(
+            self.request(CONTACT, "DELETE", **{"If-Match": headers["ETag"]})[0], 204
+        )
+        self.assertEqual(
+            json.loads((self.root / "contact_delete.request").read_bytes()),
+            {"IDs": ["c1"]},
         )
 
     def test_encrypted_records(self):

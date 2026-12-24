@@ -40,7 +40,7 @@ through the fixture protocol and checks each body and digest against the
 known synthetic records. Any discrepancy aborts startup before listening.
 All scopes are read-only in this mode. No HTTP input reaches the socket.
 
-## Configured read-only gateway
+## Configured gateway
 
 A private launcher sets `VULTIDAV_CONFIG_DIR` to an absolute directory
 owned by the DAV process user with mode 0700. Keep all parent directories
@@ -68,8 +68,9 @@ The configuration has exactly these nine fields.
 Each device entry holds the lowercase hexadecimal SHA-256 of the exact
 HTTP Authorization value, including the `Basic ` prefix. Use a unique
 high-entropy device secret (32 random bytes encoded as base64url or longer).
-No public fixture credentials are accepted in this mode. Valid scopes are
-`contacts`, `calendar` and `all`. Atomically replace the file to update or
+No public fixture credentials are accepted in this mode. The scopes
+`contacts`, `calendar` and `all` are read-only. Two additional scopes
+allow contact mutations as described below. Atomically replace the file to update or
 revoke devices. An empty list disables all access. Changing owner or window
 settings requires a restart. See the synthetic configuration in
 [the HTTP tests](../tests/test_dav_blood.py) for a complete example.
@@ -85,7 +86,7 @@ records and 1 MiB of bodies per collection. Unsupported or incomplete scans
 fail with 503. Failed scans never serve old data. Device-visible names
 derive from UID hashes. Sync keeps hashed names and representation tags in
 memory with 32 recent changes per collection. Gateway bodies are request-local.
-Restarting requires a fresh sync. Configured mode denies all writes.
+Restarting requires a fresh sync. The calendar remains read-only.
 
 The native owner fetches the contact list and each source record on every
 snapshot. To avoid repeat decryption, it keeps the previous complete set
@@ -95,6 +96,32 @@ The next successful snapshot replaces the set. Rebinding the account
 clears it. Data can remain allocated during idle periods. Missing,
 invalid or changed source records cannot fall back to an old vCard.
 This saves decryption and IPC work while preserving remote HTTP reads.
+
+### Opt-in contact mutations
+
+Configured mutations require both a device scope and an authenticated
+owner policy. The device must have `contacts-write` to read and PUT cards
+or `contacts-delete` for those privileges plus DELETE. Neither includes
+calendar access. The owner independently requires `contacts` and the
+matching `contact_write` or `contact_delete` permission.
+
+The only accepted href is `/vulti/contacts/<digest>.vcf` where the digest
+is the lowercase hexadecimal SHA-256 of the unfolded UID value. Use
+`If-None-Match: *` to create, or the exact strong ETag from a fresh GET
+in `If-Match` to replace or delete. A replacement keeps the UID. The
+gateway rereads the collection and checks device access immediately
+before submission. The owner rechecks the UID and content digest. These
+checks cannot rule out a concurrent change at the provider after the
+last read.
+
+Use a single UTF-8 vCard with VERSION 3.0 or 4.0, UID, FN and optional
+EMAIL, TEL, ORG, TITLE or NOTE fields. Grouped fields, parameters and
+unsupported properties are rejected. The owner also checks the existing
+record layout. A successful create returns 201. A successful replace
+or delete returns 204. Read back the resource to obtain its new ETag.
+The gateway sends one mutation and does not retry. On a lost response
+or service error, inspect the resource before issuing another write.
+Only synthetic peers have exercised this workflow.
 
 ## Optional Linux staging templates
 
@@ -156,7 +183,7 @@ multiget path isolation and stale deletes after resource recreation.
 | Read | Proton-backed records | GET, HEAD and conditional GET via authenticated owner or synthetic store |
 | Reports | Calendar and address book reports | Scoped queries, UTC event ranges and multiget for both collections |
 | Sync | Snapshot history | Per-collection tokens and a journal of the last 32 revisions |
-| Writes | Reviewed remote updates and optional deletion | Memory-only PUT and DELETE with UID and ETag guards |
+| Writes | Reviewed remote updates and optional deletion | Opt-in configured contact mutations and isolated in-memory fixture writes |
 
 In the writable synthetic store only, create a new href with `If-None-Match: *`. Replace or delete using the exact
 strong `If-Match` tag. Changing a UID, duplicating a UID within a collection
@@ -186,7 +213,7 @@ and cross-collection hrefs fail. OPTIONS omits full calendar-access
 and addressbook capability claims.
 
 Production work remains for device provisioning, TLS, concurrency,
-throttling, durable sync indexes, remote write-through, full DAV semantics,
+throttling, durable sync indexes, remote calendar writes, full DAV semantics,
 time zones, complex recurrence, broader filtering and phone interoperability. Live
 account validation is outstanding. Keep the server on loopback and out of
 production packaging until these gaps are addressed.

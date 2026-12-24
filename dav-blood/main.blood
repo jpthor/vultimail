@@ -125,6 +125,7 @@ struct Request {
     matching: str = "",
     content_type: str = "",
     writable: bool = false,
+    deletable: bool = true,
     length: u64 = 0,
     error: str = "",
 }

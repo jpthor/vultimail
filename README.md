@@ -12,7 +12,7 @@ See [reviewed workflows](WORKFLOWS.md) for rule backfills, mail threads, schedul
 
 Full Linux installations use the [Blood MCP worker](blood/README.md) by default. Download the release for your CPU architecture or build it from source with `blood/build-linux.sh` before installing. ProtonLite and SimpleLogin keep their existing owner services. Add `--python-worker` to a full install to select the Python worker instead.
 
-The [native Proton owner](proton/AUTHENTICATED.md) and [Blood DAV gateway](dav-blood/README.md) support a staged read-only path for inbox metadata, contacts and calendar events. Tests use synthetic accounts. See the [Linux speed, memory and size measurements](benchmarks/LINUX.md). The installer keeps the Python owner and DAV services until the native path covers production operations.
+The separate [Python-free staging package](native/README.md) includes the worker, [native Proton owner](proton/AUTHENTICATED.md), [Blood DAV gateway](dav-blood/README.md) and [SimpleLogin service](proton/aliases/README.md). It supports scoped mail reads and filing, contact search, calendar summaries and conditional CardDAV writes. Tests use synthetic accounts. See the [Linux speed, memory and size measurements](benchmarks/LINUX.md). The full installer keeps the Python services for workflows that still require them.
 
 ## Phone sync
 

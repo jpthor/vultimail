@@ -163,10 +163,14 @@ fn gateway(mut index: Store, request: Request, body: str) -> str needs { std.os.
     let raw = private_config(index.config_dir) ?? return unavailable
     let .Some(cfg) = parse_config(raw) else { return unavailable }
     let req = request
-    req.access = authorized(cfg.devices, req.authorization)
-    req.writable = false
+    let scope = authorized(cfg.devices, req.authorization)
+    req.writable = scope == "contacts-write" || scope == "contacts-delete"
+    req.deletable = scope == "contacts-delete"
+    req.access = if req.writable { "contacts" } else { scope.clone() }
     if req.access == "" { return challenge() }
-    if !can_read(req.access, req.path, req.method, binding(cfg) == index.binding_id) {
+    let same = binding(cfg) == index.binding_id
+    let writing = can_send_contact(scope,req.path,req.method,same)
+    if !writing && !can_read(req.access, req.path, req.method, same) {
         return error_reply("403 Forbidden")
     }
     let snapshot = empty_store(index.epoch)
@@ -181,6 +185,9 @@ fn gateway(mut index: Store, request: Request, body: str) -> str needs { std.os.
         if current != raw { return error_reply("403 Forbidden") }
         let parent = if card { "/vulti/contacts/" } else { "/vulti/default/" }
         commit_index(mut index, mut snapshot, parent)
+        if writing {
+            return submit_contact(conn,cfg,snapshot,req,body,index.config_dir,raw)
+        }
     } else {
         // Discovery must not assert a stale sync token for an unscanned collection.
         for item in mut snapshot.items { item.token = "" }
