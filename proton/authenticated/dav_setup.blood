@@ -1,0 +1,118 @@
+namespace proton
+
+// Dedicated family owners cannot accept worker peers, dispatch mail or
+// expand into other services through a hand-edited worker policy.
+fn dav_only_policy(raw:str,a:Account) -> bool {
+    let doc=obj(raw)
+    !doc.is_empty() && a.contact_access && !a.mail && a.worker_uid==0 &&
+        (a.calendar!="" || (!a.calendar_write && !a.calendar_delete)) &&
+        owner_fields(doc.root(),["token","user_id","address","fingerprint","contacts","contact_write","contact_delete",
+                                 "calendar_id","calendars","calendar_write","calendar_delete","blocked_senders"])
+}
+
+fn adapter_base(dir:str,shared:bool) -> str needs {PrivateOwner} {
+    if !shared {return dir.clone()}
+    // Mock-linked owners must never open the system adapter path.
+    if PrivateOwner.fixture()==1 {return "$dir/mock-adapter"}
+    "/var/lib/vultimail-protonlite"
+}
+
+fn adapter_path(base:str,shared:bool) -> str {
+    if shared {"$base/adapter.sock"} else {"$base/socket"}
+}
+
+// Require the owner to identify each mount explicitly. Alias reassignment
+// between review and export must invalidate the plan.
+priv fn mount_row(a:Account,node:std.json.DocNode,used:Set<str>) -> Option<str> {
+    if !owner_fields(node,["alias","id","title","color"]) {return .None}
+    let alias=provider_string(node,"alias")
+    let id=provider_string(node,"id")
+    let title=provider_string(node,"title")
+    let color=provider_string(node,"color")
+    if used.contains(alias) || title.trim()=="" || title.len()>256 || color.len()!=6 {return .None}
+    for b in std.bytes.of_str(title) {if b<32 || b==127 {return .None}}
+    for b in std.bytes.of_str(color) {
+        if !(std.text.is_ascii_digit(b) || (b>='A' && b<='F') || (b>='a' && b<='f')) {return .None}
+    }
+    for i in 0..a.calendar_names.len() {
+        if alias==a.calendar_names[i] && id==a.calendar_ids[i] && id!="" {
+            let identity=calendar_pin(a,id)
+            return .Some("{\"alias\":${quoted(alias)},\"identity\":\"$identity\",\"title\":${quoted(title)},\"color\":\"$color\"}")
+        }
+    }
+    .None
+}
+
+priv fn dav_plan(a:Account,raw:str,path:str,uid:u32) -> Option<str> {
+    let plan=obj(raw)
+    if plan.is_empty() || !a.contact_access || !path.starts_with("/") || path.len()>100 || a.address.len()>254 ||
+       uid==0 || uid==4294967295 {return .None}
+    let item=plan.root()
+    if !owner_fields(item,["user_id","address","start","end","calendars"]) ||
+        provider_string(item,"user_id")!=a.expected || provider_string(item,"address")!=a.address {return .None}
+    let start=provider_string(item,"start")
+    let end=provider_string(item,"end")
+    let lo=owner_epoch(start) ?? return .None
+    let hi=owner_epoch(end) ?? return .None
+    if lo<0 || hi<=lo || hi-lo>2678400 {return .None}
+    let rows=item.get("calendars") ?? return .None
+    if !rows.is_array() || rows.len()>32 {return .None}
+    let seen=Set.new<str>()
+    let mounts:Vec<str>=[]
+    let it=rows.elems()
+    while it.next(rows) is .Some(row) {
+        mounts.push(mount_row(a,row,seen) ?? return .None)
+        let _=seen.insert(provider_string(row,"alias"))
+    }
+    // A contacts-only candidate uses an unresolvable calendar pin.
+    if !mounts.is_empty() && !seen.contains("default") {return .None}
+    let calendar=if mounts.is_empty() {calendar_pin(a,"")} else {binding(a,true)}
+    let account=binding(a,false)
+    let result="{\"socket\":${quoted(path)},\"uid\":$uid,\"token\":${quoted(a.token)},\"address\":${quoted(a.address)},\"account_identity\":\"$account\",\"calendar_identity\":\"$calendar\",\"start\":\"$start\",\"end\":\"$end\",\"calendars\":[${std.text.join(mounts,",")}],\"devices\":[]}"
+    if result.len()>=65536 {return .None}
+    .Some(move result)
+}
+
+// This one-shot private operation acquires the usual vault lock. Publish
+// by link, so simultaneous attempts can never overwrite a reviewed candidate.
+fn dav_candidate(mut a:Account,dir:str,target:str,profile:str) -> u8
+        needs {std.os.Libc,PrivateOwner,Vault,ProtonCurl,std.sys.Random} fails {std.os.Errno} {
+    if !target.starts_with("/") || target.ends_with("/") || target.contains("//") || target==dir {return 2}
+    for part in target.split("/") {if part=="." || part==".." {return 2}}
+    let uid=std.os.current_euid() ?? return 2
+    let st=std.os.lstat(target)?
+    if std.sys.stat_mode(st)!=0o040700 || std.sys.stat_uid(st)!=uid ||
+       std.os.exists("$target/config.json")? || std.os.exists("$target/candidate.json")? {return 2}
+    let shared=a.worker_uid!=0
+    let path=adapter_path(adapter_base(dir,shared),shared)
+    let result=dav_plan(a,private_profile(profile),path,uid) ?? return 2
+    if !bind_session(mut a) || !approved_inventory(a) {return 3}
+    let nonce=owner_nonce()?
+    let temp="$target/.candidate-$nonce"
+    let fd=std.os.open(temp,std.os.O_WRONLY | std.os.O_CREAT | std.os.O_CLOEXEC | std.os.O_EXCL,0o600)?
+    defer std.os.unlink_quiet(temp)
+    defer std.os.close(move fd)?
+    let bytes=std.bytes.of_str(result)
+    std.os.write_all(fd,bytes)?
+    std.os.sync(fd)?
+    if std.os.exists("$target/config.json")? {return 2}
+    std.os.link(temp,"$target/candidate.json")?
+    std.os.unlink(temp)?
+    std.os.sync_dir(target)?
+    0
+}
+
+test "DAV candidate binds reviewed owner, alias and calendar without granting any device" {
+    let policy=r#"{"user_id":"alex","fingerprint":"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF","token":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","address":"alex@example.invalid","contacts":true,"blocked_senders":[],"calendar_id":"cal-one","calendars":{"calendar-2":"cal-two"}}"#
+    let account=account_config(policy) ?? {assert false;return}
+    assert dav_only_policy(policy,account)
+    assert !dav_only_policy(policy.replace("{\"user_id\"","{\"mail\":false,\"user_id\""),account)
+    let plan=r#"{"user_id":"alex","address":"alex@example.invalid","start":"20261201T000000Z","end":"20270101T000000Z","calendars":[{"alias":"default","id":"cal-one","title":"Work","color":"123456"},{"alias":"calendar-2","id":"cal-two","title":"Family","color":"abc123"}]}"#
+    let result=dav_plan(account,plan,"/tmp/demo/socket",505) ?? {assert false;return}
+    assert result.contains(binding(account,false)) && result.contains(binding(account,true)) && result.contains(calendar_pin(account,"cal-two"))
+    assert result.contains("\"devices\":[]") && !result.contains("cal-one") && !result.contains("cal-two")
+    for invalid in [plan.replace("alex","sam"),plan.replace("cal-one","cal-two"),plan.replace("123456","12345x"),
+                    plan.replace("calendar-2","default"),plan.replace("20270101","20270102"),plan.replace("Work","bad\\rname")] {
+        assert dav_plan(account,invalid,"/tmp/demo/socket",505).is_none()
+    }
+}

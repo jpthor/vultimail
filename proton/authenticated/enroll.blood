@@ -100,6 +100,10 @@ priv fn migrate_scope(profile:std.json.DocNode,legacy:std.json.DocNode,uid:u64) 
 }
 
 fn enrollment_files(raw:str,old:str,uid:u64,nonce:str) -> Option<OwnerFiles> {
+    prepared_files(raw,old,uid,nonce,false)
+}
+
+priv fn prepared_files(raw:str,old:str,uid:u64,nonce:str,dav:bool) -> Option<OwnerFiles> {
     let input=obj(raw)
     if input.is_empty() || uid==0 || uid>=4294967295 || nonce.len()!=64 { return .None }
     let p=input.root()
@@ -124,6 +128,10 @@ fn enrollment_files(raw:str,old:str,uid:u64,nonce:str) -> Option<OwnerFiles> {
     let base=p.encode()
     let policy="${base[0..base.len()-1]},\"token\":${quoted(nonce)}$extra}"
     let .Some(a)=account_config(policy) else {return .None}
+    if dav {
+        if old!="" || !dav_only_policy(policy,a) {return .None}
+        return .Some(OwnerFiles {policy:move policy,worker:""})
+    }
     if a.worker_uid==0 || a.worker_uid==uid || !a.mail || !a.folders.contains("INBOX") ||
        (a.worker_event_delete && !a.worker_event_edit) ||
        (a.worker_calendar_admin && !a.worker_event_edit) ||
@@ -160,11 +168,12 @@ fn prepare_owner(args:Vec<str>,dir:str) -> bool needs { std.os.Libc, std.sys.Ran
     let uid=std.os.current_euid() ?? {return false}
     let nonce=owner_nonce() ?? {return false}
     let old=""
+    let dav=args.len()==2 && args[0]=="--init-dav"
     if args.len()==3 && args[0]=="--migrate" {
         old=private_profile(args[2])
         if old=="" {return false}
-    } else if args.len()!=2 || args[0]!="--init" {return false}
-    let .Some(files)=enrollment_files(private_profile(args[1]),old,uid.to_u64(),nonce) else {return false}
+    } else if !dav && (args.len()!=2 || args[0]!="--init") {return false}
+    let .Some(files)=prepared_files(private_profile(args[1]),old,uid.to_u64(),nonce,dav) else {return false}
     PrivateOwner.publish(files.policy,files.worker)==1
 }
 

@@ -68,8 +68,10 @@ to loopback. Keep the owner directory separate from the gateway configuration.
 
 Specifying a different worker UID with mail enabled selects the shared
 `/var/lib/vultimail-protonlite/adapter.sock` instead. The parent directory
-must belong to the owner with mode 0711. The service refuses to replace
-an existing shared socket. It checks the kernel peer UID and token. The
+must belong to the owner with mode 0711. An exclusive directory lock prevents two
+owners from taking the same endpoint. A restart reclaims only a matching
+recorded socket that explicitly refuses connections. Live or unfamiliar
+sockets block startup. Dedicated family owners use separate private sockets. It checks the kernel peer UID and token. The
 worker cannot invoke the private DAV write operations. Explicit record
 permissions can expose vCards and iCalendar data through MCP. Explicit
 mail grants may enable decryption and message changes. Set the worker's

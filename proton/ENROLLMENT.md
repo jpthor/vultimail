@@ -165,6 +165,69 @@ pins while preserving other settings and the worker token. Run
 and device pins before resuming sync. No device gains a new grant from
 this command.
 
+## Prepare a DAV device
+
+Stop the owner before this one-shot operation. The server uses the same
+owner login for DAV and MCP if both services are enabled. The profile
+needs `"contacts": true`. To include a calendar, approve its
+`calendar_id` and any additional named pins in the owner profile.
+
+Prepare a private mode-0600 plan with the exact account and address.
+Choose an increasing UTC interval of at most 31 days. A calendar plan
+includes the default and any reviewed secondary mounts. Supply the exact
+ID for each alias. For contacts alone, use `"calendars": []`.
+
+```json
+{
+  "user_id": "REPLACE_WITH_VERIFIED_ACCOUNT_ID",
+  "address": "owner@example.invalid",
+  "start": "20261201T000000Z",
+  "end": "20270101T000000Z",
+  "calendars": [
+    {"alias":"default","id":"REPLACE_WITH_VERIFIED_CALENDAR_ID","title":"My calendar","color":"273EB2"}
+  ]
+}
+```
+
+```sh
+umask 077
+export VULTIDAV_CONFIG_DIR="$HOME/.config/vultimail-dav-blood"
+install -d -m700 "$VULTIDAV_CONFIG_DIR"
+"$owner" --dav-candidate "$VULTIDAV_CONFIG_DIR" "$HOME/dav-plan.json"
+```
+
+The owner checks its authenticated account, address, calendar inventory
+and sender approvals, then stores a private `candidate.json` with verified
+pins, the owner socket, token and zero devices. It refuses existing
+candidates and configurations. Keep the directory private. Never send
+this file to the bot or administrator. Start the intended owner service,
+then run the gateway's `enroll` (or `enroll --contacts-only`), `check` and
+`pair` commands from the DAV guide as the login owner. Pairing uses the
+owner's terminal. An unexpected interruption may leave a stale socket.
+The owner reclaims it only if the owner, account, path and recorded file
+identity match and the endpoint explicitly refuses a connection. Stop
+and inspect a preexisting or live endpoint before retrying.
+
+## Dedicated DAV-only owners for a family
+
+Use one private directory per label. For `alex`, set
+`VULTIMAIL_AUTH_DIR=$HOME/.local/share/vultimail-dav-owners/alex` and
+create it empty with mode 0700. Replace `--init` with
+`"$owner" --init-dav "$HOME/alex-profile.json"`. Include the fingerprint,
+account ID, address, `"contacts":true`, `"blocked_senders":[]`, optional
+calendar pins and only explicitly authorized DAV write or delete flags.
+Omit worker, mail, sender and Drive fields. The dedicated owner creates
+no worker handoff and listens only at its own private socket. Keep the
+socket path within 100 bytes.
+
+Complete private login as above and generate the candidate into the
+gateway's separate mode-0700 state directory for `alex`. For the standalone
+TOML layout, match the account address, calendar titles, colors and alias
+order exactly. Start the installed user unit `vultimail-auth@alex.service`
+and use the standalone gateway's `enroll alex` command. Repeat for each
+additional label. Never run both a shared and dedicated owner against
+the same state directory.
+
 ## Offline checks
 
 `tests/check_enrollment.sh` accepts the mock-linked binary only. It uses

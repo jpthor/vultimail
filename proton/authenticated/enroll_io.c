@@ -53,7 +53,7 @@ static int exclusive(int dir,const char *name,const uint8_t *data,size_t len) {
 
 int32_t vm_auth_profile_save(const uint8_t *policy,size_t n,const uint8_t *worker,size_t m) {
     const char *path=getenv("VULTIMAIL_AUTH_DIR");
-    if (!path || *path!='/' || !n || !m || n>=65536 || m>=65536) return 0;
+    if (!path || *path!='/' || !n || n>=65536 || m>=65536) return 0;
     int fd=open(path,O_DIRECTORY|O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
     if(fd<0) return 0;
     DIR *dir=fdopendir(fd);
@@ -66,9 +66,9 @@ int32_t vm_auth_profile_save(const uint8_t *policy,size_t n,const uint8_t *worke
             if (strcmp(e->d_name,".") && strcmp(e->d_name,"..")) break;
         }
         // Publish the worker file first. Policy presence allows owner startup.
-        if (!e && !errno && exclusive(fd,"worker.json",worker,m)) {
+        if (!e && !errno && (!m || exclusive(fd,"worker.json",worker,m))) {
             if (exclusive(fd,"policy.json",policy,n)) ok=fsync(fd)==0;
-            else unlinkat(fd,"worker.json",0);
+            else if (m) unlinkat(fd,"worker.json",0);
         }
     }
     closedir(dir);

@@ -1,0 +1,16 @@
+[Unit]
+Description=VultiMail private DAV-only owner for %i
+ConditionPathExists=%h/.local/share/vultimail-dav-owners/%i/policy.json
+
+[Service]
+Type=simple
+ExecStart=%h/.local/libexec/vultimail-auth --serve-dav
+Environment=VULTIMAIL_AUTH_DIR=%h/.local/share/vultimail-dav-owners/%i
+UnsetEnvironment=VULTIMAIL_AUTH_ENROLL VULTIMAIL_MOCK_DIR VM_ENROLL_FIXTURE
+UMask=0077
+LimitCORE=0
+NoNewPrivileges=true
+Restart=no
+
+[Install]
+WantedBy=default.target

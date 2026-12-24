@@ -5,15 +5,22 @@ pub fn main() -> u8 needs { std.sys.Clock, std.os.Libc, std.sys.Env, std.sys.Ran
         if args.len()==1 && args[0]=="--family-join" { return family_receiver() ?? 3 }
         let login=args.len()==1 && (args[0]=="--login" || args[0]=="--renew-login")
         let inspect=owner_inspection(args)
+        let candidate=args.len()==3 && args[0]=="--dav-candidate"
+        let dav_server=args.len()==1 && args[0]=="--serve-dav"
         if !args.is_empty() {
             if PrivateOwner.private_process()!=1 || std.sys.Env.var("VULTIMAIL_AUTH_ENROLL").is_some() { return 2 }
-            if !login && !inspect {
+            if !login && !inspect && !candidate && !dav_server {
                 let dir=std.sys.Env.var("VULTIMAIL_AUTH_DIR") ?? ""
                 return if prepare_owner(args,dir) { 0 } else { 2 }
             }
         }
         let raw = vault_call(r#"{"op":"config"}"#,65536)
         let .Some(account) = account_config(raw) else { return 2 }
+        if dav_server && !dav_only_policy(raw,account) {return 2}
+        if candidate {
+            let dir=std.sys.Env.var("VULTIMAIL_AUTH_DIR") ?? ""
+            return dav_candidate(mut account,dir,args[1],args[2]) ?? 3
+        }
         if inspect {
             let dir=std.sys.Env.var("VULTIMAIL_AUTH_DIR") ?? ""
             return owner_inspect(mut account,dir,raw,args)
@@ -33,28 +40,33 @@ pub fn main() -> u8 needs { std.sys.Clock, std.os.Libc, std.sys.Env, std.sys.Ran
     }
 }
 
-priv fn listen_account(mut a: Account, dir: str) -> u8 needs { std.sys.Clock, std.os.Libc, std.sys.Random, Vault, ProtonCurl } fails { std.os.Errno } {
-    let .Some(uid) = std.os.current_euid() else { return 1 }
-    let shared = a.worker_uid != 0
-    let path = "$dir/socket"
-    if shared {
-        // Explicit mail-scoped bot opt-in. Never take over an existing socket.
-        let base = "/var/lib/vultimail-protonlite"
-        let st = std.os.lstat(base)?
-        if uid.to_u64() == a.worker_uid || std.sys.stat_uid(st) != uid ||
-           std.sys.stat_mode(st) != 0o040711 { return 2 }
-        path = "$base/adapter.sock"
-    }
-    // The vault holds the exclusive per-account lock before we bind.
+priv fn listen_account(mut a: Account, dir: str) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Random, Vault, ProtonCurl, PrivateOwner } fails { std.os.Errno } {
+    let uid=std.os.current_euid() ?? return 1
+    let shared=a.worker_uid!=0
+    let base=adapter_base(dir,shared)
+    let path=adapter_path(base,shared)
+    if path.len()>100 || uid.to_u64()==a.worker_uid {return 2}
+    let lock=std.os.open(base,std.os.O_RDONLY | std.os.o_directory() | std.os.o_nofollow() | std.os.O_CLOEXEC,0)?
+    defer std.os.close(move lock)?
+    let st=lock.fstat()?
+    let mode=if shared {0o040711u16} else {0o040700u16}
+    if std.sys.stat_uid(st)!=uid || std.sys.stat_mode(st)!=mode {return 2}
+    // Serialize competing policies targeting the shared path, even when
+    // their vault locks are independent. Only recover our own stale socket.
+    std.os.flock(lock,.ExclusiveNonBlocking)?
+    let marker="$dir/adapter.identity"
     if std.os.exists(path)? {
-        if shared { return 2 }
-        let info = std.os.lstat(path)?
-        if std.sys.stat_uid(info) != uid || std.sys.stat_mode(info) & 0o170000 != 0o140000 { return 2 }
+        let prior=private_profile(marker)
+        if prior=="" || socket_identity(path,uid,a.expected)?!=prior || !connection_refused(path) ||
+           socket_identity(path,uid,a.expected)?!=prior {return 2}
         std.os.unlink(path)?
     }
-    let listener = std.os.unix_listen_with_mode(path, 16, if shared { 0o666 } else { 0o600 })?
+    let listener=std.os.unix_listen_with_mode(path,16,if shared {0o666} else {0o600})?
     defer std.os.close(move listener)?
-    defer std.os.unlink_quiet(path)
+    let current=socket_identity(path,uid,a.expected)?
+    if current=="" {return 2}
+    defer release_adapter(path,uid,a.expected,current)
+    record_adapter(marker,current)?
     while !a.failed {
         let client = std.os.unix_accept(listener)?
         defer std.os.close(move client)?

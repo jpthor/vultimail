@@ -1,0 +1,34 @@
+namespace proton
+
+// Nonblocking connect refuses recovery on every error except an explicit
+// ECONNREFUSED. A busy queue, permissions error or live peer is not stale.
+fn connection_refused(path:str) -> bool needs {std.os.Libc} {
+    try {
+        let probe=std.os.unix_connect_nonblocking(path)?
+        std.os.close_quiet(move probe)
+        false
+    } catch {std.os.Errno {code}=>code==std.os.ECONNREFUSED}
+}
+
+fn socket_identity(path:str,uid:u32,account:str) -> str needs {std.os.Libc} fails {std.os.Errno} {
+    let info=std.os.lstat(path)?
+    if std.sys.stat_uid(info)!=uid || std.sys.stat_mode(info)&0o170000!=0o140000 ||
+       std.sys.stat_nlink(info)!=1 {return ""}
+    fixture_digest("${quoted(account)}:${quoted(path)}:${std.sys.stat_dev(info)}:${std.sys.stat_ino(info)}")
+}
+
+fn record_adapter(marker:str,current:str) needs {std.os.Libc,std.sys.Random} fails {std.os.Errno} {
+    let nonce=owner_nonce()?
+    let temp="$marker.$nonce"
+    let fd=std.os.open(temp,std.os.O_WRONLY | std.os.O_CLOEXEC | std.os.O_CREAT | std.os.O_EXCL,0o600)?
+    defer std.os.unlink_quiet(temp)
+    defer std.os.close(move fd)?
+    let bytes=std.bytes.of_str(current)
+    std.os.write_all(fd,bytes)?
+    std.os.sync(fd)?
+    std.os.rename(temp,marker)?
+}
+
+fn release_adapter(path:str,uid:u32,account:str,current:str) needs {std.os.Libc} {
+    if (socket_identity(path,uid,account) ?? "")==current {std.os.unlink_quiet(path)}
+}
