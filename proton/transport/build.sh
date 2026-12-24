@@ -55,12 +55,12 @@ if "$mock"; then
     cp mock.c "$stage/https.c"
     (cd ../crypto && GOFLAGS= GOWORK=off go build -mod=readonly -tags vmfixture -buildmode=c-archive -o "$outdir/libvmcryptomock.a" .)
     cp ../build/libvmcryptomock.{a,h} "$stage/"
-    libs='"vmcryptomock"'
+    libs='"vmcryptomock", "sqlite3"'
 else
     cp https.c "$stage/"
     (cd ../crypto && GOFLAGS= GOWORK=off go build -mod=readonly -buildmode=c-archive -o "$outdir/libvmcrypto.a" .)
     cp ../build/libvmcrypto.{a,h} "$stage/"
-    libs='"vmcrypto", "curl"'
+    libs='"vmcrypto", "curl", "sqlite3"'
 fi
 cat > "$stage/package.blood" <<EOF
 Package {

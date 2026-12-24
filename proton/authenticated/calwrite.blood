@@ -245,7 +245,7 @@ priv fn calendar_commit(mut a: Account, args: std.json.DocNode, worker: bool) ->
     let entries:Vec<str> = []
     if !create {
         let parts = (a.handles.get(path) ?? "").split(":")
-        if parts.len()!=2 || parts[0]!="event" || !valid_handle(parts[1]) { return CAL_STALE }
+        if parts.len()!=2 || parts[0]!="event-${a.calendar_alias}" || !valid_handle(parts[1]) { return CAL_STALE }
         id = parts[1].clone()
         let raw = fetch(mut a,"/calendar/v1/$cal/events/$id")
         let record = obj(raw)
@@ -318,7 +318,7 @@ priv fn calendar_commit(mut a: Account, args: std.json.DocNode, worker: bool) ->
     let .Some(row) = rows.at(0) else { return CAL_LOST }
     let .Some(res) = row.get("Response") else { return CAL_LOST }
     let .Some(event) = res.get("Event") else { return CAL_LOST }
-    let handle = issue_handle(mut a,"event",provider_string(event,"ID"))
+    let handle = issue_handle(mut a,"event-${a.calendar_alias}",provider_string(event,"ID"))
     if handle=="" { return CAL_LOST }
     if master.months>0 || master.step>0 {
         let first=owner_epoch(master.start) ?? return CAL_LOST
@@ -413,7 +413,7 @@ fn calendar_mcp(mut a: Account, args: std.json.DocNode) -> str needs { std.sys.C
     let expected = ""
     let content = ""
     let uid = ""
-    if op=="create_event" && a.worker_event_create {
+    if op=="create_event" && a.worker_event_create && provider_string(fields,"calendar")==a.calendar_alias {
         uid = owner_nonce() ?? return "null"
         content = typed_create(fields,uid) ?? return "null"
     } else if op=="update_event" {
@@ -426,7 +426,7 @@ fn calendar_mcp(mut a: Account, args: std.json.DocNode) -> str needs { std.sys.C
         content = typed_edit(fields,provider_string(previous.root(),"content")) ?? return "null"
         uid = submitted_uid(content)
     } else if op=="save_event" && owner_fields(fields,["calendar","path","etag","icalendar"]) {
-        if provider_string(fields,"calendar")!="default" { return "null" }
+        if provider_string(fields,"calendar")!=a.calendar_alias { return "null" }
         let entries = fields.fields()
         while entries.next(fields) is .Some(field) { if !field.value.is_str() { return "null" } }
         content = provider_string(fields,"icalendar")

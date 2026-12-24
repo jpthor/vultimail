@@ -69,6 +69,7 @@ fn http_read_route(route: str) -> bool {
     if fields.len() > 2 { return false }
     let plain = fields.len() == 1
     let path = fields[0]
+    if path=="/calendar/v1/user-settings" || path=="/calendar/v1/invitations" {return plain}
     if path == "/mail/v4/messages/count" || path == "/core/v4/keys/salts" || path == "/core/v4/users" || path == "/core/v4/addresses" || path == "/calendar/v1" {
         return plain
     }
@@ -89,7 +90,12 @@ fn http_read_route(route: str) -> bool {
         return plain && parts.len() == 5 && parts[2] == "v4" && parts[3] == "contacts"
             && valid_handle(parts[4]) && parts[4] != "export" && parts[4] != "emails"
     }
+    if parts.len()==5 && parts[1]=="calendar" && parts[2]=="v1" && parts[4]=="busy-schedule" {
+        return !plain && canonical_search(parts[3]) && parts[3].contains("%40") && http_query("events",fields[1])
+    }
     if parts[1] != "calendar" || parts[2] != "v1" || !valid_handle(parts[3]) { return false }
+    if plain && parts[4]=="members" {return parts.len()==6 && parts[5]=="all"}
+    if plain && parts[4]=="invitations" {return parts.len()==5}
     if parts[4] == "bootstrap" { return plain && parts.len() == 5 }
     if parts[4] != "events" { return false }
     if plain { return parts.len() == 6 && valid_handle(parts[5]) }
@@ -116,7 +122,7 @@ fn http_write(uid: str, access: str, method: str, route: str, body: str) -> Http
     } else if (route=="/mail/v4/messages/label" || route=="/mail/v4/messages/delete") && method=="PUT" {
         allowed = true
     } else if parts[1]=="calendar" && parts[2]=="v1" {
-        allowed = method=="PUT" && parts.len()==6 && valid_handle(parts[3]) && parts[4]=="events" && parts[5]=="sync"
+        allowed = calendar_write_route(method,parts,body)
     } else if parts[1]=="mail" && parts[2]=="v4" && parts[3]=="filters" {
         allowed = (method=="POST" && parts.len()==4) ||
             (method=="PUT" && parts.len()==5 && (parts[4]=="check" || parts[4]=="order" || rule_id(parts[4]))) ||
@@ -126,6 +132,21 @@ fn http_write(uid: str, access: str, method: str, route: str, body: str) -> Http
     if !allowed { return HttpReply {} }
     let verb = if method=="POST" { 1u64 } else if method=="PUT" { 2u64 } else { 3u64 }
     http_exchange(uid,access,route,body,verb)
+}
+
+fn calendar_write_route(method:str,p:Vec<str>,body:str) -> bool {
+    if p.len()==4 {return method=="PUT" && p[3]=="user-settings"}
+    if !valid_handle(p[3]) {return false}
+    if p[4]=="events" {
+        return method=="PUT" && ((p.len()==6 && p[5]=="sync") ||
+            (p.len()==8 && valid_handle(p[5]) && p[6]=="attendees" && valid_handle(p[7])))
+    }
+    if p[4]!="members" && p[4]!="invitations" {return false}
+    if p.len()==5 {return method=="POST" && p[4]=="members"}
+    if !valid_handle(p[5]) {return false}
+    if p.len()==6 {return method=="PUT" || (method=="DELETE" && body=="")}
+    p.len()==7 && method=="PUT" && ((p[4]=="members" && p[6]=="permission") ||
+        (p[4]=="invitations" && (p[6]=="accept" || p[6]=="reject")))
 }
 
 fn rule_id(id: str) -> bool {

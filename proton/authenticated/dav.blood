@@ -48,12 +48,7 @@ fn dav_request(mut a: Account, op: str, args: std.json.DocNode) -> str needs { V
         if raw.is_empty() { return "null" }
         let .Some(rows) = raw.root().get("Calendars") else { return "null" }
         if !rows.is_array() { return "null" }
-        let it = rows.elems()
-        while it.next(rows) is .Some(row) {
-            if provider_string(row,"ID") == a.calendar {
-                return "{\"calendars\":[\"default\"],\"selected_only\":true,\"connected\":true,\"account_identity\":\"$account\",\"identities\":{\"default\":\"$pin\"}}"
-            }
-        }
+        return configured_calendars(a,rows,account)
     }
     if op != "bound_calendar" || !owner_fields(args,["action","identity","fields"]) ||
        !std.crypto.ct_eq(provider_string(args,"identity"),pin) { return "null" }
@@ -61,7 +56,7 @@ fn dav_request(mut a: Account, op: str, args: std.json.DocNode) -> str needs { V
     let action = provider_string(args,"action")
     if action == "read_event" { return read_resource(mut a,fields,true) }
     if action != "calendar" || !owner_fields(fields,["calendar","start","end","limit","offset"]) ||
-       provider_string(fields,"calendar") != "default" { return "null" }
+       provider_string(fields,"calendar") != a.calendar_alias { return "null" }
     let .Some(lo) = owner_epoch(provider_string(fields,"start")) else { return "null" }
     let .Some(hi) = owner_epoch(provider_string(fields,"end")) else { return "null" }
     let limit = unsigned_arg(fields,"limit",0)
@@ -96,7 +91,7 @@ priv fn calendar_page(mut a: Account, lo: i64, hi: i64, offset: u64, limit: u64)
                 if start >= hi.to_u64() || (end <= lo.to_u64() && provider_string(row,"RRule").is_empty() && !(start == end && start == lo.to_u64())) || !seen.insert(id.clone()) { continue }
                 if seen.len() <= offset { continue }
                 if out.len() >= limit { return "{\"items\":[${std.text.join(out,",")}],\"more\":true}" }
-                let token = issue_handle(mut a,"event",id)
+                let token = issue_handle(mut a,"event-${a.calendar_alias}",id)
                 if token.is_empty() { return "null" }
                 a.handles.insert("range:$token","$lo:$hi")
                 out.push("{\"event_id\":\"$token\",\"start_epoch\":$start,\"end_epoch\":$end}")
@@ -112,7 +107,7 @@ fn read_resource(mut a: Account, args: std.json.DocNode, event: bool) -> str nee
     if !owner_fields(args,["path"]) { return "null" }
     let token = provider_string(args,"path")
     let parts = (a.handles.get(token) ?? "").split(":")
-    let scope = if event { "event" } else { "contact" }
+    let scope = if event { "event-${a.calendar_alias}" } else { "contact" }
     if parts.len() != 2 || parts[0] != scope || !valid_handle(parts[1]) { return "null" }
     let id = parts[1]
     let route = if event { "/calendar/v1/${a.calendar}/events/$id" } else { "/contacts/v4/contacts/$id" }

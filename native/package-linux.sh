@@ -16,12 +16,13 @@ export VULTIMAIL_AUTH_MOCK_BIN="$PWD/proton/build/vultimail-auth-mock"
 export VULTIMAIL_BLOOD_BIN="$PWD/dist/vultimail-blood-linux-$arch"
 tests/check_enrollment.sh
 tests/check_native_mcp.sh
-(cd proton/crypto && GOWORK=off go test -tags vmfixture -count=1 -run ^TestDriveACL$ .)
+(cd proton/crypto && GOWORK=off go test -tags vmfixture -count=1 -run '^Test(DriveACL|DriveTree|ContactWorkflows|MailWorkflows|DAVInvite|CalendarAdmin|CalendarInvitationContext|CalendarWorkflows)$' .)
 proton/transport/build.sh
 proton/aliases/build.sh --mock
 tests/check_aliases.sh
 proton/aliases/build.sh
 (cd dav-blood && blood pkg fetch && blood check && blood test && blood test --seeds 2000 && blood test --asan && blood test --release && blood build --release -o davpilot)
+VULTIDAV_BLOOD_BIN="$PWD/dav-blood/davpilot" go test -count=1 dav-blood/gateway_test.go
 VULTIDAV_BLOOD_BIN="$PWD/dav-blood/davpilot" go -C proton/crypto test -tags vmfixture -mod=readonly -count=1 -run ^TestCalendarOverride$ .
 stage=$(mktemp -d dist/.native.XXXXXXXX)
 trap 'rm -rf -- "$stage"' EXIT

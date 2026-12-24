@@ -103,11 +103,24 @@ fn account_frame(raw: [u8], mut a: Account, worker: bool) -> str needs { std.sys
     let .Some(name) = env.at(1) else { return "null" }
     let .Some(args) = env.at(2) else { return "null" }
     let op = name.as_str() ?? ""
+    let slot=calendar_slot(a,op,args) ?? return "null"
+    if slot==0 {return selected_request(mut a,op,args,worker)}
+    a.calendar=a.calendar_ids[slot].clone()
+    a.calendar_alias=a.calendar_names[slot].clone()
+    let result=selected_request(mut a,op,args,worker)
+    a.calendar=a.calendar_ids[0].clone()
+    a.calendar_alias="default"
+    result
+}
+
+fn selected_request(mut a: Account,op:str,args:std.json.DocNode,worker:bool) -> str needs { std.sys.Clock, Vault, ProtonCurl, std.sys.Random } {
     let policy = Access { mail: a.mail, content: a.content, organize: a.organize, calendar: !worker && !a.calendar.is_empty(), contacts: !worker && a.contact_access,
         bound: !a.failed && !a.users.is_empty() && !a.addresses.is_empty() }
     if args.is_object() && policy.bound {
         if op == "write_event" && policy.calendar && !worker { return calwrite(mut a,args) }
         if op=="bound_calendar" && calendar_mcp_op(args,worker) { return calendar_mcp(mut a,args) }
+        if op=="invite_dav_member" || op=="verify_dav_reply" || op=="dav_invitation_info" {return dav_invite(mut a,op,args)}
+        if contact_mcp_op(op,args,worker) { return contact_mcp(mut a,op,args) }
         if drive_operation(op,args) && op != "save_attachment" {
             if a.drive_root == "" { return "null" }
             return drive_request(mut a,op,args)

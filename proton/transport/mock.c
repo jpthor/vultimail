@@ -58,6 +58,8 @@ uint64_t vm_proton_https(const uint8_t *uid, size_t uid_len,
             if (EQ(route,len,"/mail/v4/messages/label") && meta[0]==2) file="filter_backfill"; else
             if (contains(route,len,"/events/sync") && meta[0]==2) {
                 file="event_sync"; flag="VM_EVENT_CAPTURE";
+            } else if (contains(route,len,"/calendar/v1/")) {
+                file=contains(route,len,"/attendees/")?"rsvp":"calendar_admin"; flag="VM_EVENT_CAPTURE";
             } else if (contains(route,len,"/mail/v4/messages") && meta[0]==1) {
                 file=EQ(route,len,"/mail/v4/messages")?"draft":"send"; flag="VM_MAIL_CAPTURE";
             } else if (contains(route,len,"/mail/v4/filters")) {
@@ -99,6 +101,7 @@ uint64_t vm_proton_https(const uint8_t *uid, size_t uid_len,
             else if (contains(body,body_len,"\"LabelID\":\"tag-id\"")) file = "tag";
             else if (contains(body,body_len,"\"LabelID\":\"folder-id\"")) file = "filed";
         }
+        else if (EQ(route,len,"/mail/v4/messages/invite-sent")) file="invite-original";
         else if (contains(route,len,"/mail/v4/messages/")) file = "message";
         else if (EQ(route,len,"/core/v4/addresses")) file = "addresses";
         else if (EQ(route,len,"/core/v4/keys/salts")) file = "salts";
@@ -136,6 +139,11 @@ uint64_t vm_proton_https(const uint8_t *uid, size_t uid_len,
         else if (contains(route,len,"/contacts/v4/contacts/emails?")) file = "emails";
         else if (EQ(route,len,"/contacts/v4/contacts/c2")) file="contact2";
         else if (contains(route,len,"/contacts/v4/contacts/")) file = "contact";
+        else if (contains(route,len,"/busy-schedule")) file="busy";
+        else if (EQ(route,len,"/calendar/v1/user-settings")) file="user_settings";
+        else if (EQ(route,len,"/calendar/v1/invitations")) file="invitations";
+        else if (contains(route,len,"/members/all")) file="members";
+        else if (contains(route,len,"/invitations")) file="calendar_invitations";
         else if (contains(route,len,"/bootstrap")) file = "bootstrap";
         else if (contains(route,len,"/events?")) file = "events";
         else if (EQ(route,len,"/calendar/v1/fixture-calendar/events/detached-one")) file = "detached_one";

@@ -1,0 +1,59 @@
+namespace proton
+
+fn named_calendar(name:str) -> bool {
+    if !name.starts_with("calendar-") || name.len()<10 || name.len()>20 || name.byte(9)=='0' {return false}
+    for i in 9..name.len() {if !std.text.is_ascii_digit(name.byte(i)) {return false}}
+    true
+}
+
+fn calendar_pin(a:Account,id:str) -> str {
+    fixture_digest("[\"calendar\",${quoted(a.expected)},${quoted(id)}]")
+}
+
+fn calendar_slot(a:Account,op:str,args:std.json.DocNode) -> Option<u64> {
+    if !args.is_object() {return .Some(0)}
+    let pin=""
+    let alias=""
+    if op=="bound_calendar" {pin=provider_string(args,"identity")}
+    else if op=="write_event" {pin=provider_string(args,"calendar_identity")}
+    else if op=="calendar" || op=="search_events" || op=="calendar_access" || op=="manage_calendar_share" ||
+        op=="set_calendar_preference" || op=="create_event" || op=="save_event" || op=="calendar_invitation" ||
+        op=="get_event" || op=="read_event" || op=="rsvp_event" || op=="update_event" || op=="delete_event" ||
+        (op=="delete_resource" && provider_string(args,"service")=="calendar") {
+        let fields=if op=="calendar_invitation" {args.get("fields") ?? return .None} else {args}
+        alias=provider_string(fields,"calendar")
+        let path=provider_string(fields,"path")
+        if path=="" {path=provider_string(fields,"event_id")}
+        if path!="" {
+            let scope=(a.handles.get(path) ?? "").split(":")
+            if scope.len()!=2 {return .None}
+            for name in a.calendar_names {
+                if scope[0]=="event-$name" {
+                    if alias!="" && alias!=name {return .None}
+                    alias=name.clone()
+                }
+            }
+        }
+    } else {return .Some(0)}
+    if pin=="" && alias=="" {return .Some(0)}
+    for i in 0..a.calendar_ids.len() {
+        if pin!="" && std.crypto.ct_eq(pin,calendar_pin(a,a.calendar_ids[i])) {return .Some(i)}
+        if alias!="" && alias==a.calendar_names[i] {return .Some(i)}
+    }
+    .None
+}
+
+fn configured_calendars(a:Account,rows:std.json.DocNode,account:str) -> str {
+    let found=Set.new<str>()
+    let it=rows.elems()
+    while it.next(rows) is .Some(row) {
+        let id=provider_string(row,"ID")
+        if a.calendar_ids.contains(id) && !found.insert(id.clone()) {return "null"}
+    }
+    if found.len()!=a.calendar_ids.len() || found.is_empty() {return "null"}
+    let pairs:Vec<str>=[]
+    for i in 0..a.calendar_ids.len() {
+        pairs.push("${quoted(a.calendar_names[i])}:\"${calendar_pin(a,a.calendar_ids[i])}\"")
+    }
+    "{\"calendars\":${std.json.encode(a.calendar_names)},\"selected_only\":true,\"connected\":true,\"account_identity\":\"$account\",\"identities\":{${std.text.join(pairs,",")}}}"
+}

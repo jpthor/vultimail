@@ -21,6 +21,12 @@ struct Account {
     token: str,
     expected: str,
     calendar: str,
+    calendar_alias: str = "default",
+    calendar_ids: Vec<str> = [],
+    calendar_names: Vec<str> = [],
+    worker_calendar_admin: bool = false,
+    cal_review: RuleReview = RuleReview {},
+    worker_rsvp: bool = false,
     address: str,
     contact_access: bool,
     contact_write: bool = false,
@@ -71,11 +77,24 @@ fn account_config(raw: str) -> Option<Account> {
     let doc = obj(raw)
     if doc.is_empty() { return .None }
     let cfg = doc.root()
-    if !owner_fields(cfg, ["fingerprint","token","user_id","calendar_id","address","contacts","contact_grants","contact_write","contact_delete","mail","blocked_senders","worker_uid","worker_contacts","worker_calendar","grants","folders","senders","drive_root","drive_grants","drive_shares","calendar_write","calendar_delete","worker_event_create","worker_event_edit","worker_event_delete"]) { return .None }
+    if !owner_fields(cfg, ["fingerprint","token","user_id","calendar_id","calendars","worker_rsvp","worker_calendar_admin","address","contacts","contact_grants","contact_write","contact_delete","mail","blocked_senders","worker_uid","worker_contacts","worker_calendar","grants","folders","senders","drive_root","drive_grants","drive_shares","calendar_write","calendar_delete","worker_event_create","worker_event_edit","worker_event_delete"]) { return .None }
     let peer = unsigned_arg(cfg,"worker_uid",0)
     if cfg.get("worker_uid").is_some() && (peer == 0 || peer >= 4294967295 || !provider_bool(cfg,"mail")) { return .None }
     let id = provider_string(cfg,"user_id")
     let cal = provider_string(cfg,"calendar_id")
+    let ids:Vec<str>=[cal.clone()]
+    let names:Vec<str>=["default"]
+    if cfg.get("calendars") is .Some(table) {
+        if cal=="" || !table.is_object() || table.len()>31 {return .None}
+        let it=table.fields()
+        while it.next(table) is .Some(item) {
+            let name=item.key_str()
+            let value=item.value.as_str() ?? return .None
+            if !named_calendar(name) || names.contains(name) || !valid_handle(value) || ids.contains(value) {return .None}
+            names.push(name.clone())
+            ids.push(value.clone())
+        }
+    }
     let token = provider_string(cfg,"token")
     let address = provider_string(cfg,"address")
     if !valid_handle(id) || (cal != "" && !valid_handle(cal)) || !address_allowed(address) || token.len() != 64 || !valid_handle(token) { return .None }
@@ -125,7 +144,8 @@ fn account_config(raw: str) -> Option<Account> {
             if mail_label(folder) == "" || !seen.insert(folder.clone()) { return .None }
         }
     }
-    .Some(Account { contact_grants:move contacts, custom_folders: grants.contains("folders"), content: grants.contains("content"), organize: grants.contains("organize"), folders: move folders,
+    .Some(Account { calendar_ids:move ids,calendar_names:move names,worker_rsvp:provider_bool(cfg,"worker_rsvp"),
+        worker_calendar_admin:provider_bool(cfg,"worker_calendar_admin"),contact_grants:move contacts, custom_folders: grants.contains("folders"), content: grants.contains("content"), organize: grants.contains("organize"), folders: move folders,
         senders: move senders, drive_root: move root, drive_shares: move drive_shares, drive_grants: move drive, grants: move grants,
         worker_event_create: provider_bool(cfg,"worker_event_create"), worker_event_edit: provider_bool(cfg,"worker_event_edit"),
         worker_event_delete: provider_bool(cfg,"worker_event_delete"),

@@ -14,7 +14,7 @@ priv fn event_string(raw: str) -> Option<str> {
 
 fn typed_create(fields: std.json.DocNode, uid: str) -> Option<str> needs { std.sys.Clock } {
     if !owner_fields(fields,["calendar","title","start","end","location","description","timezone","rrule"]) ||
-        provider_string(fields,"calendar")!="default" { return .None }
+        provider_string(fields,"calendar")!="default" && !named_calendar(provider_string(fields,"calendar")) { return .None }
     let it = fields.fields()
     while it.next(fields) is .Some(field) { if !field.value.is_str() { return .None } }
     let zone = provider_string(fields,"timezone")

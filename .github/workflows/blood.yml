@@ -29,7 +29,7 @@ jobs:
       - name: Install pinned Blood and build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libcurl4-openssl-dev clang-18 libclang-rt-18-dev socat gnupg tzdata
+          sudo apt-get install -y libcurl4-openssl-dev libsqlite3-dev clang-18 libclang-rt-18-dev socat gnupg tzdata
           mkdir "$RUNNER_TEMP/blood"
           curl -fsSL https://github.com/anomalyco/blood/releases/download/v0.0.22/blood-0.0.22-linux-${{ matrix.arch }}.tar.gz -o "$RUNNER_TEMP/blood.tar.gz"
           echo "${{ matrix.sha }}  $RUNNER_TEMP/blood.tar.gz" | sha256sum --check
