@@ -1,0 +1,182 @@
+namespace davpilot
+
+struct FamilyState {site:Site=Site {},gateways:Vec<Store>=[],users:Vec<Tenant>=[]}
+
+priv fn site_file(path:str) -> str needs {std.os.Libc} fails {std.os.Errno} {
+    if !path.starts_with("/") || path.contains("\x00") {return ""}
+    let fd=std.os.open(path,std.os.O_RDONLY | std.os.O_CLOEXEC | std.os.o_nofollow() | std.os.O_NONBLOCK,0)?
+    defer std.os.close(move fd)?
+    let st=fd.fstat()?
+    if std.sys.stat_mode(st)&0o170022!=0o100000 || std.sys.stat_size(st)<1 || std.sys.stat_size(st)>65536 {return ""}
+    let data=std.bytes.Bytes.new()
+    while data.len()<65537 {
+        if data.read_from_fd_upto(fd,65537-data.len())?==0 {break}
+    }
+    if data.len()!=std.sys.stat_size(st).to_u64() {return ""}
+    data.to_str() ?? ""
+}
+
+priv fn tenant_matches(user:Tenant,cfg:Config) -> bool {
+    if user.address!=cfg.address || user.calendars.len()!=cfg.calendars.len() {return false}
+    if user.calendars.is_empty() {
+        for d in cfg.devices {if !d.scope.starts_with("contacts") {return false}}
+    }
+    for i in 0..user.calendars.len() {
+        let alias=if i==0 {"default"} else {"calendar-${i+1}"}
+        let cal=user.calendars[i]
+        let found=false
+        for m in cfg.calendars {
+            if m.alias==alias && m.title==cal.name && std.text.ascii_upper_str(m.color)==cal.color {found=true}
+        }
+        if !found {return false}
+    }
+    true
+}
+
+priv fn family_browser(dir:str,site:Site) -> bool needs {std.os.Libc} {
+    let origins=browser_origins(dir) ?? return false
+    origins.auth==site.auth && origins.dav==site.origin
+}
+
+// Acquire every private tenant lock before accepting a connection. Each
+// recursive frame owns one descriptor. The parser limits this depth to 16.
+priv fn site_locks(mut state:FamilyState,i:u64) -> u8 needs {std.sys.Process,std.sys.Random,std.sys.Clock,std.os.Libc,std.sys.Stdio} fails {std.os.Errno,std.sys.IoError} {
+    if i==state.gateways.len() {
+        let outer=empty_store(std.perf.now_ns())
+        let port=state.site.port
+        return run(mut outer,port,mut state)?
+    }
+    let path="${state.gateways[i].config_dir}/sync.lock"
+    let lock=std.os.open(path,std.os.O_CREAT | std.os.O_CLOEXEC | std.os.O_WRONLY | std.os.O_NONBLOCK | std.os.o_nofollow(),0o600)?
+    defer std.os.close(move lock)?
+    let st=lock.fstat()?
+    let .Some(uid)=std.os.current_euid() else {return 3}
+    if std.sys.stat_uid(st)!=uid || std.sys.stat_mode(st)!=0o100600 || std.sys.stat_nlink(st)!=1 {return 3}
+    std.os.flock(lock,.ExclusiveNonBlocking)?
+    site_locks(mut state,i+1)?
+}
+
+fn serve_site(args:Vec<str>) -> u8 needs {std.sys.Process,std.sys.Random,std.sys.Clock,std.os.Libc,std.sys.Stdio} fails {std.os.Errno,std.sys.IoError} {
+    if args.len()<3 {return 2}
+    let .Some(site)=parse_site(site_file(args[1])?) else {return 3}
+    let has_root=args[2]=="--state"
+    if has_root && args.len()<5 {return 2}
+    let root=if has_root {args[3].clone()} else {"/var/lib/vultidav"}
+    let pos=if has_root {4u64} else {2u64}
+    let op=args[pos]
+    if op=="check" && args.len()==pos+1 {
+        std.sys.Stdio.write_out("Valid configuration. Users = ${site.users.len()}, max_parallel = ${site.parallel}.\n")?
+        return 0
+    }
+    if !root.starts_with("/") || root.ends_with("/") {return 2}
+    let .Some(uid)=std.os.current_euid() else {return 2}
+    let st=std.os.lstat(root)?
+    if uid==0 || std.sys.stat_uid(st)!=uid || std.sys.stat_mode(st)!=0o040700 {return 3}
+    let serve=op=="serve"
+    if serve && args.len()!=pos+1 || !serve && args.len()<pos+2 {return 2}
+    let family=FamilyState {site:site.clone()}
+    let identities=Set.new<str>()
+    for user in site.users {
+        if !serve && user.key!=args[pos+1] {continue}
+        let dir="$root/${user.key}"
+        let raw=if op=="enroll" {private_file(dir,"candidate.json",65536) ?? ""} else {private_config(dir) ?? ""}
+        let .Some(cfg)=parse_config(raw) else {continue}
+        if !tenant_matches(user,cfg) {continue}
+        if !identities.insert(cfg.account_identity.clone()) {return 3}
+        if serve {
+            let index=mounted_store(cfg,std.perf.now_ns())
+            index.config_dir=move dir
+            index.binding_id=binding(cfg)
+            family.gateways.push(move index)
+            family.users.push(user.clone())
+            continue
+        }
+        let commands:Vec<str>=[op.clone()]
+        if op=="pair" {
+            if args.len()<pos+3 {return 2}
+            commands.push(args[pos+2].clone())
+            commands.push(site.origin.clone())
+            for i in pos+3..args.len() {
+                if args[i]!="--qr" && args[i]!="--contacts-only" {return 2}
+                commands.push(args[i].clone())
+            }
+            if !commands.contains("--contacts-only") {
+                for m in cfg.calendars {commands.push("--calendar");commands.push(m.alias.clone())}
+            }
+        } else if op=="revoke" && args.len()==pos+3 {commands.push(args[pos+2].clone())}
+        else if args.len()!=pos+2 || (op!="approve" && op!="enroll" && op!="devices") {return 2}
+        if op=="approve" && (site.auth=="" || !family_browser(dir,site)) {return 3}
+        return manage_devices(dir,commands)?
+    }
+    if !serve || family.gateways.is_empty() {return 3}
+    site_locks(mut family,0)?
+}
+
+priv fn tenant_owns(dir:str,cfg:Config,request:Request) -> bool needs {std.os.Libc} {
+    if request.path.starts_with("/pair/") {
+        if request.path.len()!=54 || !request.path.ends_with(".json") {return false}
+        let hash=digest(request.path[6..49])
+        for d in cfg.devices {
+            if d.pairing is .Some(p) && std.crypto.ct_eq(p.ticket_sha256,hash) {return true}
+        }
+        return false
+    }
+    if !request.authorization.starts_with("Basic ") || request.authorization.len()>512 {return false}
+    if authorize_device(cfg.devices,request.authorization).is_some() {return true}
+    let hash=digest(request.authorization)
+    for d in cfg.devices {
+        let .Some(p)=d.pairing else {continue}
+        let record=private_file(dir,"device-${p.ticket_sha256}.json",1024) ?? continue
+        let paired=std.json.decode<Paired>(record) ?? continue
+        if paired.binding==pair_binding(cfg,p) && std.crypto.ct_eq(paired.authorization_sha256,hash) {return true}
+    }
+    false
+}
+
+fn site_route(mut family:FamilyState,mut outer:Store,request:Request,body:str) -> str needs {std.sys.Process,std.sys.Random,std.sys.Clock,std.os.Libc} {
+    let unknown=error_reply("404 Not Found")
+    let browser=family.site.auth!="" && request.host==family.site.auth[8..family.site.auth.len()]
+    if !browser && request.host!=std.text.ascii_lower_str(family.site.origin[8..family.site.origin.len()].clone()) {return unknown}
+    if !allow_auth(mut outer,std.perf.now_ns()) {return response("429 Too Many Requests","Retry-After: 60\r\n","",false)}
+    let match_index=family.gateways.len()
+    let landing=family.gateways.len()
+    let cookie=setup_token(request.cookie)
+    let approval=approval_name(browser_reference(cookie))
+    let req=request
+    let label=""
+    if req.path.starts_with("/pair/") {
+        let parts=req.path.split("/")
+        if parts.len()==4 && device_label(parts[2]) {
+            label=parts[2].clone()
+            req.path="/pair/${parts[3]}"
+        }
+    }
+    for i in 0..family.gateways.len() {
+        let index=family.gateways[i]
+        let dir=index.config_dir
+        let cfg=parse_config(private_config(dir) ?? "") ?? continue
+        if binding(cfg)!=index.binding_id || !tenant_matches(family.users[i],cfg) {continue}
+        if browser {
+            if !family_browser(dir,family.site) {continue}
+            landing=i
+            if cookie=="" || !(std.os.exists("$dir/$approval.json") ?? false) {continue}
+        } else {
+            if label!="" && family.users[i].key!=label {continue}
+            if !tenant_owns(dir,cfg,req) {continue}
+        }
+        if match_index<family.gateways.len() {return error_reply("403 Forbidden")}
+        match_index=i
+    }
+    if browser {
+        if match_index==family.gateways.len() {match_index=landing}
+        if match_index==family.gateways.len() {return unknown}
+        if family.users[match_index].calendars.is_empty() && body.contains("cal=") {return error_reply("403 Forbidden")}
+        return browser_route(family.gateways[match_index].config_dir,req,body) ?? unknown
+    }
+    if match_index==family.gateways.len() {
+        if req.authorization!="" || req.path.starts_with("/pair/") {outer.failure_count+=1}
+        if req.path.starts_with("/pair/") {return unknown}
+        return response("401 Unauthorized","WWW-Authenticate: Basic realm=\"VultiMail\"\r\n","",false)
+    }
+    gateway(mut family.gateways[match_index],req,body)
+}

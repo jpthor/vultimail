@@ -6,7 +6,7 @@ struct BrowserOrigins {auth:str,dav:str}
 @derive(std.Json)
 struct PhoneApproval {binding:str,expires:i64}
 
-priv fn browser_origins(dir:str) -> Option<BrowserOrigins> needs {std.os.Libc} {
+fn browser_origins(dir:str) -> Option<BrowserOrigins> needs {std.os.Libc} {
     let raw=private_file(dir,"browser.json",2048) ?? return .None
     let origins=std.json.decode<BrowserOrigins>(raw) ?? return .None
     if origins.auth==origins.dav {return .None}
@@ -21,7 +21,7 @@ priv fn setup_binding(cfg:Config,origins:BrowserOrigins) -> str {
 }
 
 // Preserve the legacy browser's 80-bit base32 SHA-256 reference.
-priv fn browser_reference(token:str) -> str {
+fn browser_reference(token:str) -> str {
     let hash=std.crypto.sha256(token)
     let alphabet="ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
     let result=""
@@ -40,7 +40,7 @@ priv fn browser_reference(token:str) -> str {
     move result
 }
 
-priv fn approval_name(code:str) -> str {
+fn approval_name(code:str) -> str {
     "approval-${digest(code)}"
 }
 
@@ -84,7 +84,7 @@ priv fn setup_page(title:str,content:str,clear:bool) -> str {
     response("200 OK",headers,page,false)
 }
 
-priv fn setup_token(cookie:str) -> str {
+fn setup_token(cookie:str) -> str {
     let token=""
     for field in cookie.split(";") {
         let pair=std.text.splitn(field.trim(),"=",2)

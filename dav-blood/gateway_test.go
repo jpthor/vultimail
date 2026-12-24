@@ -467,3 +467,104 @@ func TestBrowserApproval(t *testing.T) {
 		invoke("POST", "/device", origin, form, 403)
 	}
 }
+
+func TestStandaloneDAV(t *testing.T) {
+	bin := os.Getenv("VULTIDAV_BLOOD_BIN")
+	if bin == "" {
+		t.Skip("set VULTIDAV_BLOOD_BIN")
+	}
+	if !filepath.IsAbs(bin) || os.Geteuid() == 0 {
+		t.Fatal("requires isolated unprivileged user")
+	}
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	dir, err := os.MkdirTemp("/tmp", "dav-multi-")
+	must(err)
+	defer os.RemoveAll(dir)
+	digest := func(value string) string { return fmt.Sprintf("%x", sha256.Sum256([]byte(value))) }
+	type row = map[string]any
+	reserve, err := net.Listen("tcp4", "127.0.0.1:0")
+	must(err)
+	port := reserve.Addr().(*net.TCPAddr).Port
+	site := filepath.Join(dir, "server.toml")
+	names := []string{"first", "second"}
+	header := map[string]string{}
+	configs := map[string]row{}
+	save := func(name string) {
+		b, e := json.Marshal(configs[name])
+		must(e)
+		must(os.WriteFile(filepath.Join(dir, name, "config.json"), b, 0600))
+	}
+	toml := fmt.Sprintf("origin = 'https://dav.example.invalid'\nmax_parallel = 1\nport = %d\n", port)
+	for _, name := range names {
+		must(os.Mkdir(filepath.Join(dir, name), 0700))
+		address := name + "@example.invalid"
+		toml += fmt.Sprintf("[users.%s]\naddress='%s'\ncalendars=[{name='%s calendar',color='112233'}]\n", name, address, name)
+		header[name] = "Basic " + base64.StdEncoding.EncodeToString([]byte("vulti:"+rand.Text()+rand.Text()))
+		cal := digest(name + "-default")
+		configs[name] = row{"uid": os.Geteuid(), "socket": "/tmp/unavailable-" + name, "token": digest(name + "-token"), "address": address,
+			"account_identity": digest(name), "calendar_identity": cal, "start": "20261224T000000Z", "end": "20261225T000000Z",
+			"devices":   []row{{"label": "phone", "scope": "calendar", "authorization_sha256": digest(header[name])}},
+			"calendars": []row{{"alias": "default", "title": name + " calendar", "identity": cal, "color": "112233"}}}
+		save(name)
+	}
+	must(os.WriteFile(site, []byte(toml), 0600))
+	command := func(args ...string) *exec.Cmd {
+		cmd := exec.Command(bin, append([]string{"--config", site, "--state", dir}, args...)...)
+		cmd.Env = []string{}
+		return cmd
+	}
+	checked, err := command("check").Output()
+	must(err)
+	if !strings.Contains(string(checked), "Users = 2, max_parallel = 1.") {
+		t.Fatal("missing standalone summary")
+	}
+	must(reserve.Close())
+	cmd := command("serve")
+	out, err := cmd.StdoutPipe()
+	must(err)
+	must(cmd.Start())
+	defer func() { cmd.Process.Kill(); cmd.Wait() }()
+	line, err := bufio.NewReader(out).ReadString('\n')
+	must(err)
+	if strings.TrimSpace(line) != strconv.Itoa(port) {
+		t.Fatal("configured port")
+	}
+	client := http.Client{Timeout: 4 * time.Second, Transport: &http.Transport{}}
+	probe := func(name, host string, status int) string {
+		t.Helper()
+		req, e := http.NewRequest("PROPFIND", fmt.Sprintf("http://127.0.0.1:%d/vulti/", port), nil)
+		must(e)
+		req.Header.Set("Authorization", header[name])
+		req.Header.Set("Depth", "1")
+		req.Host = host
+		res, e := client.Do(req)
+		must(e)
+		defer res.Body.Close()
+		body, e := io.ReadAll(res.Body)
+		must(e)
+		if res.StatusCode != status {
+			t.Fatalf("account %s received %d, expected %d", name, res.StatusCode, status)
+		}
+		return string(body)
+	}
+	const host = "dav.example.invalid"
+	for i, name := range names {
+		xml := probe(name, host, 207)
+		if !strings.Contains(xml, name+" calendar") || strings.Contains(xml, names[1-i]+" calendar") {
+			t.Fatal("cross-account disclosure")
+		}
+	}
+	probe("first", "other.example.invalid", 404)
+	probe("", host, 401)
+	configs["first"]["devices"] = configs["second"]["devices"]
+	save("first")
+	probe("second", host, 403)
+	must(command("revoke", "first", "phone").Run())
+	probe("first", host, 401)
+	probe("second", host, 207)
+}

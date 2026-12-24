@@ -1,0 +1,193 @@
+namespace davpilot
+
+// The standalone server's configuration is deliberately limited to the
+// first-party TOML schema. Unsupported keys and duplicate assignments fail.
+struct Profile {name:str,color:str}
+struct Tenant {key:str,address:str="",calendars:Vec<Profile>=[]}
+struct Site {
+    origin:str="",auth:str="",port:u16=5232,parallel:u64=1,
+    users:Vec<Tenant>=[],sender:str="",public_key:str="",
+}
+
+priv fn tokens(raw:str) -> Option<Vec<str>> {
+    let words:Vec<str>=[]
+    let i=0u64
+    while i<raw.len() {
+        if words.len()>4096 {return .None}
+        let b=raw.byte(i)
+        let start=i
+        i+=1
+        if b=='#' {
+            while i<raw.len() && raw.byte(i)!=10 {i+=1}
+            continue
+        }
+        if b==13 || b==9 || b==32 {continue}
+        if b==34 || b==39 {
+            let closed=false
+            while i<raw.len() {
+                let ch=raw.byte(i)
+                if ch<32 || ch==127 {return .None}
+                i+=1
+                if ch==b {closed=true;break}
+                if ch==92 && b==34 {
+                    if i>=raw.len() || raw.byte(i)>=128 {return .None}
+                    i+=1
+                }
+            }
+            if !closed {return .None}
+        } else if std.text.is_ascii_alnum(b) || b=='_' {
+            while i<raw.len() {
+                let ch=raw.byte(i)
+                if !std.text.is_ascii_alnum(ch) && ch!='_' && ch!='-' && ch!='.' {break}
+                i+=1
+            }
+        } else if b!='[' && b!=']' && b!='{' && b!='}' && b!=',' && b!='=' && b!=10 {return .None}
+        words.push(raw[start..i].clone())
+    }
+    words.push("\n")
+    .Some(move words)
+}
+
+priv fn literal(value:str) -> Option<str> {
+    if value.len()<2 {return .None}
+    if value.starts_with("'") && value.ends_with("'") {return .Some(value[1..value.len()-1].clone())}
+    if !value.starts_with("\"") {return .None}
+    let text=std.json.decode<str>(value) ?? return .None
+    .Some(move text)
+}
+
+priv fn server_address(value:str) -> bool {
+    let pieces=value.split("@")
+    if value.len()>254 || pieces.len()!=2 || pieces[0]=="" || pieces[1]=="" {return false}
+    for i in 0..2 {
+        for c in std.bytes.of_str(pieces[i]) {
+            if !std.text.is_ascii_alnum(c) && c!='-' && c!='.' && (i==1 || (c!='_' && c!='+')) {return false}
+        }
+    }
+    true
+}
+
+priv fn site_origin(value:str) -> Option<str> {
+    let origin=if value.ends_with("/") {value[0..value.len()-1].clone()} else {value.clone()}
+    if !valid_pairing(Pairing {origin:origin.clone(),username:"vulti",expires:1,ticket_sha256:digest("test")}) {return .None}
+    .Some(move origin)
+}
+
+priv fn read_profiles(words:Vec<str>,start:u64) -> Option<(Vec<Profile>,u64)> {
+    if start>=words.len() || words[start]!="[" {return .None}
+    let profiles:Vec<Profile>=[]
+    let names=Set.new<str>()
+    let i=start+1
+    loop {
+        while i<words.len() && words[i]=="\n" {i+=1}
+        if i>=words.len() {return .None}
+        if words[i]=="]" {return .Some((move profiles,i+1))}
+        if profiles.len()>=8 || i+8>=words.len() || words[i]!="{" || words[i+2]!="=" || words[i+4]!="," || words[i+6]!="=" || words[i+8]!="}" {return .None}
+        let name_first=words[i+1]=="name" && words[i+5]=="color"
+        if !name_first && (words[i+1]!="color" || words[i+5]!="name") {return .None}
+        let a=literal(words[i+3]) ?? return .None
+        let b=literal(words[i+7]) ?? return .None
+        let name=if name_first {a.clone()} else {b.clone()}
+        let color=if name_first {b.clone()} else {a.clone()}
+        if name=="" || std.text.char_count(name)>100 || name!=name.trim() || !names.insert(name.clone()) || color.len()!=6 {return .None}
+        for byte in std.bytes.of_str(name) {if byte<32 || byte==127 {return .None}}
+        for byte in std.bytes.of_str(color) {
+            if !std.text.is_ascii_digit(byte) && !(byte>='A' && byte<='F') && !(byte>='a' && byte<='f') {return .None}
+        }
+        profiles.push(Profile {name:move name,color:std.text.ascii_upper_str(color)})
+        i+=9
+        while i<words.len() && words[i]=="\n" {i+=1}
+        if i>=words.len() {return .None}
+        if words[i]=="]" {return .Some((move profiles,i+1))}
+        if words[i]!="," {return .None}
+        i+=1
+    }
+}
+
+fn parse_site(raw:str) -> Option<Site> {
+    let words=tokens(raw) ?? return .None
+    let site=Site {}
+    let seen=Set.new<str>()
+    let addresses=Set.new<str>()
+    let section=""
+    let i=0u64
+    while i<words.len() {
+        if words[i]=="\n" {i+=1;continue}
+        if i+3>=words.len() {return .None}
+        if words[i]=="[" {
+            section=words[i+1].clone()
+            if words[i+2]!="]" || words[i+3]!="\n" || !seen.insert("[$section]") {return .None}
+            if section!="invitations" {
+                if !section.starts_with("users.") || site.users.len()>=16 {return .None}
+                let key=section[6..section.len()].clone()
+                if !device_label(key) {return .None}
+                site.users.push(Tenant {key:move key})
+            }
+            i+=4
+            continue
+        }
+        let key=words[i]
+        if words[i+1]!="=" || !seen.insert("$section=$key") {return .None}
+        let value=words[i+2]
+        if section.starts_with("users.") {
+            let last=site.users.len()-1
+            if key=="calendars" {
+                let .Some((profiles,end))=read_profiles(words,i+2) else {return .None}
+                if end>=words.len() || words[end]!="\n" {return .None}
+                site.users[last].calendars=move profiles
+                i=end+1
+                continue
+            }
+            let address=literal(value) ?? return .None
+            if key!="address" || !server_address(address) || !addresses.insert(std.text.ascii_lower_str(address)) {return .None}
+            site.users[last].address=move address
+        } else if section=="invitations" {
+            if key=="sender" {site.sender=literal(value) ?? return .None}
+            else if key=="public_key" {site.public_key=literal(value) ?? return .None}
+            else {return .None}
+        } else if key=="origin" || key=="auth_origin" {
+            let url=site_origin(literal(value) ?? return .None) ?? return .None
+            if key=="origin" {site.origin=move url} else {site.auth=move url}
+        } else if key=="port" || key=="max_parallel" {
+            if value.starts_with("0") {return .None}
+            let n=std.num.parse_u64(value) ?? return .None
+            if key=="port" {
+                if n<1024 || n>65535 {return .None}
+                site.port=n.to_u16()
+            } else {
+                if n<1 || n>8 {return .None}
+                site.parallel=n
+            }
+        } else {return .None}
+        if words[i+3]!="\n" {return .None}
+        i+=4
+    }
+    if site.origin=="" || site.users.len()!=addresses.len() {return .None}
+    if site.auth!="" && (site.auth==site.origin || site.auth!=std.text.ascii_lower_str(site.auth) || site.origin!=std.text.ascii_lower_str(site.origin)) {return .None}
+    if seen.contains("[invitations]") {
+        if !server_address(site.sender) || !pin(site.public_key) {return .None}
+    } else if site.users.is_empty() {return .None}
+    .Some(move site)
+}
+
+test "standalone TOML accepts the family server layout and rejects ambiguous routing" {
+    let raw=r#"auth_origin = "https://auth.example.org"
+origin = "https://dav.example.org"
+port = 5232
+max_parallel = 1
+[users.alex]
+address = "alex@example.org"
+calendars = [
+ {name="Alex's Calendar", color="273EB2"},
+ {color="8080ff", name="Sam's Calendar"},
+]
+[users.sam]
+address = 'sam@example.org'
+"#
+    let .Some(site)=parse_site(raw) else {assert false;return}
+    assert site.users.len()==2 && site.users[0].calendars[1].color=="8080FF"
+    for bad in [raw.replace("sam@example","alex@example"),raw.replace("users.alex","users.../alex"),
+        raw.replace("https://","http://"),raw.replace("5232","100"),raw.replace("max_parallel","password"),raw.replace("Sam's","Alex's")] {
+        assert parse_site(bad).is_none()
+    }
+}

@@ -37,7 +37,7 @@ fn valid_pairing(p:Pairing) -> bool {
     true
 }
 
-priv fn pair_binding(cfg:Config,p:Pairing) -> str {
+fn pair_binding(cfg:Config,p:Pairing) -> str {
     digest("${cfg.account_identity}${std.json.encode(p)}")
 }
 

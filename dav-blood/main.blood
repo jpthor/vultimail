@@ -8,6 +8,10 @@ pub fn main() -> u8 needs {std.sys.Process, std.os.Libc, std.sys.Env, std.sys.St
     if !args.is_empty() {
         if std.sys.Env.var("VULTIDAV_ISSUE_TICKET").is_some() || std.sys.Env.var("VULTIDAV_SYNTHETIC").is_some() ||
            std.sys.Env.var("VULTIDAV_OWNER_FIXTURE_DIR").is_some() {return 2}
+        if args[0]=="--config" {
+            if setting.is_some() || std.sys.Env.var("VULTIDAV_CONFIG_DIR").is_some() {return 2}
+            return serve_site(args) ?? 3
+        }
         let dir=std.sys.Env.var("VULTIDAV_CONFIG_DIR") ?? return 2
         if args.len()!=1 || args[0]!="serve" {return manage_devices(dir,args) ?? 3}
     }
@@ -39,7 +43,8 @@ pub fn main() -> u8 needs {std.sys.Process, std.os.Libc, std.sys.Env, std.sys.St
         if !(owner_snapshot(dir, mut store) ?? false) { return 3 }
         store.read_only = true
     }
-    run(mut store, 0) ?? 1
+    let family=FamilyState {}
+    run(mut store, 0,mut family) ?? 1
 }
 
 priv fn serve_configured(mut index: Store, port:u16) -> u8 needs {std.sys.Process,std.sys.Random, std.sys.Clock,std.os.Libc, std.sys.Stdio} fails {std.os.Errno, std.sys.IoError} {
@@ -49,7 +54,8 @@ priv fn serve_configured(mut index: Store, port:u16) -> u8 needs {std.sys.Proces
     let .Some(uid)=std.os.current_euid() else {return 3}
     if std.sys.stat_uid(st)!=uid || std.sys.stat_mode(st)!=0o100600 || std.sys.stat_nlink(st)!=1 {return 3}
     std.os.flock(lock,.ExclusiveNonBlocking)?
-    run(mut index,port)?
+    let family=FamilyState {}
+    run(mut index,port,mut family)?
 }
 
 fn configured_port(text: str) -> Option<u16> {
@@ -70,16 +76,16 @@ test "configured port must be canonical nonzero decimal in the TCP range" {
     assert configured_port("65535") == .Some(65535)
 }
 
-priv fn run(mut store: Store, selected: u16) -> u8 needs {std.sys.Process,std.sys.Random, std.sys.Clock, std.os.Libc, std.sys.Stdio } fails { std.os.Errno, std.sys.IoError } {
+fn run(mut store: Store, selected: u16,mut family:FamilyState) -> u8 needs {std.sys.Process,std.sys.Random, std.sys.Clock, std.os.Libc, std.sys.Stdio } fails { std.os.Errno, std.sys.IoError } {
     let server = std.os.tcp_listen(0x7f000001, selected, 16)?
     defer std.os.close(move server)?
     let port = std.os.port_of(server)?
     std.sys.Stdio.write_out("$port\n")?
     let count = 0u64
-    while store.config_dir != "" || count < 1024 {
+    while !family.gateways.is_empty() || store.config_dir != "" || count < 1024 {
         count += 1
         let client = std.os.accept(server)?
-        let _ = serve(move client, mut store) ?? false
+        let _ = serve(move client, mut store,mut family) ?? false
     }
     0
 }
@@ -91,11 +97,11 @@ fn ready(client: std.os.Fd, events: i16, deadline: u64) -> bool needs { std.os.L
     std.os.term_poll(client.borrow().raw_fd(), events, ms.to_i32()) > 0
 }
 
-priv fn serve(move client: std.os.Fd, mut store: Store) -> bool needs {std.sys.Process,std.sys.Random, std.sys.Clock, std.os.Libc } fails { std.os.Errno } {
+priv fn serve(move client: std.os.Fd, mut store: Store,mut family:FamilyState) -> bool needs {std.sys.Process,std.sys.Random, std.sys.Clock, std.os.Libc } fails { std.os.Errno } {
     defer std.os.close(move client)?
     std.os.set_nonblocking(client)?
     let deadline = std.perf.now_ns() + 5000000000
-    let reply = read_request(client, deadline, mut store)?
+    let reply = read_request(client, deadline, mut store,mut family)?
     let output_deadline = std.perf.now_ns() + 5000000000
     let bytes = std.bytes.of_str(reply)
     let pos = 0u64
@@ -108,7 +114,7 @@ priv fn serve(move client: std.os.Fd, mut store: Store) -> bool needs {std.sys.P
     true
 }
 
-priv fn read_request(client: std.os.Fd, deadline: u64, mut store: Store) -> str needs {std.sys.Process,std.sys.Random, std.sys.Clock, std.os.Libc } fails { std.os.Errno } {
+priv fn read_request(client: std.os.Fd, deadline: u64, mut store: Store,mut family:FamilyState) -> str needs {std.sys.Process,std.sys.Random, std.sys.Clock, std.os.Libc } fails { std.os.Errno } {
     let data = std.bytes.Bytes.new()
     let sep = std.bytes.of_str("\r\n\r\n")
     let start = 0u64
@@ -131,6 +137,7 @@ priv fn read_request(client: std.os.Fd, deadline: u64, mut store: Store) -> str 
             }
             let body = data.to_str_range(end + 4, total) ?? "\x00"
             if body.contains("\x00") { return error_reply("400 Bad Request") }
+            if !family.gateways.is_empty() {return site_route(mut family,mut store,req,body)}
             if store.config_dir != "" {
                 if browser_route(store.config_dir,req,body) is .Some(reply) {return move reply}
                 return gateway(mut store, req, body)
