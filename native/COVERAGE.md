@@ -24,8 +24,8 @@ catalog and dispatch coverage. They cannot establish live provider behavior.
 
 * [Private migration](../proton/ENROLLMENT.md) rotates the connector token
   and requires fresh owner authentication. Existing private sessions and
-  device passwords are not imported. Re-pair devices. CAPTCHA and hardware
-  key flows remain unsupported.
+  device passwords are not imported. Re-pair devices. The owner can complete a CAPTCHA
+  privately during native login. Hardware keys remain unsupported.
 * The gateway accepts a documented TOML subset and binds to loopback.
   The administrator provides TLS and routing. The server returns retry
   delays on throttled or busy scans. The previous background scanner could

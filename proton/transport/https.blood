@@ -6,7 +6,7 @@ extern service ProtonCurl {
     fn upload_mail(uid: [u8], access: [u8], data: [u8], mut output: [u8]) -> u64 = "vm_auth_mail_upload";
     fn private_pipe() -> i32 = "vm_auth_input_pipe";
     fn finish(mut data: [u8]) -> u64 = "vm_proton_finish";
-    fn perform(uid: [u8], access: [u8], route: [u8], body: [u8], mut data: [u8], mut meta: [u64]) -> u64 = "vm_proton_https";
+    fn perform(uid: [u8], access: [u8], route: [u8], body: [u8], verification: [u8], mut data: [u8], mut meta: [u64]) -> u64 = "vm_proton_https";
 }
 
 struct HttpReply {
@@ -161,9 +161,26 @@ fn rule_id(id: str) -> bool {
 }
 
 priv fn http_exchange(uid: str, access: str, route: str, body: str, verb: u64) -> HttpReply needs { ProtonCurl } {
+    exchange_with_verification(uid,access,route,body,verb,"")
+}
+
+fn verification_token(value:str) -> bool {
+    if value.is_empty() || value.len()>8192 {return false}
+    for c in std.bytes.of_str(value) { if c<33 || c>126 {return false} }
+    true
+}
+
+fn exchange_with_verification(uid:str,access:str,route:str,body:str,verb:u64,verification:str) -> HttpReply needs { ProtonCurl } {
+    if verification!="" {
+        if verb!=0 || !verification_token(verification) {return HttpReply {}}
+        if route=="/auth/v4" {
+            if uid!="" || access!="" || body=="" {return HttpReply {}}
+        } else if (route!="/core/v4/users" && route!="/core/v4/keys/salts") ||
+                  body!="" || !valid_handle(uid) || !http_token(access) {return HttpReply {}}
+    }
     let data = std.bytes.Bytes.zeroed(16384)
     let meta: [u64; 2] = [verb, std.u64.MAX]
-    let n = ProtonCurl.perform(uid, access, route, body, mut data.slice_mut(0, data.len()), mut meta)
+    let n = ProtonCurl.perform(uid, access, route, body, verification, mut data.slice_mut(0, data.len()), mut meta)
     if n > 8388608 { return HttpReply {} }
     if n > data.len() {
         data.resize(n, 0)

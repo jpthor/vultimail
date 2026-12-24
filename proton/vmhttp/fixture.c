@@ -27,8 +27,12 @@ int main(int argc,char **argv) {
     port=atoi(argv[1]);
     uint8_t *buf=calloc(1,1048576);
     uint64_t meta[]={0,UINT64_MAX};
-    if(vm_proton_https(B("uid"),B("fixture"),B("/mail/test"),NULL,0,buf,2,meta,2)!=5 ||
+    if(vm_proton_https(B("uid"),B("fixture"),B("/mail/test"),NULL,0,NULL,0,buf,2,meta,2)!=5 ||
        meta[0]!=429 || meta[1]!=12 || vm_proton_finish(buf,5)!=5 || memcmp(buf,"a\0bcd",5)) return 3;
+    meta[0]=0;
+    if(vm_proton_https(B("uid"),B("fixture"),B("/mail/test"),NULL,0,B("proof"),buf,64,meta,2)) return 10;
+    if(vm_proton_https(NULL,0,NULL,0,B("/auth/v4"),B("{}"),B("bad\r\nheader"),buf,64,meta,2)) return 11;
+    if(vm_proton_https(NULL,0,NULL,0,B("/auth/v4"),B("{}"),B("proof"),buf,64,meta,2)!=2 || meta[0]!=200) return 12;
     if(vm_alias_fetch(B("alias"),B("PATCH"),B("alias/5"),B("{}"),buf,1048576)!=2 || memcmp(buf,"{}",2)) return 4;
     const char body[]="--012345678901234567890123456789012345678901234567890123456789\r\nabc";
     if(vm_auth_mail_upload(B("uid"),B("fixture"),B(body),buf,65536)!=3 || memcmp(buf,"yes",3)) return 5;

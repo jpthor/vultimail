@@ -110,8 +110,10 @@ Use a working GPG agent and terminal pinentry for that login. Set
 The native service uses batch GPG. Check that the key works without an
 interactive service prompt. Never pass a passphrase to a launcher or
 enable unattended credential capture. Enter a requested TOTP only in the
-private login prompt. Stop on CAPTCHA, a hardware-key challenge or an
-unavailable private terminal. Keep Python serving.
+private login prompt. For CAPTCHA, follow the [private owner
+instructions](../proton/ENROLLMENT.md#sign-in-privately) in that same
+terminal. Stop on failure, a hardware-key challenge or an unavailable
+private terminal. Keep Python serving.
 
 MCP invitation actions derive from the send permission, approved senders
 and permitted calendar operations. The native worker does not import

@@ -99,6 +99,17 @@ secret entry. Leave unused optional fields blank.
 "$owner" --login
 ```
 
+If Proton requests a CAPTCHA during sign-in, user lookup or key loading,
+the native owner command displays a private link on the controlling
+terminal. Use only a private, unrecorded terminal. Open the link yourself
+in a trusted browser, confirm the host is `verify.proton.me`, complete the
+challenge and type `YES` in the same terminal. Never paste the link,
+terminal transcript or login code into chat. Any other answer cancels.
+The limit is two challenges per attempt, each with at most ten minutes
+or the remaining challenge lifetime. A repeated challenge on the same
+lookup stops login. No second command or bot is involved. Enter a fresh
+authenticator code only if prompted after the server proof succeeds.
+
 The login checks the server proof, second factor, identity and mailbox
 key before creating the GPG-protected session. Existing sessions cannot be
 overwritten with this command. To intentionally replace a native login for
@@ -112,7 +123,9 @@ revoke independent sessions on other devices.
 
 Exit status 0 means success. Status 2 means setup, policy, permissions or
 prior record checks failed. Status 5 means private input, authentication
-or protected persistence failed. Unsupported CAPTCHA and hardware-key
+or protected persistence failed. Interactive commands print the failing
+stage to standard error. A stage identifies the failed check and may
+have several causes. Unsupported verification methods and hardware-key
 challenges stop login. Stop on failure and resolve it privately before any
 further attempt.
 

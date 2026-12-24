@@ -20,9 +20,9 @@ extern uint64_t vm_fixture_enroll(int step, const uint8_t *body, size_t length, 
 uint64_t vm_proton_https(const uint8_t *uid, size_t uid_len,
                          const uint8_t *token, size_t token_len,
                          const uint8_t *route, size_t len, const uint8_t *body, size_t body_len,
-                         uint8_t *out, size_t capacity, uint64_t *meta, size_t slots) {
+                         const uint8_t *hv, size_t hv_len, uint8_t *out, size_t capacity, uint64_t *meta, size_t slots) {
     vm_proton_finish(NULL, 0);
-    if (slots != 2) return 0;
+    if (slots != 2 || (hv_len && !EQ(hv,hv_len,"synthetic-verification"))) return 0;
     const char *file = NULL;
     const char *dir = getenv("VULTIMAIL_MOCK_DIR");
     if (!dir || !*dir || !capacity) return 0;
@@ -195,6 +195,19 @@ uint64_t vm_proton_https(const uint8_t *uid, size_t uid_len,
         const char *steps[] = {"info", "login", "totp", "users", "addresses", "salts"};
         for (size_t i = 0; i < sizeof(steps)/sizeof(steps[0]); i++) {
             if (strcmp(file,steps[i])) continue;
+            const char *mode=getenv("VM_MOCK_HV");
+            if (mode && ((i==1 && !hv_len) || (i==3 && !strcmp(mode,"users")) ||
+                         (i==5 && !strcmp(mode,"salts") && !hv_len))) {
+                const char *response="{\"Code\":9001,\"Details\":{\"HumanVerificationMethods\":[\"captcha\"],\"HumanVerificationToken\":\"synthetic-verification\",\"WebUrl\":\"https://verify.proton.me/?fixture\"}}";
+                if (!strcmp(mode,"reject")) response="{\"Code\":8002,\"Error\":\"PRIVATE\"}";
+                if (!strcmp(mode,"invalid")) response="{\"Code\":12087,\"Error\":\"PRIVATE\"}";
+                meta[0]=!strcmp(mode,"limit")?429:422;
+                if (strlen(response)>capacity) return 0;
+                memcpy(out,response,strlen(response));
+                return strlen(response);
+            }
+            if (hv_len && i!=1 && i!=3 && i!=5) return 0;
+            if (mode && i==3 && !hv_len) return 0;
             uint64_t count = vm_fixture_enroll((int)i+1,body,body_len,out,capacity);
             if (count) meta[0]=200;
             return count;

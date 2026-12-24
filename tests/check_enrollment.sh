@@ -34,17 +34,31 @@ login() {
         "$bin" "$2" > "$work/out" 2>&1
 }
 target="$work/new/protonlite-session.$fp.gpg"
+failure() {
+    export VM_MOCK_HV="$1"
+    login 123456 --login && exit 1
+    [[ $? == 5 && ! -e $target && $(cat "$work/out") == "Private login failed at $2." ]]
+}
+failure decline 'human verification cancelled or terminal unavailable'
+failure reject 'credentials rejected'
+failure invalid 'human verification rejected'
+failure limit 'rate limit'
+failure users 'repeated human verification'
+export VM_MOCK_HV=confirm
 login 123456 --login
+unset VM_MOCK_HV
 [[ ! -s $work/out && -f $target ]]
 if login 123456 --login; then exit 1; fi
 before=$(ls -di "$target")
 if login 654321 --renew-login; then exit 1; fi
-[[ ! -s $work/out && $(ls -di "$target") == "$before" ]]
+[[ $(cat "$work/out") == 'Private login failed at transport during second factor.' && $(ls -di "$target") == "$before" ]]
 mv "$work/calendars.json" "$work/missing"
 if login 123456 --renew-login; then exit 1; fi
-[[ ! -s $work/out && $(ls -di "$target") == "$before" ]]
+[[ $(cat "$work/out") == 'Private login failed at approved sender or calendar inventory.' && $(ls -di "$target") == "$before" ]]
 mv "$work/missing" "$work/calendars.json"
+export VM_MOCK_HV=salts
 login 123456 --renew-login
+unset VM_MOCK_HV
 [[ ! -s $work/out && $(ls -di "$target") != "$before" ]]
 unset VM_ENROLL_FIXTURE
 printf '%s\n' '{"Code":1000,"User":{"ID":"fixture-owner"}}' > "$work/users.json"

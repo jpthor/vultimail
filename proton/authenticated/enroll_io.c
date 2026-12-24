@@ -10,6 +10,8 @@
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <termios.h>
+#include <time.h>
+#include <poll.h>
 #include <unistd.h>
 
 static int private_mode(int fd, mode_t mode) {
@@ -87,7 +89,7 @@ uint64_t vm_auth_secret_line(uint64_t field, uint8_t *out, size_t cap) {
     (void)field; (void)out; (void)cap;
     return 0;
 #else
-    const char *prompts[]={"Proton password: ","Mailbox password (blank for one-password mode): ","Authenticator code (blank if disabled): "};
+    const char *prompts[]={"Proton password: ","Mailbox password (blank for one-password mode): ","Authenticator code: "};
     if (field>=3 || !cap) return 0;
     int fd=open("/dev/tty",O_RDWR|O_CLOEXEC);
     if (fd<0) return 0;
@@ -150,4 +152,45 @@ int32_t vm_auth_prior_record(const uint8_t *fp,size_t len) {
     }
     close(fd);
     return result;
+}
+
+/* Only a foreground owner can acknowledge a Proton challenge. Never put
+ * the URL on a standard stream, in argv, an environment variable or a file. */
+int32_t vm_auth_human(const uint8_t *url,size_t n,uint64_t expires) {
+#ifdef VM_MOCK
+    const char *mode=getenv("VM_MOCK_HV");
+    return mode && (!strcmp(mode,"confirm") || !strcmp(mode,"users") || !strcmp(mode,"salts")) && n==sizeof("https://verify.proton.me/?fixture")-1 &&
+        !memcmp(url,"https://verify.proton.me/?fixture",n) && !expires;
+#else
+    static const char host[]="https://verify.proton.me";
+    const size_t m=sizeof(host)-1;
+    if(!geteuid() || getuid()!=geteuid() || n<=m || n>8192 || memcmp(url,host,m) ||
+       (url[m]!='/' && url[m]!='?' && url[m]!='#')) return 0;
+    for(size_t i=0;i<n;i++) if(url[i]<33 || url[i]>126 || url[i]=='\\') return 0;
+    time_t now=time(NULL);
+    if(now<0 || (expires && expires<=(uint64_t)now)) return -1;
+    uint64_t limit=600;
+    if(expires && expires-(uint64_t)now<limit) limit=expires-(uint64_t)now;
+    int fd=open("/dev/tty",O_RDWR|O_CLOEXEC|O_NOCTTY);
+    if(fd<0) return 0;
+    int result=0;
+    struct termios t;
+    if(tcgetpgrp(fd)!=getpgrp() || tcgetattr(fd,&t) || !(t.c_lflag&ICANON) ||
+       tcflush(fd,TCIFLUSH)) goto done;
+    const char start[]="Proton requires human verification. Open this link privately. Never share it.\n";
+    const char end[]="\nAfter completing verification, type YES and press Enter. Anything else cancels.\n";
+    if(write(fd,start,sizeof(start)-1)!=(ssize_t)sizeof(start)-1 ||
+       write(fd,url,n)!=(ssize_t)n || write(fd,end,sizeof(end)-1)!=(ssize_t)sizeof(end)-1) goto done;
+    struct pollfd poller={fd,POLLIN,0};
+    int r=poll(&poller,1,(int)(limit*1000));
+    if(!r) result=-1;
+    if(r!=1 || poller.revents!=POLLIN || tcgetpgrp(fd)!=getpgrp()) goto done;
+    char answer[8];
+    if(read(fd,answer,sizeof(answer))!=4 || memcmp(answer,"YES\n",4)) goto done;
+    time_t after=time(NULL);
+    result=after>=now && (uint64_t)(after-now)<limit ? 1 : -1;
+done:
+    close(fd);
+    return result;
+#endif
 }

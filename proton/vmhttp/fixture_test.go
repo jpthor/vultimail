@@ -33,6 +33,12 @@ func TestExchange(t *testing.T) {
 		}
 		b, _ := io.ReadAll(r.Body)
 		switch r.URL.Path {
+		case "/api/auth/v4":
+			if r.Method != "POST" || r.Header.Get("X-Pm-Human-Verification-Token") != "proof" ||
+				r.Header.Get("X-Pm-Human-Verification-Token-Type") != "captcha" || string(b) != "{}" {
+				t.Error("verification headers")
+			}
+			w.Write([]byte("{}"))
 		case "/api/mail/test":
 			if r.Method != "GET" || r.Header.Get("Authorization") != "Bearer fixture" || r.Header.Get("X-Pm-Uid") != "uid" {
 				t.Error("mail credentials")

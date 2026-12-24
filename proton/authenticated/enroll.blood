@@ -6,6 +6,7 @@ extern service PrivateOwner {
     fn private_process() -> i32 = "vm_auth_enrollment_private";
     fn line(field:u64, mut out:[u8]) -> u64 = "vm_auth_secret_line";
     fn fixture() -> i32 = "vm_auth_fixture_input";
+    fn human(url:[u8],expires:u64) -> i32 = "vm_auth_human";
     fn prior(fp:[u8]) -> i32 = "vm_auth_prior_record";
 }
 
@@ -16,7 +17,7 @@ fn private_profile(path:str) -> str needs { PrivateOwner } {
     data.to_str_range(0,n) ?? ""
 }
 
-priv fn private_secret(field:u64) -> Option<str> needs { PrivateOwner } {
+fn private_secret(field:u64) -> Option<str> needs { PrivateOwner } {
     let data=std.bytes.Bytes.zeroed(2049)
     let n=PrivateOwner.line(field,mut data.slice_mut(0,2049))
     if n==0 || n>2049 { return .None }
@@ -27,8 +28,7 @@ fn private_login(address:str) -> str needs { PrivateOwner } {
     let password=private_secret(0) ?? {return ""}
     if password=="" {return ""}
     let mailbox=private_secret(1) ?? {return ""}
-    let code=private_secret(2) ?? {return ""}
-    "{\"username\":${quoted(address)},\"password\":${quoted(password)},\"mailbox_password\":${quoted(mailbox)},\"totp\":${quoted(code)}}\n"
+    "{\"username\":${quoted(address)},\"password\":${quoted(password)},\"mailbox_password\":${quoted(mailbox)}}\n"
 }
 
 struct OwnerFiles { policy:str, worker:str }

@@ -51,7 +51,90 @@ priv fn login_primary(user: std.json.DocNode) -> str {
     result
 }
 
-priv fn login_unlock(mut a: Account, password: str) -> bool needs { Vault, ProtonCurl } {
+struct LoginProgress {
+    interactive:bool,
+    stage:str="private input",
+    answers:u64=0,
+    verification:str="",
+}
+
+priv fn login_code(res:HttpReply) -> u64 {
+    if res.status==429 {return 429}
+    let doc=obj(res.body)
+    if doc.is_empty() {return 0}
+    unsigned_arg(doc.root(),"Code",0)
+}
+
+priv fn login_ok(mut p:LoginProgress,res:HttpReply) -> bool {
+    if successful(res) {return true}
+    let code=login_code(res)
+    if code==429 {p.stage="rate limit"}
+    else if code==9001 {p.stage="human verification required"}
+    else if code==12087 {p.stage="human verification rejected"}
+    else if code==8002 && p.stage=="credentials" {p.stage="credentials rejected"}
+    else if res.status==0 {p.stage="transport during ${p.stage}"}
+    false
+}
+
+priv fn verification_url(url:str) -> bool {
+    let host="https://verify.proton.me"
+    if url.len()>8192 || !url.starts_with(host) {return false}
+    for c in std.bytes.of_str(url) {if c<33 || c>126 || c==92 {return false}}
+    let path=url[host.len()..url.len()]
+    path=="/" || path.starts_with("/?") || path.starts_with("/#") ||
+        path.starts_with("?") || path.starts_with("#")
+}
+
+priv fn approve_challenge(mut p:LoginProgress,res:HttpReply) -> bool needs { PrivateOwner } {
+    p.stage="unsupported human verification"
+    if !p.interactive || (res.status!=422 && res.status!=400 && res.status!=200) {return false}
+    let doc=obj(res.body)
+    let .Some(details)=doc.root().get("Details") else {return false}
+    let .Some(methods)=details.get("HumanVerificationMethods") else {return false}
+    if !methods.is_array() {return false}
+    let it=methods.elems()
+    let captcha=false
+    while it.next(methods) is .Some(method) {
+        if (method.as_str() ?? "")=="captcha" {captcha=true}
+    }
+    let url=provider_string(details,"WebUrl")
+    let token=provider_string(details,"HumanVerificationToken")
+    let expires=unsigned_arg(details,"ExpiresAt",0)
+    if !captcha || !verification_url(url) || !verification_token(token) ||
+       (expires==0 && details.get("ExpiresAt").is_some()) {return false}
+    let answer=PrivateOwner.human(url,expires)
+    if answer!=1 {
+        p.stage=if answer<0 {"human verification expired"} else {"human verification cancelled or terminal unavailable"}
+        return false
+    }
+    p.answers+=1
+    p.verification=move token
+    true
+}
+
+priv fn login_request(mut p:LoginProgress,a:Account,route:str,body:str) -> HttpReply needs { ProtonCurl, PrivateOwner } {
+    let stage=p.stage.clone()
+    let login=route=="/auth/v4"
+    let res=if login {proton_login("login","","",body)}
+        else if route=="/core/v4/users" && p.verification!="" {
+            exchange_with_verification(a.uid,a.access,route,"",0,p.verification)
+        } else {proton_get(a.uid,a.access,route)}
+    let retried=false
+    while login_code(res)==9001 {
+        if p.answers>=2 || (!login && retried) {
+            p.stage="repeated human verification"
+            return HttpReply {}
+        }
+        if !approve_challenge(mut p,res) {return HttpReply {}}
+        p.stage=stage.clone()
+        retried=true
+        res=exchange_with_verification(a.uid,a.access,route,body,0,p.verification)
+    }
+    if !login_ok(mut p,res) {return HttpReply {}}
+    res
+}
+
+priv fn login_unlock(mut a: Account, password: str,mut p:LoginProgress) -> bool needs { Vault, ProtonCurl, PrivateOwner } {
     if password.is_empty() { return false }
     let user = obj(a.users)
     if user.is_empty() { return false }
@@ -60,7 +143,8 @@ priv fn login_unlock(mut a: Account, password: str) -> bool needs { Vault, Proto
     let id = provider_string(primary.root(), "ID")
     let private = provider_string(primary.root(), "PrivateKey")
     if !valid_handle(id) || private.is_empty() { return false }
-    let res = proton_get(a.uid, a.access, "/core/v4/keys/salts")
+    p.stage="key salts"
+    let res = login_request(mut p,a,"/core/v4/keys/salts","")
     if !successful(res) { return false }
     let doc = obj(res.body)
     let .Some(salts) = doc.root().get("KeySalts") else { return false }
@@ -75,6 +159,7 @@ priv fn login_unlock(mut a: Account, password: str) -> bool needs { Vault, Proto
         }
     }
     if salt.is_empty() { return false }
+    p.stage="mailbox key unlock"
     let pass = vault_call("{\"op\":\"derive\",\"Password\":${quoted(password)},\"Salt\":${quoted(salt)}}", 64)
     if pass.len() != 31 { return false }
     if vault_call("{\"op\":\"unlock\",\"PrivateKey\":${quoted(private)},\"Passphrase\":${quoted(pass)}}", 16) != "ok" {
@@ -84,33 +169,52 @@ priv fn login_unlock(mut a: Account, password: str) -> bool needs { Vault, Proto
     true
 }
 
-priv fn login_factor(a: Account, auth: std.json.DocNode, totp: str) -> bool needs { ProtonCurl } {
+priv fn login_factor(a: Account, auth: std.json.DocNode, provided: str,mut p:LoginProgress) -> bool needs { ProtonCurl, PrivateOwner } {
+    p.stage="unsupported second factor"
     let .Some(factor) = auth.get("2FA") else { return true }
     if !factor.is_object() { return false }
     let enabled = unsigned_arg(factor, "Enabled", 4)
     if enabled == 0 { return true }
-    if (enabled != 1 && enabled != 3) || totp.len() != 6 { return false }
-    successful(proton_login("totp", a.uid, a.access, "{\"TwoFactorCode\":${quoted(totp)}}"))
+    if enabled != 1 && enabled != 3 {return false}
+    p.stage="authenticator input"
+    let totp=if p.interactive && PrivateOwner.fixture()!=1 {private_secret(2) ?? {return false}} else {provided}
+    if totp.len()!=6 {return false}
+    for c in std.bytes.of_str(totp) {if !std.text.is_ascii_digit(c) {return false}}
+    p.stage="second factor"
+    login_ok(mut p,proton_login("totp", a.uid, a.access, "{\"TwoFactorCode\":${quoted(totp)}}"))
 }
 
 priv fn login_finish(mut a: Account, auth: std.json.DocNode, fields: std.json.DocNode,
-                     checks: EnrollmentChecks, renew: bool) -> bool needs { Vault, ProtonCurl } {
+                     checks: EnrollmentChecks, renew: bool,mut p:LoginProgress) -> bool needs { Vault, ProtonCurl, PrivateOwner } {
     let passed = checks
     if !passed.server || a.refresh.is_empty() { return false }
-    passed.second = login_factor(a, auth, provider_string(fields, "totp"))
+    passed.second = login_factor(a, auth, provider_string(fields, "totp"),mut p)
     if !passed.second { return false }
-    passed.identity = verify_account(mut a)
+    p.stage="account identity or address"
+    let user=login_request(mut p,a,"/core/v4/users","")
+    passed.identity = bind_identity(mut a,user)
     if !passed.identity { return false }
+    p.stage="mailbox password or primary key"
     let mode = if auth.get("PasswordMode").is_some() { unsigned_arg(auth, "PasswordMode", 0) } else { 1 }
     let field = match mode { 1 => "password", 2 => "mailbox_password", _ => return false }
-    passed.key = login_unlock(mut a, provider_string(fields, field))
+    passed.key = login_unlock(mut a, provider_string(fields, field),mut p)
     // Probe the candidate before replacing a working session. Do not
     // refresh or persist it after a missing sender or calendar binding.
-    enrollment_complete(passed) && approved_inventory(a) &&
-        session_save(a, if renew { "persist" } else { "enroll" })
+    if !enrollment_complete(passed) {return false}
+    p.stage="approved sender or calendar inventory"
+    if !approved_inventory(a) {return false}
+    p.stage="GPG or session storage"
+    session_save(a, if renew { "persist" } else { "enroll" })
 }
 
 fn enroll(mut a: Account, interactive: bool, renew: bool) -> bool needs { Vault, ProtonCurl, PrivateOwner, std.sys.Stdio } {
+    let p=LoginProgress {interactive:interactive}
+    let ok=enroll_attempt(mut a,interactive,renew,mut p)
+    if !ok && interactive {std.sys.Stdio.eprintln("Private login failed at ${p.stage}.")}
+    ok
+}
+
+priv fn enroll_attempt(mut a:Account,interactive:bool,renew:bool,mut p:LoginProgress) -> bool needs { Vault, ProtonCurl, PrivateOwner, std.sys.Stdio } {
     if !a.uid.is_empty() || (renew && !interactive) { return false }
     let raw=""
     if interactive && PrivateOwner.fixture()!=1 {
@@ -125,8 +229,9 @@ fn enroll(mut a: Account, interactive: bool, renew: bool) -> bool needs { Vault,
     let fields = doc.root()
     let user = provider_string(fields, "username")
     let password = provider_string(fields, "password")
+    p.stage="login parameters"
     let info = proton_login("info", "", "", "{\"Username\":${quoted(user)}}")
-    if !successful(info) { return false }
+    if !login_ok(mut p,info) { return false }
     let source = obj(info.body)
     let challenge = source.root()
     let version = unsigned_arg(challenge,"Version",0)
@@ -137,6 +242,7 @@ fn enroll(mut a: Account, interactive: bool, renew: bool) -> bool needs { Vault,
     if (version != 3 && version != 4) || handle.is_empty() || modulus.is_empty() ||
             salt.is_empty() || ephemeral.is_empty() { return false }
     let req = "{\"op\":\"proof\",\"Version\":$version,\"Username\":${quoted(user)},\"Password\":${quoted(password)},\"Salt\":${quoted(salt)},\"Modulus\":${quoted(modulus)},\"ServerEphemeral\":${quoted(ephemeral)}}"
+    p.stage="login proof generation"
     let proof = obj(vault_call(req, 8192))
     if proof.is_empty() { return false }
     let client = provider_string(proof.root(), "ClientEphemeral")
@@ -144,8 +250,10 @@ fn enroll(mut a: Account, interactive: bool, renew: bool) -> bool needs { Vault,
     let expected = provider_string(proof.root(), "Expected")
     if client.is_empty() || answer.is_empty() || expected.is_empty() { return false }
     let body = "{\"Username\":${quoted(user)},\"ClientEphemeral\":${quoted(client)},\"ClientProof\":${quoted(answer)},\"SRPSession\":${quoted(handle)}}"
-    let res = proton_login("login", "", "", body)
+    p.stage="credentials"
+    let res = login_request(mut p,a,"/auth/v4",body)
     if !successful(res) { return false }
+    p.stage="server proof or session response"
     let reply = obj(res.body)
     let auth = reply.root()
     let server = provider_string(auth, "ServerProof")
@@ -156,7 +264,7 @@ fn enroll(mut a: Account, interactive: bool, renew: bool) -> bool needs { Vault,
     a.access = provider_string(auth,"AccessToken")
     a.refresh = provider_string(auth,"RefreshToken")
     a.username = move user
-    if login_finish(mut a, auth, fields, checks, renew) { return true }
+    if login_finish(mut a, auth, fields, checks, renew,mut p) { return true }
     revoke_partial(a.uid, a.access)
     a.failed = true
     a.uid = ""
@@ -216,4 +324,16 @@ test "private enrollment reads exactly one complete typed record" {
     assert !login_fields(line.replace("123456", "abc123"))
     assert !login_fields(line.replace("\"totp\":", "\"username\":\"x\",\"totp\":"))
     assert !login_fields(line.replace("\"123456\"", "123456"))
+}
+
+test "verification is restricted to the provider root and one safe header value" {
+    assert verification_url("https://verify.proton.me/?fixture")
+    for url in ["https://verify.proton.me.example/?x","http://verify.proton.me/",
+                "https://verify.proton.me@evil.invalid/","https://verify.proton.me/redirect",
+                "https://verify.proton.me/?x\n","https://verify.proton.me/\\evil"] {
+        assert !verification_url(url)
+    }
+    assert !verification_token("x\r\nheader")
+    assert !verification_token("")
+    assert verification_token("opaque:/+==")
 }
