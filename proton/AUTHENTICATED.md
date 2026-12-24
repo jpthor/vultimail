@@ -42,7 +42,12 @@ account or automatically retries a failed login. The owner needs a working
 | token | Private IPC secret, 64 random hexadecimal characters |
 | mail | Enable mail, defaulting to inbox metadata |
 | folders | Allowed system folders, defaulting to INBOX |
-| grants | Optional array of content, organize and folders permissions. See [mail operations](transport/README.md#mail-operations) |
+| grants | Optional array of `content`, `organize`, `folders`, `draft`, `send`, `attachments` and `filters`. See [mail operations](transport/README.md#mail-operations) |
+| senders | Exact approved addresses required for draft or send. See [delivery limits](transport/OUTGOING.md) |
+| drive_root | Set to a safe relative folder path or explicitly allow the whole root with `/`. Omit to disable Drive |
+| drive_grants | Subset of `tree`, `download`, `upload`, `file_edit` |
+| calendar_write, calendar_delete | Independent DAV write and delete switches for the pinned calendar. Device authorization is also required |
+| worker_event_create, worker_event_edit, worker_event_delete | Independent MCP event permissions for the pinned calendar |
 | blocked_senders | Array of blocked sender addresses or domains |
 | contacts | Permit contact reads |
 | calendar_id | Pinned calendar ID, empty to disable |
@@ -83,9 +88,8 @@ operation remain unvalidated. Enrollment needs a separate private launcher.
 Unsupported challenges stop enrollment. Calendar key signatures are checked.
 Record rendering does not establish authenticity of every record signature.
 
-The native owner lacks outgoing mail, drafts, attachment downloads,
-Drive, filter management and full calendar operations. Calendar DAV
-is read-only with a 31-day window, all-day events and a subset of daily
-and weekly recurrence. There is no general migration of existing policies.
+The [coverage matrix](../native/COVERAGE.md) lists outstanding workflows.
+Calendar writes support standalone UTC events without attendees. Reads
+cover a 31-day window with limited daily and weekly recurrence. There is no general migration of existing policies.
 Keep the existing services for production until the necessary workflows
 and deployment checks are covered.

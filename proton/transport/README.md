@@ -71,8 +71,14 @@ The owner checks its own `grants` array independently of the worker.
 * `content` enables folder counts, paging, arrival cursors and encrypted
   message bodies with attachment names. A full-text search decrypts at most
   ten messages per request. Reads return up to 12,000 Unicode characters.
-  HTML messages receive a basic text projection. Nested MIME parts and
-  attachment data are unsupported.
+  HTML messages receive a basic text projection. Nested MIME decoding is limited.
+* `attachments` requires `content` and enables attachment reads.
+  See [outgoing mail](OUTGOING.md) for `draft`, `send` and file grants.
+* `filters` enables rule management. Confirm the exact preview within five
+  minutes. Changed destinations, rule inventory or selected messages
+  invalidate approval. Obtain separate approval for every backfill.
+  Match previews also require `content` and `folders`, and backfills require
+  `organize`. Re-list after a failed mutation before considering a retry.
 * `organize` permits single-message read status, star and folder changes.
   Both source and destination must be enabled. Sent and Drafts cannot be
   destinations. Delete moves to Trash. The service has no endpoint for

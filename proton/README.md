@@ -20,7 +20,7 @@ without Python. Initial dependency fetching needs network access.
 | MCP | Blood on Linux | Same worker, tested over a private socket with the Blood owner |
 | SDK | Pinned Python wheel | `proton/build/vultimail-sdk` handles local JSON operations on stdio |
 | Owner | Python provider | `proton/build/vultimail-owner` serves synthetic messages, folder operations, reviewed cleanup, contacts and calendar reads |
-| DAV | Radicale and Waitress | [Blood server](../dav-blood/README.md) with sync, calendar reads and opt-in conditional contact writes |
+| DAV | Radicale and Waitress | [Blood server](../dav-blood/README.md) with sync, opt-in conditional contact and standalone event writes |
 
 The SDK accepts one UTF-8 JSON object per line, up to 8 MiB. For example
 
@@ -37,10 +37,9 @@ See the [integration test](../tests/test_blood_stack.py). Never use these
 fixtures for real account data.
 
 The [staged native package](../native/README.md) adds the authenticated
-owner with SRP, protected sessions, HTTPS and selected mail and contact
-changes. It also includes a [SimpleLogin service](aliases/README.md).
-The existing installer keeps the Python provider for workflows that
-still require it, including outgoing mail, Drive and calendar changes.
+owner with SRP, protected sessions, HTTPS and scoped mail, filter, Drive,
+contact and calendar operations. It also includes a [SimpleLogin service](aliases/README.md).
+The existing installer keeps the Python provider. See [coverage and limits](../native/COVERAGE.md).
 
 ## Compare the optional hybrid wheel
 

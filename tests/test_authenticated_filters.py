@@ -2,6 +2,7 @@
 
 import json
 import unittest
+
 import test_authenticated_mail as mail
 
 RULE = {
