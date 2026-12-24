@@ -1,0 +1,5 @@
+namespace proton
+
+pub fn main() -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Random } {
+    owner_main()
+}

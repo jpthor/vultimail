@@ -1,0 +1,146 @@
+namespace proton
+
+// Snapshot filenames have exactly ten decimal digits and a lowercase hex id.
+// Account-specific storage, encryption, durable writes and signature checks
+// belong to the owner. Inventory never accepts a path from a worker.
+priv fn valid_snapshot(value: str) -> bool {
+    if value.len() != 43 || value.byte(10) != '-' { return false }
+    for i in 0..43 {
+        if i == 10 { continue }
+        let c = value.byte(i)
+        if !(c >= '0' && c <= '9') && !(i > 10 && c >= 'a' && c <= 'f') { return false }
+    }
+    true
+}
+
+priv fn wf_snapshots(args: std.json.DocNode) -> str {
+    let .Some(files) = args.get("names") else { return "" }
+    let candidates = std.json.decode<Vec<str>>(files.encode()) ?? { return "" }
+    let names: Vec<str> = []
+    for filename in candidates {
+        if valid_snapshot(filename) { names.push(filename.clone()) }
+    }
+    names.sort()
+    let result: Vec<str> = []
+    let i = names.len()
+    while i > 0 && result.len() < 100 {
+        i -= 1
+        result.push(names[i].clone())
+    }
+    "{\"snapshots\":${std.json.encode(result)}}"
+}
+
+// The reader resolves contact handles before checking disjointness so two
+// handles for one contact cannot bypass the check.
+@derive(std.Json)
+priv struct ContactPair { target: str, source: str }
+
+priv fn wf_pairs(args: std.json.DocNode) -> str {
+    let .Some(values) = args.get("pairs") else { return "" }
+    if !values.is_array() { return "" }
+    let pairs: Vec<ContactPair> = []
+    let seen = Set.new<str>()
+    let entries = values.elems()
+    while entries.next(values) is .Some(pair) {
+        if !pair.is_object() || pairs.len() >= 10 { return "" }
+        let fields = pair.fields()
+        let count = 0u64
+        while fields.next(pair) is .Some(item) {
+            let key = item.key_str()
+            if key != "target" && key != "source" { return "" }
+            count += 1
+        }
+        let target = provider_string(pair, "target")
+        let source = provider_string(pair, "source")
+        if count != 2 || !valid_handle(target) || !valid_handle(source) ||
+           !seen.insert(target.clone()) || !seen.insert(source.clone()) { return "" }
+        pairs.push(ContactPair { target: move target, source: move source })
+    }
+    if pairs.is_empty() { return "" }
+    std.json.encode(pairs)
+}
+
+// The host compares canonical current cards to the snapshot and computes
+// digest equality. No contact contents cross this boundary for conflict checks.
+@derive(std.Json)
+priv struct UndoItem {
+    target: str,
+    target_name: Vec<str>,
+    added: Vec<str>,
+    original: bool,
+    matches_after: bool,
+}
+priv fn wf_undo(args: std.json.DocNode) -> str {
+    let id = provider_string(args, "snapshot_id")
+    if !valid_snapshot(id) { return "" }
+    let .Some(values) = args.get("items") else { return "" }
+    let records = std.json.decode<Vec<UndoItem>>(values.encode()) ?? { return "" }
+    if records.len() == 0 || records.len() > 10 { return "" }
+    let seen = Set.new<str>()
+    let out: Vec<str> = []
+    for record in records {
+        if !valid_handle(record.target) || !seen.insert(record.target.clone()) { return "" }
+        let status = if record.original { "already_original" } else if record.matches_after { "restore" } else { "conflict" }
+        out.push("{\"target\":${std.json.encode(record.target)},\"status\":\"$status\",\"target_name\":${std.json.encode(record.target_name)},\"remove\":${std.json.encode(record.added)}}")
+    }
+    "{\"snapshot_id\":\"$id\",\"items\":[${std.text.join(out, ",")}]}"
+}
+
+// For each step the host owns the immutable approval and the durable snapshot.
+// An uncertain write terminates the batch. There is no automatic retry.
+@derive(Copy, Eq, Hash, std.Json)
+struct BatchState {
+    count: u64,
+    completed: u64,
+    undo: bool,
+    pending: bool,
+    stopped: bool,
+}
+@derive(Copy, std.Json)
+struct BatchRequest {
+    state: BatchState,
+    approved: bool,
+    snapshot_verified: bool,
+    target_fresh: bool,
+    source_fresh: bool,
+    readback_matches: bool,
+    failed: bool,
+}
+fn wf_step(mut state: BatchState, request: BatchRequest) -> str {
+    if state.count == 0 || state.count > 10 || state.completed >= state.count || state.stopped { return "" }
+    if request.failed || (state.pending && !request.readback_matches) {
+        state.stopped = true
+        state.pending = false
+        state.completed += 1
+        return "unconfirmed"
+    }
+    if state.pending {
+        state.pending = false
+        state.completed += 1
+        return if state.undo { "restored" } else { "merged" }
+    }
+    if !request.approved || !request.snapshot_verified {
+        state.stopped = true
+        return "denied"
+    }
+    if !request.target_fresh || (!state.undo && !request.source_fresh) {
+        state.completed += 1
+        return "conflict"
+    }
+    state.pending = true
+    "update_target"
+}
+
+fn wf_contacts(op: str, args: std.json.DocNode) -> str {
+    if op == "workflow.contacts_merge" { return wf_merge(args) }
+    if op == "workflow.snapshots" { return wf_snapshots(args) }
+    if op == "workflow.contacts_pairs" { return wf_pairs(args) }
+    if op == "workflow.contacts_undo" { return wf_undo(args) }
+    if op != "workflow.contacts_step" { return "" }
+    let req = std.json.decode<BatchRequest>(args.encode()) ?? { return "" }
+    let state = req.state
+    let action = wf_step(mut state, req)
+    if action == "" { return "" }
+    let left = state.count - state.completed
+    "{\"state\":${std.json.encode(state)},\"action\":\"$action\",\"not_attempted\":$left,\"source_preserved\":true}"
+}

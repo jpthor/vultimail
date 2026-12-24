@@ -1,0 +1,50 @@
+namespace proton
+
+// Plan a bounded scan of one Proton page. Anchor IDs are resolved by the
+// provider from its local handle map. No opaque handles, keys or bodies cross
+// the native boundary. Reverse only the prefix received after the anchor.
+pub fn arrival_call(op: str, args: std.json.DocNode) -> str {
+    if op != "arrival.plan" || !valid_search(args) { return "" }
+    let count = unsigned_arg(args, "count", 101)
+    if count > 100 { return "" }
+    let offset = unsigned_arg(args, "offset", 100)
+    let content = provider_bool(args, "content")
+    let after = provider_bool(args, "after")
+    let full = provider_bool(args, "full_text")
+    let cursor = content && !provider_bool(args, "has_query") &&
+        unsigned_arg(args, "page", 1001) == 0 && !provider_bool(args, "unread")
+    let end = count
+    if after {
+        if !cursor { return "" }
+        let anchor = provider_string(args, "anchor")
+        let ids = strings(args, "ids")
+        if anchor == "" || ids.len() != count { return "" }
+        for index in 0..count {
+            if ids[index] == anchor {
+                end = index
+                break
+            }
+        }
+        // A missing anchor cannot safely bridge an entire page. Only a
+        // previously empty folder and a short first page prove continuity.
+        if end == count && (anchor != "EMPTY" || !provider_bool(args, "empty_anchor") || count == 100) {
+            return ""
+        }
+    }
+    let more = count == 100 && content && !after
+    let budget = full && offset + 10 < end
+    let stop = if budget { offset + 10 } else { end }
+    "{\"cursor\":$cursor,\"reverse\":$after,\"more_pages\":$more,\"end\":$end,\"stop\":$stop}"
+}
+
+test "new messages are scanned only up to the original boundary" {
+    let args = std.json.Doc.parse(r#"{"page":0,"offset":0,"count":3,"ids":["new","old","earlier"],"anchor":"old","after":true,"content":true}"#)?
+    assert arrival_call("arrival.plan", args.root()) == r#"{"cursor":true,"reverse":true,"more_pages":false,"end":1,"stop":1}"#
+    let missing = std.json.Doc.parse(r#"{"page":0,"offset":0,"count":0,"ids":[],"anchor":"old","after":true,"content":true}"#)?
+    assert arrival_call("arrival.plan", missing.root()) == ""
+}
+
+test "full-text budget counts raw rows rather than visible matches" {
+    let args = std.json.Doc.parse(r#"{"page":1,"offset":45,"count":100,"has_query":true,"full_text":true,"content":true}"#)?
+    assert arrival_call("arrival.plan", args.root()) == r#"{"cursor":false,"reverse":false,"more_pages":true,"end":100,"stop":55}"#
+}

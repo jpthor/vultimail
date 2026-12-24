@@ -1,0 +1,104 @@
+namespace proton
+
+// Same non-personal records as the DAV HTTP fixture. Identity pins persist
+// across fixture restarts. Per-session opaque handles deliberately do not.
+priv const FIXTURE_CARD: str = "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:c1\r\nFN:Zoë & Mei\r\nEMAIL:demo@example.invalid\r\nEND:VCARD\r\n"
+priv const FIXTURE_EVENT: str = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//VultiMail//DAV Fixture//EN\r\nBEGIN:VEVENT\r\nUID:e1\r\nDTSTAMP:20261224T080000Z\r\nDTSTART:20261224T100000Z\r\nDTEND:20261224T110000Z\r\nSUMMARY:Fixture meeting\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+
+fn fixture_digest(text: str) -> str { std.enc.hex_32(std.crypto.sha256(text)) }
+
+fn owner_epoch(raw: str) -> Option<i64> {
+    if raw.len() != 16 || raw.byte(8) != 'T' || raw.byte(15) != 'Z' { return .None }
+    for i in 0u64..16 {
+        if i != 8 && i != 15 && !std.text.is_ascii_digit(raw.byte(i)) { return .None }
+    }
+    if raw.byte(13) >= '6' { return .None }
+    let formatted = "${raw[0..4]}-${raw[4..6]}-${raw[6..11]}:${raw[11..13]}:${raw[13..16]}"
+    let parsed = std.time.parse_rfc3339(formatted) ?? { return .None }
+    .Some(parsed.ns / 1000000000)
+}
+
+priv fn fixture_record(args: std.json.DocNode, handle: str, content: str) -> str {
+    if !owner_fields(args, ["path"]) || handle == "" || !std.crypto.ct_eq(provider_string(args, "path"), handle) { return "null" }
+    "{\"path\":\"$handle\",\"content\":${std.json.encode(content)},\"etag\":\"${fixture_digest(content)}\"}"
+}
+
+priv fn fixture_calendar(state: OwnerState, action: str, args: std.json.DocNode) -> str {
+    if action == "read_event" { return fixture_record(args, state.event, FIXTURE_EVENT) }
+    if action != "calendar" || !owner_fields(args, ["calendar","start","end","offset","limit"]) { return "null" }
+    if args.get("calendar").is_some() && provider_string(args, "calendar") != "default" { return "null" }
+    if args.get("offset") is .Some(field) && field.as_u64().is_none() { return "null" }
+    let offset = unsigned_arg(args, "offset", 0)
+    let limit = unsigned_arg(args, "limit", 0)
+    let .Some(start) = owner_epoch(provider_string(args, "start")) else { return "null" }
+    let .Some(end) = owner_epoch(provider_string(args, "end")) else { return "null" }
+    if offset > 10000 || limit == 0 || limit > 50 || end <= start || end - start > 2678400 { return "null" }
+    if offset > 0 || start >= 1798110000 || end <= 1798106400 { return "{\"items\":[],\"more\":false}" }
+    "{\"items\":[{\"event_id\":\"${state.event}\",\"title\":\"Fixture meeting\",\"start_epoch\":1798106400,\"end_epoch\":1798110000,\"all_day\":false}],\"more\":false}"
+}
+
+priv fn fixture_contacts(state: OwnerState, args: std.json.DocNode) -> str {
+    if provider_bool(args, "records") {
+        if !owner_fields(args, ["records","page","export"]) { return "null" }
+        if args.get("page") is .Some(field) && field.as_u64().is_none() { return "null" }
+        if args.get("export") is .Some(field) && !field.is_bool() { return "null" }
+        let page = unsigned_arg(args, "page", 0)
+        if page > 2000 { return "null" }
+        if provider_bool(args, "export") {
+            if page != 0 { return "{\"items\":[]}" }
+            return "{\"items\":[{\"contact_id\":\"${state.contact}\",\"content\":${std.json.encode(FIXTURE_CARD)}}]}"
+        }
+        if page != 0 { return "null" }
+        let revision = fixture_digest("contact-index-$FIXTURE_CARD")
+        return "{\"items\":[{\"contact_id\":\"${state.contact}\",\"revision\":\"$revision\"}],\"total\":1,\"more\":false}"
+    }
+    if !owner_fields(args, ["limit","query","offset","records"]) { return "null" }
+    if args.get("records") is .Some(field) && !field.is_bool() { return "null" }
+    if args.get("query") is .Some(field) && !field.is_str() { return "null" }
+    if args.get("offset") is .Some(field) && field.as_u64().is_none() { return "null" }
+    let query = std.text.ascii_lower_str(provider_string(args, "query"))
+    let offset = unsigned_arg(args, "offset", 0)
+    let limit = unsigned_arg(args, "limit", 0)
+    if offset > 100000 || limit == 0 || limit > 50 || std.text.char_count(query) > 160 { return "null" }
+    if offset > 0 || !"zoë & mei demo@example.invalid".contains(query) { return "{\"items\":[],\"more\":false}" }
+    "{\"items\":[{\"contact_id\":\"${state.contact}\",\"name\":\"Zoë & Mei\",\"email\":\"demo@example.invalid\"}],\"more\":false}"
+}
+
+fn owner_dav(state: OwnerState, op: str, args: std.json.DocNode) -> str {
+    if !state.full { return "null" }
+    if op == "probe" && owner_fields(args, ["service"]) {
+        let service = provider_string(args, "service")
+        if service == "contacts" || service == "calendar" { return "{\"ok\":true}" }
+    }
+    if op == "contacts" { return fixture_contacts(state, args) }
+    if op == "read_contact" { return fixture_record(args, state.contact, FIXTURE_CARD) }
+    if op == "calendar" || op == "read_event" { return fixture_calendar(state, op, args) }
+    let account = fixture_digest(r#"["account","fixture-owner"]"#)
+    let calendar = fixture_digest(r#"["calendar","fixture-owner","fixture-calendar"]"#)
+    if op == "check_contact_account" && owner_fields(args, ["address"]) {
+        let address = provider_string(args, "address")
+        if !address_allowed(address) { return "null" }
+        if std.text.ascii_lower_str(address) != "fixture@example.invalid" { return "{\"matches\":false}" }
+        return "{\"matches\":true,\"account_identity\":\"$account\"}"
+    }
+    if op == "list_calendars" && owner_fields(args, ["supports_pins"]) {
+        if args.get("supports_pins") is .Some(field) && !field.is_bool() { return "null" }
+        let pins = if provider_bool(args, "supports_pins") {
+            ",\"account_identity\":\"$account\",\"identities\":{\"default\":\"$calendar\"}"
+        } else { "" }
+        return "{\"calendars\":[\"default\"],\"selected_only\":true,\"connected\":true$pins}"
+    }
+    if op == "bound_calendar" && owner_fields(args, ["action","fields","identity"]) {
+        if !std.crypto.ct_eq(provider_string(args, "identity"), calendar) { return "null" }
+        let .Some(fields) = args.get("fields") else { return "null" }
+        return fixture_calendar(state, provider_string(args, "action"), fields)
+    }
+    "null"
+}
+
+test "owner DAV bounds require canonical valid UTC bytes" {
+    assert owner_epoch("20261224T100000Z") == .Some(1798106400)
+    assert owner_epoch("20260230T100000Z").is_none()
+    assert owner_epoch("20261224T100060Z").is_none()
+    assert owner_epoch("☃61224T100000Z").is_none()
+}

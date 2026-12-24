@@ -1,0 +1,93 @@
+namespace proton
+
+fn owner_operation(mut state: OwnerState, op: str, args: std.json.DocNode) -> str
+    needs { std.sys.Random } fails { std.os.Errno } {
+    if op == "list_folders" && args.len() == 0 {
+        let folders: Vec<str> = []
+        for folder in state.folders {
+            let count = 0u64
+            let unread = 0u64
+            for row in state.rows {
+                if row.folder == folder {
+                    count += 1
+                    if row.unread { unread += 1 }
+                }
+            }
+            folders.push("{\"folder\":\"$folder\",\"counts\":{\"MESSAGES\":\"$count\",\"UNSEEN\":\"$unread\"}}")
+        }
+        return "{\"folders\":[${std.text.join(folders, ",")}]}"
+    }
+    let folder = provider_string(args, "folder")
+    let id = provider_string(args, "message_id")
+    if id == "" || !state.folders.contains(folder) { return "null" }
+    let index = 0u64
+    while index < state.rows.len() &&
+        (state.rows[index].id != id || state.rows[index].folder != folder) { index += 1 }
+    if index == state.rows.len() { return "null" }
+    if op == "organize_email" {
+        if !owner_fields(args, ["folder","message_id","action","destination"]) { return "null" }
+    } else if !owner_fields(args, ["folder","message_id"]) { return "null" }
+    if op == "read_email" {
+        let subject = std.json.encode(state.rows[index].subject)
+        return "{\"From\":\"fixture@example.invalid\",\"Subject\":$subject,\"body\":\"Fixture body\",\"truncated\":false,\"attachments\":[]}"
+    }
+    let action = if op == "organize_email" { provider_string(args, "action") } else { "move" }
+    let destination = match op {
+        "delete_email" => "Trash",
+        "move_to_spam" => "Spam",
+        "archive_email" => "Archive",
+        "organize_email" => provider_string(args, "destination"),
+        _ => return "null",
+    }
+    if action == "move" {
+        if folder == destination || !state.folders.contains(destination) { return "null" }
+        // A moved resource requires a fresh folder-scoped handle.
+        state.rows[index].id = owner_nonce()?
+        state.rows[index].folder = move destination
+    } else if action == "read" || action == "unread" {
+        state.rows[index].unread = action == "unread"
+    } else if action == "flag" || action == "unflag" {
+        state.rows[index].flagged = action == "flag"
+    } else { return "null" }
+    "{\"accepted\":true}"
+}
+
+// Slot removal precedes attempted confirmation, including a rejected one.
+// Keep exact IDs in owner memory. No provider IDs or approval state cross IPC.
+fn consume_preview(mut slots: Map<str, OwnerPreview>, folder: str, ids: Vec<str>, confirmation: str, now: u64) -> bool {
+    let .Some(prior) = slots.remove(folder) else { return false }
+    approval_allowed(Review {
+        pending: !ids.is_empty() && prior.token != "",
+        fresh: now < prior.expires,
+        same_token: std.crypto.ct_eq(prior.token, confirmation),
+        same_snapshot: prior.ids == ids,
+    })
+}
+
+fn owner_cleanup(mut state: OwnerState, folder: str, args: std.json.DocNode, now: u64) -> str
+    needs { std.sys.Random } fails { std.os.Errno } {
+    if !owner_fields(args, ["confirmation"]) || !state.folders.contains(folder) { return "null" }
+    if args.get("confirmation") is .Some(v) && !v.is_str() { return "null" }
+    let confirmation = provider_string(args, "confirmation")
+    let ids: Vec<str> = []
+    for row in state.rows {
+        if row.folder == folder { ids.push(row.id.clone()) }
+    }
+    ids.sort()
+    if confirmation == "" {
+        let _ = state.previews.remove(folder)
+        let token = ""
+        if !ids.is_empty() {
+            token = owner_nonce()?
+            state.previews.insert(folder.clone(), OwnerPreview {
+                token: token.clone(), expires: now + 600000000000, ids: ids.clone(),
+            })
+        }
+        return "{\"folder\":\"$folder\",\"eligible\":${ids.len()},\"preview\":\"$token\"}"
+    }
+    if !consume_preview(mut state.previews, folder, ids, confirmation, now) { return "null" }
+    for i in 0..state.rows.len() {
+        if state.rows[i].folder == folder { state.rows[i].folder = ""; state.rows[i].id = "" }
+    }
+    "{\"folder\":\"$folder\",\"removed\":${ids.len()},\"remaining\":0}"
+}

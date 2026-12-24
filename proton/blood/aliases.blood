@@ -1,0 +1,260 @@
+namespace proton
+
+// One finite-state transition per call. Only the HTTP adapter attaches the
+// authentication header. No endpoint or HTTP method is taken from a response.
+priv fn alias_send(method: str, path: str, body: str, page: i64) -> str {
+    let params = if page < 0 { "{}" } else { "{\"page_id\":$page}" }
+    "{\"request\":{\"method\":\"$method\",\"path\":\"$path\",\"body\":$body,\"params\":$params}}"
+}
+
+priv fn alias_done(value: str) -> str {
+    if value == "" { return "" }
+    "{\"result\":$value}"
+}
+
+priv fn alias_int(obj: std.json.DocNode, name: str) -> i64 {
+    let .Some(val) = obj.get(name) else { return -1 }
+    val.as_i64() ?? -1
+}
+
+priv fn alias_address(value: str) -> bool {
+    let pieces = value.split("@")
+    if pieces.len() != 2 || pieces[0] == "" || pieces[1] == "" ||
+        std.text.char_count(pieces[0]) > 64 || std.text.char_count(pieces[1]) > 253 { return false }
+    for c in value.chars() {
+        if std.text.is_whitespace(c) || (c >= 28 && c <= 31) ||
+            c == 60 || c == 62 || c == 44 || c == 59 || c == 58 || c == 34 { return false }
+    }
+    true
+}
+
+priv fn alias_fields(obj: std.json.DocNode, kind: str) -> str {
+    if !obj.is_object() { return "" }
+    let keys: Vec<str> = match kind {
+        "aliases" => ["id", "email", "name", "enabled", "note", "mailboxes", "nb_forward", "nb_block", "nb_reply"],
+        "contacts" => ["id", "contact", "reverse_alias", "reverse_alias_address", "block_forward"],
+        "reverse" => ["id", "contact", "reverse_alias", "reverse_alias_address", "block_forward", "existed"],
+        "mailboxes" => ["id", "email", "verified", "default", "nb_alias"],
+        "suffixes" => ["suffix", "signed_suffix", "is_custom", "is_premium"],
+        _ => { return "" },
+    }
+    let out = "{"
+    for key in keys {
+        if obj.get(key) is .Some(value) {
+            if out.len() > 1 { out.push(",") }
+            out.push("\"$key\":${value.encode()}")
+        }
+    }
+    out.push("}")
+    out
+}
+
+priv fn alias_list(obj: std.json.DocNode, key: str) -> str {
+    let .Some(rows) = obj.get(key) else { return "" }
+    if !rows.is_array() { return "" }
+    let out = "{"
+    if key == "suffixes" {
+        let .Some(can) = obj.get("can_create") else { return "" }
+        out.push("\"can_create\":${can.encode()},")
+    }
+    out.push("\"$key\":[")
+    let first = true
+    let it = rows.elems()
+    while it.next(rows) is .Some(row) {
+        let body = alias_fields(row, key)
+        if body == "" { return "" }
+        if !first { out.push(",") }
+        out.push(body)
+        first = false
+    }
+    out.push("]}")
+    alias_done(out)
+}
+
+priv fn alias_stats(obj: std.json.DocNode) -> str {
+    let out = "{"
+    for key in ["nb_alias", "nb_forward", "nb_block", "nb_reply"] {
+        let n = alias_int(obj, key)
+        if n < 0 { return "" }
+        if out.len() > 1 { out.push(",") }
+        out.push("\"$key\":$n")
+    }
+    out.push("}")
+    alias_done(out)
+}
+
+priv fn alias_mailboxes(op: str, input: std.json.DocNode, replies: std.json.DocNode) -> str {
+    let alias = alias_int(input, "alias_id")
+    let mailbox = alias_int(input, "mailbox_id")
+    let requested: Vec<i64> = []
+    if op == "alias.set_default_forwarding_mailbox" {
+        if mailbox < 1 { return "" }
+        requested.push(mailbox)
+    } else {
+        let .Some(ids) = input.get("mailbox_ids") else { return "" }
+        if !ids.is_array() || ids.len() == 0 { return "" }
+        let unique = Set.new<i64>()
+        let it = ids.elems()
+        while it.next(ids) is .Some(item) {
+            let id = item.as_i64() ?? 0
+            if id < 1 || !unique.insert(id) { return "" }
+            requested.push(id)
+        }
+    }
+    if op == "alias.set_alias_mailboxes" && alias < 1 { return "" }
+    if op == "alias.create_custom_alias" {
+        let .Some(prefix) = input.get("prefix") else { return "" }
+        let .Some(suffix) = input.get("signed_suffix") else { return "" }
+        if (prefix.as_str() ?? "").trim() == "" || (suffix.as_str() ?? "") == "" { return "" }
+    }
+    if replies.len() == 0 { return alias_send("GET", "v2/mailboxes", "null", -1) }
+    let .Some(inventory) = replies.at(0) else { return "" }
+    let .Some(rows) = inventory.get("mailboxes") else { return "" }
+    if !rows.is_array() { return "" }
+    let valid = Set.new<i64>()
+    let it = rows.elems()
+    while it.next(rows) is .Some(row) {
+        if row.get("verified") is .Some(v) {
+            if v.as_bool() ?? false {
+                let id = alias_int(row, "id")
+                if id < 1 { return "" }
+                let _ = valid.insert(id)
+            }
+        }
+    }
+    for id in requested {
+        if !valid.contains(id) { return "" }
+    }
+    if op == "alias.verified" { return alias_done(std.json.encode(requested)) }
+    if op == "alias.set_default_forwarding_mailbox" {
+        if replies.len() == 1 {
+            return alias_send("PUT", "mailboxes/$mailbox", r#"{"default":true}"#, -1)
+        }
+        if replies.len() != 2 { return "" }
+        return alias_done("{\"id\":$mailbox,\"default\":true}")
+    }
+    if op == "alias.create_custom_alias" {
+        if replies.len() == 1 {
+            let .Some(prefix) = input.get("prefix") else { return "" }
+            let .Some(suffix) = input.get("signed_suffix") else { return "" }
+            let .Some(note) = input.get("note") else { return "" }
+            if !note.is_str() { return "" }
+            let body = "{\"alias_prefix\":${prefix.encode()},\"signed_suffix\":${suffix.encode()},\"mailbox_ids\":${std.json.encode(requested)},\"note\":${note.encode()}}"
+            return alias_send("POST", "v3/alias/custom/new", body, -1)
+        }
+        if replies.len() != 2 { return "" }
+        let .Some(obj) = replies.at(1) else { return "" }
+        return alias_done(alias_fields(obj, "aliases"))
+    }
+    if op != "alias.set_alias_mailboxes" { return "" }
+    if replies.len() == 1 {
+        return alias_send("PATCH", "aliases/$alias", "{\"mailbox_ids\":${std.json.encode(requested)}}", -1)
+    }
+    if replies.len() == 2 { return alias_send("GET", "aliases/$alias", "null", -1) }
+    if replies.len() != 3 { return "" }
+    let .Some(obj) = replies.at(2) else { return "" }
+    alias_done(alias_fields(obj, "aliases"))
+}
+
+priv fn alias_change(op: str, input: std.json.DocNode, replies: std.json.DocNode) -> str {
+    let id = alias_int(input, "alias_id")
+    if id < 1 || replies.len() > 2 { return "" }
+    if replies.len() == 0 { return alias_send("GET", "aliases/$id", "null", -1) }
+    let .Some(first) = replies.at(0) else { return "" }
+    if op == "alias.delete_alias" {
+        let .Some(confirm) = input.get("confirm_email") else { return "" }
+        let address = confirm.as_str() ?? ""
+        let .Some(current) = first.get("email") else { return "" }
+        if !alias_address(address) || (current.as_str() ?? "") != address { return "" }
+        if replies.len() == 1 { return alias_send("DELETE", "aliases/$id", "null", -1) }
+        let .Some(saved) = replies.at(1) else { return "" }
+        let .Some(deleted) = saved.get("deleted") else { return "" }
+        if !(deleted.as_bool() ?? false) { return "" }
+        return alias_done("{\"id\":$id,\"deleted\":true}")
+    }
+    let .Some(desired) = input.get("enabled") else { return "" }
+    let .Some(enabled) = desired.as_bool() else { return "" }
+    let .Some(current) = first.get("enabled") else { return "" }
+    let .Some(state) = current.as_bool() else { return "" }
+    if enabled != state {
+        if replies.len() == 1 { return alias_send("POST", "aliases/$id/toggle", "null", -1) }
+        let .Some(saved) = replies.at(1) else { return "" }
+        let .Some(updated) = saved.get("enabled") else { return "" }
+        if (updated.as_bool() ?? !enabled) != enabled { return "" }
+    } else if replies.len() != 1 { return "" }
+    alias_done("{\"id\":$id,\"enabled\":$enabled}")
+}
+
+pub fn aliases_call(op: str, args: std.json.DocNode) -> str {
+    let .Some(input) = args.get("params") else { return "" }
+    let .Some(replies) = args.get("history") else { return "" }
+    if !input.is_object() || !replies.is_array() || replies.len() > 3 { return "" }
+    if op == "alias.delete_alias" || op == "alias.set_alias_enabled" {
+        return alias_change(op, input, replies)
+    }
+    if op == "alias.create_custom_alias" || op == "alias.set_alias_mailboxes" ||
+        op == "alias.set_default_forwarding_mailbox" || op == "alias.verified" {
+        return alias_mailboxes(op, input, replies)
+    }
+    if replies.len() > 1 { return "" }
+    if replies.at(0) is .Some(response) {
+        return match op {
+            "alias.simplelogin_stats" => alias_stats(response),
+            "alias.list_aliases" => alias_list(response, "aliases"),
+            "alias.alias_options" => alias_list(response, "suffixes"),
+            "alias.list_forwarding_mailboxes" => alias_list(response, "mailboxes"),
+            "alias.list_reverse_aliases" => alias_list(response, "contacts"),
+            "alias.create_random_alias" => alias_done(alias_fields(response, "aliases")),
+            "alias.create_reverse_alias" => alias_done(alias_fields(response, "reverse")),
+            "alias.add_forwarding_mailbox" => alias_done(alias_fields(response, "mailboxes")),
+            _ => "",
+        }
+    }
+    let id = alias_int(input, "alias_id")
+    let page = alias_int(input, "page")
+    match op {
+        "alias.simplelogin_stats" => alias_send("GET", "stats", "null", -1),
+        "alias.alias_options" => alias_send("GET", "v5/alias/options", "null", -1),
+        "alias.list_forwarding_mailboxes" => alias_send("GET", "v2/mailboxes", "null", -1),
+        "alias.list_aliases" if page >= 0 => {
+            let .Some(query) = input.get("query") else { return "" }
+            let .Some(text) = query.as_str() else { return "" }
+            if text == "" { alias_send("GET", "v2/aliases", "null", page) }
+            else { alias_send("POST", "v2/aliases", "{\"query\":${query.encode()}}", page) }
+        },
+        "alias.list_reverse_aliases" if page >= 0 && id > 0 =>
+            alias_send("GET", "aliases/$id/contacts", "null", page),
+        "alias.create_random_alias" => {
+            let .Some(note) = input.get("note") else { return "" }
+            if !note.is_str() { return "" }
+            alias_send("POST", "alias/random/new", "{\"note\":${note.encode()}}", -1)
+        },
+        "alias.create_reverse_alias" if id > 0 => {
+            let .Some(contact) = input.get("contact") else { return "" }
+            if !alias_address(contact.as_str() ?? "") { return "" }
+            alias_send("POST", "aliases/$id/contacts", "{\"contact\":${contact.encode()}}", -1)
+        },
+        "alias.add_forwarding_mailbox" => {
+            let .Some(email) = input.get("email") else { return "" }
+            if !alias_address(email.as_str() ?? "") { return "" }
+            alias_send("POST", "mailboxes", "{\"email\":${email.encode()}}", -1)
+        },
+        _ => "",
+    }
+}
+
+test "SimpleLogin requires exact deletion confirmation and refuses a repeat toggle" {
+    let bad = std.json.Doc.parse(r#"{"params":{"alias_id":1,"confirm_email":"first@x"},"history":[{"email":"second@x"}]}"#)?
+    assert aliases_call("alias.delete_alias", bad.root()) == ""
+    let done = std.json.Doc.parse(r#"{"params":{"alias_id":1,"enabled":true},"history":[{"enabled":true}]}"#)?
+    assert aliases_call("alias.set_alias_enabled", done.root()) == r#"{"result":{"id":1,"enabled":true}}"#
+    let invalid = std.json.Doc.parse(r#"{"params":{"alias_id":1,"enabled":true},"history":[{"enabled":false},{"enabled":false}]}"#)?
+    assert aliases_call("alias.set_alias_enabled", invalid.root()) == ""
+}
+
+test "SimpleLogin changes only target unique verified mailbox IDs" {
+    let bad = std.json.Doc.parse(r#"{"params":{"mailbox_ids":[3],"alias_id":1},"history":[{"mailboxes":[{"id":3,"verified":false}]}]}"#)?
+    assert aliases_call("alias.set_alias_mailboxes", bad.root()) == ""
+    let repeated = std.json.Doc.parse(r#"{"params":{"mailbox_ids":[3,3],"alias_id":1},"history":[]}"#)?
+    assert aliases_call("alias.set_alias_mailboxes", repeated.root()) == ""
+}

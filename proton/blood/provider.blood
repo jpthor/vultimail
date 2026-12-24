@@ -1,0 +1,189 @@
+namespace proton
+
+fn provider_string(obj: std.json.DocNode, name: str) -> str {
+    let .Some(field) = obj.get(name) else { return "" }
+    field.as_str() ?? ""
+}
+
+fn provider_bool(obj: std.json.DocNode, name: str) -> bool {
+    let .Some(field) = obj.get(name) else { return false }
+    field.as_bool() ?? false
+}
+
+fn clean_text(value: str, limit: u64) -> str {
+    let result = ""
+    let size = 0u64
+    for c in value.chars() {
+        if size == limit { break }
+        if c >= 32 && c != 127 && !(c >= 8234 && c <= 8238) && !(c >= 8294 && c <= 8297) {
+            std.text.push_scalar(mut result, c)
+            size += 1
+        }
+    }
+    result
+}
+
+fn safe_path(path: str) -> bool {
+    if path.is_empty() || clean_text(path, 512) != path || path.contains("\\") { return false }
+    for p in path.split("/") {
+        if p == "" || p == "." || p == ".." { return false }
+    }
+    true
+}
+
+fn valid_handle(id: str) -> bool {
+    if id.len() == 0 || id.len() > 512 { return false }
+    for b in std.bytes.of_str(id) {
+        if !std.text.is_ascii_alnum(b) && b != '_' && b != '=' && b != '-' { return false }
+    }
+    true
+}
+
+// The owner stores the secret token and snapshot. Only comparison outcomes
+// cross the boundary, never the raw token, account identity or digest.
+@derive(Copy)
+struct Review {
+    pending: bool,
+    fresh: bool,
+    same_token: bool,
+    same_snapshot: bool,
+}
+
+fn approval_allowed(state: Review) -> bool {
+    state.pending && state.fresh && state.same_token && state.same_snapshot
+}
+
+fn provider_call(op: str, args: std.json.DocNode) -> str {
+    if op == "provider.enabled" { return std.json.encode(owner_granted(args)) }
+    if op == "provider.allowed" { return std.json.encode(sender_allowed(args)) }
+    if op == "provider.list" { return std.json.encode(valid_list(args)) }
+    if op == "provider.search" { return std.json.encode(valid_search(args)) }
+    if op == "provider.permissions" {
+        let bits = unsigned_arg(args, "bits", std.u64.MAX)
+        if bits == std.u64.MAX { return "" }
+        return "{\"can_edit\":${(bits & 16) != 0},\"can_read\":${(bits & 32) != 0},\"can_manage\":${(bits & 7) != 0},\"permissions\":$bits}"
+    }
+    if op == "provider.review" {
+        return std.json.encode(approval_allowed(Review {
+            pending: provider_bool(args, "pending"), fresh: provider_bool(args, "fresh"),
+            same_token: provider_bool(args, "same_token"), same_snapshot: provider_bool(args, "same_snapshot"),
+        }))
+    }
+    let .Some(field) = args.get("value") else { return "" }
+    let .Some(value) = field.as_str() else { return "" }
+    if op == "provider.text" {
+        let .Some(limit) = args.get("limit") else { return "" }
+        let .Some(n) = limit.as_u64() else { return "" }
+        return std.json.encode(clean_text(value, n))
+    }
+    if op == "provider.address" && address_allowed(value) { return std.json.encode(value) }
+    if op == "provider.path" && safe_path(value) { return std.json.encode(value) }
+    if op == "provider.handle" && valid_handle(value) { return std.json.encode(value) }
+    ""
+}
+
+test "header cleanup and relative paths" {
+    assert clean_text("a\n☃b", 2) == "a☃"
+    assert safe_path("folder/name") && !safe_path("a/../b") && !safe_path("/absolute")
+    assert valid_handle("A_z=1-") && !valid_handle("a/b")
+}
+
+fn strings(obj: std.json.DocNode, name: str) -> Vec<str> {
+    let .Some(items) = obj.get(name) else { return [] }
+    if !items.is_array() { return [] }
+    let values: Vec<str> = []
+    let it = items.elems()
+    while it.next(items) is .Some(item) {
+        let .Some(s) = item.as_str() else { return [] }
+        values.push(move s)
+    }
+    values
+}
+
+// The independent owner registry supplies the grant and service names. The
+// worker cannot choose these values or supply its own grants.
+fn owner_granted(args: std.json.DocNode) -> bool {
+    let grant = provider_string(args, "grant")
+    let service = provider_string(args, "service")
+    let name = provider_string(args, "name")
+    let grants = strings(args, "grants")
+    let folders = strings(args, "folders")
+    if grant == "" || name == "" || !grants.contains(grant) { return false }
+    if service != "mail" && !strings(args, "services").contains(service) { return false }
+    if grant == "calendar_admin" && !grants.contains("event_edit") { return false }
+    if grant == "tree_write" || grant == "shares" {
+        for need in ["tree", "file_edit", "upload", "download"] {
+            if !grants.contains(need) { return false }
+        }
+    }
+    match name {
+        "preview_filter_matches" | "backfill_filter" => grants.contains("content")
+            && grants.contains("folders") && (name != "backfill_filter" || grants.contains("organize")),
+        "reply_all" => grants.contains("content"),
+        "schedule_email" => grants.contains("send"),
+        "merge_contact_batch" | "list_contact_snapshots" | "undo_contact_batch" => grants.contains("contact_details"),
+        "create_contacts" => grants.contains("contact_create") && grants.contains("contact_details"),
+        "copy_file" => grants.contains("download"),
+        "save_attachment" => grants.contains("attachments"),
+        "read_mail_thread" => folders.contains("Sent"),
+        "empty_trash" | "delete_email" => folders.contains("Trash"),
+        "empty_spam" | "move_to_spam" => folders.contains("Spam"),
+        "archive_email" => folders.contains("Archive"),
+        _ => true,
+    }
+}
+
+fn address_allowed(value: str) -> bool {
+    let domain = false
+    let n = 0u64
+    for b in std.bytes.of_str(value) {
+        if b == '@' {
+            if domain || n == 0 || n > 64 { return false }
+            domain = true
+            n = 0
+        } else {
+            if !std.text.is_ascii_alnum(b) && b != '-' && b != '.' &&
+                (domain || (b != '_' && b != '%' && b != '+' && b != 39)) { return false }
+            n += 1
+        }
+    }
+    domain && n > 0 && n <= 189
+}
+
+fn sender_allowed(args: std.json.DocNode) -> bool {
+    let sender = provider_string(args, "sender")
+    let pieces = sender.split("@")
+    if pieces.len() != 2 || pieces[0] == "" || pieces[1] == "" { return false }
+    for c in sender.chars() {
+        if std.text.is_whitespace(c) || (c >= 28 && c <= 31) || c == 60 || c == 62 || c == 44 || c == 59 { return false }
+    }
+    let blocked = strings(args, "blocked")
+    !blocked.contains(sender) && !blocked.contains("@${pieces[1]}")
+}
+
+fn unsigned_arg(obj: std.json.DocNode, key: str, fallback: u64) -> u64 {
+    let .Some(field) = obj.get(key) else { return fallback }
+    field.as_u64() ?? fallback
+}
+
+fn valid_list(args: std.json.DocNode) -> bool {
+    let limit = unsigned_arg(args, "limit", 0)
+    let offset = unsigned_arg(args, "offset", 100001)
+    let .Some(q) = args.get("query") else { return false }
+    let .Some(query) = q.as_str() else { return false }
+    limit >= 1 && limit <= 50 && offset <= 100000 && std.text.char_count(query) <= 160
+}
+
+fn valid_search(args: std.json.DocNode) -> bool {
+    let page = unsigned_arg(args, "page", 1001)
+    let offset = unsigned_arg(args, "offset", 100)
+    let unread = provider_bool(args, "unread")
+    let full = provider_bool(args, "full_text")
+    let content = provider_bool(args, "content")
+    let after = provider_bool(args, "after")
+    let query = provider_bool(args, "has_query")
+    if page > 1000 || offset >= 100 { return false }
+    if full && (!content || !query || unread) { return false }
+    if (page != 0 || offset != 0 || after) && !content { return false }
+    !after || (!query && page == 0 && !unread && offset == 0)
+}

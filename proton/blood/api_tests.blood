@@ -1,0 +1,65 @@
+namespace proton
+
+// Two consecutive responses exercise retry exhaustion. Inventory GETs let
+// the caller handle throttling. Uncertain mutations must never be repeated.
+@derive(Copy, Eq, Hash)
+struct Attempt {
+    read: bool,
+    inventory: bool,
+    used: bool = false,
+    bad: bool = false,
+}
+@derive(Copy)
+enum Reply { Expired, Throttled, LongDelay, Unknown }
+struct RetryModel {}
+
+impl verify.Model<Attempt, Reply> for RetryModel {
+    fn init(_m: Self, mut out: Vec<Attempt>) {
+        out.push(Attempt { read: false, inventory: false })
+        out.push(Attempt { read: true, inventory: false })
+        out.push(Attempt { read: true, inventory: true })
+    }
+    fn actions(_m: Self, _s: Attempt, mut out: Vec<Reply>) {
+        out.push(.Expired)
+        out.push(.Throttled)
+        out.push(.LongDelay)
+        out.push(.Unknown)
+    }
+    fn step(_m: Self, s: Attempt, a: Reply) -> Option<Attempt> {
+        let req = ApiRequest {
+            read: s.read, inventory: s.inventory, retriable: !s.used,
+            authenticated: true, can_refresh: true, batch: false,
+        }
+        let status = match a { .Expired => 401u64, .Unknown => 503u64, _ => 429u64 }
+        let result = response_action(req, status, 0, if a is .LongDelay { 31 } else { 30 })
+        let replay = result == "refresh" || result == "backoff"
+        let ok = s.read && !s.used && (a is .Expired || (a is .Throttled && !s.inventory))
+        let n = s
+        n.bad = replay != ok
+        n.used = s.used || replay
+        .Some(n)
+    }
+    fn check(_m: Self, s: Attempt, mut broken: Vec<verify.FailureId>) {
+        if s.bad {
+            broken.push(verify.FailureId.invariant("retry", .Custom("unexpected replay decision")))
+        }
+    }
+}
+
+test "API replay budget never retries writes or retries twice" {
+    let spec = verify.spec<RetryModel, Attempt, Reply>(RetryModel {})
+    let graph = spec.explore(verify.ExploreOptions {})
+    assert graph.is_exhausted()
+    assert graph.states_len() == 5 && graph.generated_edges() == 20
+}
+
+test "response classification fails closed on redirects and partial success" {
+    let req = ApiRequest {
+        read: true, inventory: false, retriable: false, authenticated: false,
+        can_refresh: false, batch: false,
+    }
+    assert response_action(req, 302, 1000, 0) == "error"
+    assert response_action(req, 200, 1001, 0) == "error"
+    assert response_action(req, 200, 10013, 0) == "revoked"
+    assert response_action(req, 200, 1000, 0) == "ok"
+}

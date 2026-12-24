@@ -1,0 +1,49 @@
+namespace proton
+
+// The transport supplies public response metadata and retains credentials.
+// Only a read with a remaining retry can ever cause a replay.
+@derive(Copy)
+struct ApiRequest {
+    read: bool,
+    retriable: bool,
+    inventory: bool,
+    authenticated: bool,
+    can_refresh: bool,
+    batch: bool,
+}
+
+fn response_action(r: ApiRequest, status: u64, code: u64, delay: u64) -> str {
+    if status == 429 {
+        if r.read && r.retriable && !r.inventory && delay <= 30 { return "backoff" }
+        return "rate_limit"
+    }
+    if code == 9001 { return "verification" }
+    if code == 12087 { return "verification_rejected" }
+    if code == 8002 { return "auth_error" }
+    if status == 401 && r.authenticated {
+        if r.read && r.retriable && r.can_refresh { return "refresh" }
+        return "expired"
+    }
+    if code == 10013 { return "revoked" }
+    if status < 200 || status >= 300 { return "error" }
+    if code == 1000 || (r.batch && code == 1001) { return "ok" }
+    "error"
+}
+
+fn api_response(args: std.json.DocNode) -> str {
+    let path = provider_string(args, "path")
+    let method = provider_string(args, "method")
+    if !path.starts_with("/") || method.is_empty() { return "" }
+    let request = ApiRequest {
+        read: method == "GET",
+        retriable: provider_bool(args, "retry"),
+        inventory: path.starts_with("/contacts/v4/contacts") && !path.ends_with("/emails"),
+        authenticated: provider_bool(args, "authenticated"),
+        can_refresh: provider_bool(args, "can_refresh"),
+        batch: provider_bool(args, "accept_multiple"),
+    }
+    let status = unsigned_arg(args, "status", 0)
+    if status < 100 || status > 599 { return "" }
+    let code = unsigned_arg(args, "code", 0)
+    std.json.encode(response_action(request, status, code, unsigned_arg(args, "delay", 31)))
+}

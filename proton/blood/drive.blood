@@ -1,0 +1,71 @@
+namespace proton
+
+// Only public authority fields and block numbers cross the SDK boundary.
+// Encrypted blocks, URLs containing query parameters and tokens stay with I/O.
+fn storage_host(host: str) -> bool {
+    if host.len() > 253 { return false }
+    let lower = std.text.ascii_lower_str(host)
+    if !(lower.ends_with(".proton.me") || lower.ends_with(".protonmail.ch") ||
+         lower.ends_with(".protonusercontent.com")) { return false }
+    for label in lower.split(".") {
+        if label.is_empty() || label.len() > 63 || label.starts_with("-") || label.ends_with("-") { return false }
+        for c in std.bytes.of_str(label) {
+            if c != '-' && !std.text.is_ascii_alnum(c) { return false }
+        }
+    }
+    true
+}
+
+// Return the permutation in fetch order. Validate the whole page before
+// fetching any block. Reject repeats, gaps, oversized pages and wraparound.
+fn block_order(start: u64, indices: Vec<u64>) -> str {
+    if start == 0 || start > std.u64.MAX - 50 || indices.len() > 50 { return "" }
+    let positions: Vec<u64> = []
+    for _ in 0..indices.len() { positions.push(50) }
+    for i in 0..indices.len() {
+        let id = indices[i]
+        if id < start || id - start >= indices.len() || positions[id - start] != 50 { return "" }
+        positions[id - start] = i
+    }
+    std.json.encode(positions)
+}
+
+fn drive_call(op: str, args: std.json.DocNode) -> str {
+    if op == "drive.storage" {
+        return std.json.encode(provider_string(args, "scheme") == "https"
+            && unsigned_arg(args, "port", 0) == 443 && provider_bool(args, "anonymous")
+            && storage_host(provider_string(args, "hostname")))
+    }
+    if op == "drive.order" {
+        let .Some(field) = args.get("indices") else { return "" }
+        if !field.is_array() || field.len() > 50 { return "" }
+        let indices = std.json.decode<Vec<u64>>(field.encode()) ?? { return "" }
+        return block_order(unsigned_arg(args, "start", 0), indices)
+    }
+    ""
+}
+
+test "Drive storage only targets approved DNS suffixes" {
+    for host in ["a.proton.me", "S1.PROTONMAIL.CH", "a.b.protonusercontent.com"] { assert storage_host(host) }
+    for host in ["proton.me", "s.proton.me.example.invalid", "bad-.proton.me", ".proton.me",
+                 "a..b.proton.me", "a@b.proton.me", "a\\b.proton.me", "a/b.proton.me"] { assert !storage_host(host) }
+    assert block_order(1, [3, 1, 2]) == "[1,2,0]"
+    assert block_order(std.u64.MAX, [1]) == ""
+}
+
+@tag("generated")
+test "Drive pages cannot omit or repeat blocks" (seed: u64, mut tape: std.Tape) {
+    let start = 1 + tape.pick(100000)
+    let n = 2 + tape.pick(49)
+    let shift = tape.pick(n)
+    let numbers: Vec<u64> = []
+    for i in 0..n { numbers.push(start + (i + shift) % n) }
+    let order = std.json.decode<Vec<u64>>(block_order(start, numbers))?
+    assert order.len() == n
+    for i in 0..n { assert numbers[order[i]] == start + i }
+    let index = tape.pick(n)
+    numbers[index] = numbers[(index + 1) % n]
+    assert block_order(start, numbers) == ""
+    numbers[index] = start + n
+    assert block_order(start, numbers) == ""
+}

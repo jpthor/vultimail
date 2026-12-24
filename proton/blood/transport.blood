@@ -1,0 +1,92 @@
+namespace proton
+
+// Match whole path segments. Only :id accepts a variable segment, always
+// subject to the same ASCII and length constraints as the provider handles.
+priv fn transport_route(parts: Vec<str>, pattern: str) -> bool {
+    let expected = pattern.split("/")
+    if parts.len() != expected.len() { return false }
+    for i in 0u64..parts.len() {
+        if expected[i] == ":id" {
+            if !valid_handle(parts[i]) { return false }
+        } else if parts[i] != expected[i] { return false }
+    }
+    true
+}
+
+// The Python session verifies the fixed HTTPS origin before calling us.
+// Only a route and coarse request flags are required, never the body.
+priv fn transport_allowed(args: std.json.DocNode) -> bool {
+    let method = provider_string(args, "method")
+    let .Some(route) = args.get("route") else { return false }
+    let .Some(path) = route.as_str() else { return false }
+    let grants = strings(args, "grants")
+    if path.starts_with("mail/v4/filters") && !grants.contains("filters") { return false }
+    if path == "mail/v4/messages/delete" {
+        if method != "PUT" || !provider_bool(args, "has_ids") { return false }
+        return match provider_string(args, "label") {
+            "3" => grants.contains("empty_trash"),
+            "4" => grants.contains("empty_spam"),
+            _ => false,
+        }
+    }
+    if method == "GET" { return true }
+    if method == "POST" && path == "auth/v4/refresh" { return true }
+    // Three handles and the fixed segments of the longest route fit in 2 KiB.
+    if path.len() > 2048 { return false }
+    let parts = path.split("/")
+    if parts.len() > 7 { return false }
+    let admin = grants.contains("calendar_admin") && grants.contains("event_edit")
+    let labels = grants.contains("groups") || grants.contains("folders")
+    if grants.contains("filters") && path.starts_with("mail/v4/filters") {
+        if method == "POST" { return path == "mail/v4/filters" }
+        if method == "PUT" {
+            if path == "mail/v4/filters/check" || path == "mail/v4/filters/order" { return true }
+            if transport_route(parts, "mail/v4/filters/:id/enable") || transport_route(parts, "mail/v4/filters/:id/disable") { return true }
+        }
+        return (method == "DELETE" || method == "PUT")
+            && transport_route(parts, "mail/v4/filters/:id")
+            && parts[3] != "check" && parts[3] != "order" && parts[3] != "apply"
+    }
+    if method == "POST" {
+        if transport_route(parts, "mail/v4/messages/:id") {
+            let .Some(flag) = args.get("scheduled") else { return false }
+            let .Some(scheduled) = flag.as_bool() else { return false }
+            return grants.contains("send") && (!scheduled || grants.contains("schedule"))
+        }
+        return match path {
+            "mail/v4/messages" | "mail/v4/attachments" => grants.contains("draft") || grants.contains("send"),
+            "contacts/v4/contacts" => grants.contains("contact_create"),
+            "core/v4/labels" => labels,
+            "drive/blocks" => grants.contains("upload"),
+            _ => (admin && grants.contains("send") && transport_route(parts, "calendar/v1/:id/members"))
+                || (grants.contains("tree_write") && transport_route(parts, "drive/shares/:id/folders/:id/delete_multiple"))
+                || (grants.contains("file_edit") && transport_route(parts, "drive/shares/:id/folders/:id/trash_multiple"))
+                || (grants.contains("upload") && (transport_route(parts, "drive/shares/:id/files")
+                    || transport_route(parts, "drive/shares/:id/folders"))),
+        }
+    }
+    if admin && (method == "PUT" || method == "DELETE")
+        && (transport_route(parts, "calendar/v1/:id/members/:id")
+            || transport_route(parts, "calendar/v1/:id/invitations/:id")) { return true }
+    if method != "PUT" { return false }
+    match path {
+        "mail/v4/messages/read" | "mail/v4/messages/unread" | "mail/v4/messages/label" | "mail/v4/messages/unlabel" => grants.contains("organize"),
+        "contacts/v4/contacts/emails/label" | "contacts/v4/contacts/emails/unlabel" => grants.contains("groups"),
+        "calendar/v1/user-settings" => admin,
+        _ => (admin && (transport_route(parts, "calendar/v1/:id/members/:id/permission")
+                || transport_route(parts, "calendar/v1/:id/invitations/:id/accept")
+                || transport_route(parts, "calendar/v1/:id/invitations/:id/reject")))
+            || (grants.contains("rsvp") && transport_route(parts, "calendar/v1/:id/events/:id/attendees/:id"))
+            || ((grants.contains("event_create") || grants.contains("event_edit")) && transport_route(parts, "calendar/v1/:id/events/sync"))
+            || (labels && transport_route(parts, "core/v4/labels/:id"))
+            || (grants.contains("contact_edit") && transport_route(parts, "contacts/v4/contacts/:id"))
+            || (grants.contains("tree_write") && transport_route(parts, "drive/shares/:id/links/:id/move"))
+            || (grants.contains("file_edit") && transport_route(parts, "drive/shares/:id/links/:id/rename"))
+            || (grants.contains("upload") && transport_route(parts, "drive/shares/:id/files/:id/revisions/:id")),
+    }
+}
+
+fn transport_call(op: str, args: std.json.DocNode) -> str {
+    if op != "transport.allowed" { return "" }
+    std.json.encode(transport_allowed(args))
+}

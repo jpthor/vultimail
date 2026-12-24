@@ -1,0 +1,115 @@
+namespace proton
+
+// Model the serialized two-folder cleanup store with the actual consumption
+// function. Rebuild from bits to keep the graph finite and easy to inspect.
+@derive(Copy, Eq, Hash)
+struct CleanupSlots {
+    trash: bool = false,
+    spam: bool = false,
+    invalid: bool = false,
+}
+@derive(Copy)
+enum CleanupAction { PreviewTrash, PreviewSpam, ConfirmTrash, ConfirmSpam, Expired, WrongFolder, Changed }
+struct CleanupModel {}
+
+impl verify.Model<CleanupSlots, CleanupAction> for CleanupModel {
+    fn init(_m: Self, mut out: Vec<CleanupSlots>) { out.push(CleanupSlots {}) }
+    fn actions(_m: Self, _s: CleanupSlots, mut out: Vec<CleanupAction>) {
+        out.push(.PreviewTrash)
+        out.push(.PreviewSpam)
+        out.push(.ConfirmTrash)
+        out.push(.ConfirmSpam)
+        out.push(.Expired)
+        out.push(.WrongFolder)
+        out.push(.Changed)
+    }
+    fn step(_m: Self, s: CleanupSlots, a: CleanupAction) -> Option<CleanupSlots> {
+        let next = s
+        if a is .PreviewTrash { next.trash = true; return .Some(next) }
+        if a is .PreviewSpam { next.spam = true; return .Some(next) }
+        let slots = Map.new<str, OwnerPreview>()
+        if s.trash { slots.insert("Trash", OwnerPreview { token: "t", ids: ["A"], expires: 10 }) }
+        if s.spam { slots.insert("Spam", OwnerPreview { token: "s", ids: ["B"], expires: 10 }) }
+        let spam = a is .ConfirmSpam
+        let folder = if spam { "Spam" } else { "Trash" }
+        let ids: Vec<str> = []
+        ids.push(if spam { "B" } else if a is .Changed { "C" } else { "A" })
+        let token = if spam || a is .WrongFolder { "s" } else { "t" }
+        let now = if a is .Expired { 10u64 } else { 9u64 }
+        let allowed = consume_preview(mut slots, folder, ids, token, now)
+        let expected = (spam && s.spam) || (a is .ConfirmTrash && s.trash)
+        next.trash = spam && s.trash
+        next.spam = !spam && s.spam
+        next.invalid = allowed != expected || slots.contains("Spam") != next.spam || slots.contains("Trash") != next.trash
+        .Some(next)
+    }
+    fn check(_m: Self, s: CleanupSlots, mut broken: Vec<verify.FailureId>) {
+        if s.invalid { broken.push(verify.FailureId.invariant("cleanup", .Custom("wrong approval or slot consumption"))) }
+    }
+}
+
+test "owner cleanup confirmation isolation and replay" {
+    let spec = verify.spec<CleanupModel, CleanupSlots, CleanupAction>(CleanupModel {})
+    let graph = spec.explore(verify.ExploreOptions {})
+    assert graph.is_exhausted()
+    assert graph.states_len() == 4
+    assert graph.generated_edges() == 28
+}
+
+// Exhaustive pin, scope, handle namespace and action combinations for the
+// real bound-calendar dispatcher. No socket or credential source is involved.
+@derive(Copy, Eq, Hash)
+struct DavRead {
+    full: bool = false,
+    pinned: bool = false,
+    event: bool = false,
+    supported: bool = false,
+}
+@derive(Copy)
+enum DavChange { Scope, Pin, Handle, Action }
+struct DavReadModel {}
+
+impl verify.Model<DavRead, DavChange> for DavReadModel {
+    fn init(_m: Self, mut out: Vec<DavRead>) { out.push(DavRead {}) }
+    fn actions(_m: Self, _s: DavRead, mut out: Vec<DavChange>) {
+        out.push(.Scope)
+        out.push(.Pin)
+        out.push(.Handle)
+        out.push(.Action)
+    }
+    fn step(_m: Self, s: DavRead, change: DavChange) -> Option<DavRead> {
+        let n = s
+        match change {
+            .Scope => { n.full = !s.full }
+            .Pin => { n.pinned = !s.pinned }
+            .Handle => { n.event = !s.event }
+            .Action => { n.supported = !s.supported }
+        }
+        .Some(n)
+    }
+    fn check(_m: Self, s: DavRead, mut broken: Vec<verify.FailureId>) {
+        let owner = OwnerState { token: "", full: s.full, event: "event", contact: "card" }
+        let action = if s.supported { "read_event" } else { "read_contact" }
+        let path = if s.event { "event" } else { "card" }
+        let pin = if s.pinned { fixture_digest(r#"["calendar","fixture-owner","fixture-calendar"]"#) }
+            else { fixture_digest(r#"["account","fixture-owner"]"#) }
+        let request = "{\"action\":\"$action\",\"fields\":{\"path\":\"$path\"},\"identity\":\"$pin\"}"
+        let args = std.json.Doc.parse(request) ?? std.json.Doc.new()
+        if args.is_empty() {
+            broken.push(verify.FailureId.invariant("dav", .Custom("invalid fixture")))
+            return
+        }
+        let reply = owner_dav(owner, "bound_calendar", args.root())
+        let expected = s.full && s.supported && s.pinned && s.event
+        if (reply != "null") != expected || reply.contains("BEGIN:VCALENDAR") != expected {
+            broken.push(verify.FailureId.invariant("dav", .Custom("incorrect bound calendar decision")))
+        }
+    }
+}
+
+test "owner bound calendar requires all four conditions" {
+    let graph = verify.spec<DavReadModel, DavRead, DavChange>(DavReadModel {}).explore(verify.ExploreOptions {})
+    assert graph.is_exhausted()
+    assert graph.states_len() == 16
+    assert graph.generated_edges() == 64
+}

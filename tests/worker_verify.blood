@@ -1,0 +1,64 @@
+namespace vultimail
+
+// Reload a complete synthetic enrollment after each grant or revocation.
+// Exercise production scope parsing, operation derivation and tool discovery.
+@derive(Copy, Eq, Hash)
+struct Enrollment {
+    send: bool = false,
+    schedule: bool = false,
+    organize: bool = false,
+    trash: bool = false,
+    sender: bool = false,
+}
+@derive(Copy)
+enum Toggle { Send, Schedule, Organize, Trash, Sender }
+struct Discovery {}
+
+impl verify.Model<Enrollment, Toggle> for Discovery {
+    fn init(_m: Self, mut out: Vec<Enrollment>) { out.push(Enrollment {}) }
+    fn actions(_m: Self, _s: Enrollment, mut out: Vec<Toggle>) {
+        out.push(.Send)
+        out.push(.Schedule)
+        out.push(.Organize)
+        out.push(.Trash)
+        out.push(.Sender)
+    }
+    fn step(_m: Self, s: Enrollment, a: Toggle) -> Option<Enrollment> {
+        let n = s
+        match a {
+            .Send => { n.send = !s.send }
+            .Schedule => { n.schedule = !s.schedule }
+            .Organize => { n.organize = !s.organize }
+            .Trash => { n.trash = !s.trash }
+            .Sender => { n.sender = !s.sender }
+        }
+        .Some(n)
+    }
+    fn check(_m: Self, s: Enrollment, mut broken: Vec<verify.FailureId>) {
+        let grants: Vec<str> = []
+        let folders: Vec<str> = ["INBOX"]
+        let senders: Vec<str> = []
+        if s.send { grants.push("send") }
+        if s.schedule { grants.push("schedule") }
+        if s.organize { grants.push("organize") }
+        if s.trash { folders.push("Trash") }
+        if s.sender { senders.push("fixture@example.invalid") }
+        let token = std.text.repeat("a", 64)
+        let raw = "{\"backend\":\"protonlite\",\"protonlite\":{\"uid\":1,\"token\":\"$token\",\"services\":[],\"grants\":${std.json.encode(grants)},\"folders\":${std.json.encode(folders)},\"senders\":${std.json.encode(senders)}}}"
+        let scope = parse_scope(raw)
+        let valid = !s.send || s.sender
+        if scope.ok != valid || visible(scope, "send_email") != (valid && s.send)
+            || visible(scope, "schedule_email") != (valid && s.send && s.schedule)
+            || visible(scope, "delete_email") != (valid && s.organize && s.trash) {
+            broken.push(verify.FailureId.invariant("discovery", .Custom("scope disagrees with grants")))
+        }
+    }
+}
+
+test "worker discovery respects grant and folder changes" {
+    let spec = verify.spec<Discovery, Enrollment, Toggle>(Discovery {})
+    let graph = spec.explore(verify.ExploreOptions {})
+    assert graph.is_exhausted()
+    assert graph.states_len() == 32
+    assert graph.generated_edges() == 160
+}

@@ -1,0 +1,169 @@
+namespace proton
+
+// Card text here has already been authenticated, decrypted and snapshot-checked.
+// Only top-level properties take part in the merge. Unknown lines remain intact.
+priv struct MergeField { key: str, group: str, value: str, line: str }
+priv struct MergeCard {
+    lines: Vec<str> = [],
+    fields: Vec<MergeField> = [],
+    extra: Vec<str> = [],
+    end: u64 = 0,
+}
+
+priv fn wf_card(text: str) -> Option<MergeCard> {
+    if text.contains(std.text.from_scalar(0)) || text.len() > 1048576 { return .None }
+    let card = MergeCard {}
+    let stack: Vec<str> = []
+    let found = false
+    let unfolded = text.replace("\r\n", "\n").replace("\n ", "").replace("\n\t", "")
+    for line in unfolded.replace("\r", "\n").split("\n") {
+        if line == "" { continue }
+        let quoted = false
+        let colon = line.len()
+        for i in 0..line.len() {
+            let c = line.byte(i)
+            if c == 34 { quoted = !quoted }
+            if c == ':' && !quoted { colon = i; break }
+        }
+        if colon == line.len() || colon == 0 { return .None }
+        let names = line[0..colon].clone().split(";")[0].split(".")
+        let key = std.text.upper(names[names.len() - 1])
+        let value = line[colon + 1..line.len()].clone()
+        if key == "BEGIN" {
+            let component = std.text.upper(value)
+            if component == "VCARD" {
+                if found || !stack.is_empty() { return .None }
+                found = true
+            }
+            if stack.len() >= 64 { return .None }
+            stack.push(move component)
+        } else if key == "END" {
+            let component = stack.pop() ?? { return .None }
+            if component != std.text.upper(value) { return .None }
+            if component == "VCARD" { card.end = card.lines.len() }
+        } else if stack.len() == 1 && stack[0] == "VCARD" {
+            let group = if names.len() > 1 { names[0].clone() } else { "" }
+            card.fields.push(MergeField { key: move key, value: move value, line: line.clone(), group: move group })
+        }
+        card.lines.push(line.clone())
+    }
+    if !found || !stack.is_empty() || card.end == 0 { return .None }
+    .Some(move card)
+}
+
+priv fn wf_values(card: MergeCard, key: str) -> Vec<str> {
+    let values: Vec<str> = []
+    for field in card.fields {
+        if field.key == key { values.push(field.value.clone()) }
+    }
+    values
+}
+
+priv fn wf_details(text: str, uid: str) -> Option<MergeCard> {
+    if text == "" { return wf_card("BEGIN:VCARD\r\nVERSION:4.0\r\nUID:$uid\r\nEND:VCARD") }
+    wf_card(text)
+}
+
+priv fn wf_render(card: MergeCard) -> str {
+    let out = ""
+    for i in 0..card.lines.len() {
+        if i == card.end {
+            for line in card.extra { out.push(sdk_fold(line)); out.push("\r\n") }
+        }
+        out.push(sdk_fold(card.lines[i]))
+        out.push("\r\n")
+    }
+    out
+}
+
+priv fn wf_mergeable(key: str) -> bool {
+    key == "EMAIL" || key == "TEL" || key == "ADR" || key == "URL"
+}
+
+priv fn wf_append_fields(mut dest: MergeCard, src: MergeCard, signed: bool) -> bool {
+    let version = wf_values(dest, "VERSION")
+    if version.len() != 1 || version != wf_values(src, "VERSION") { return false }
+    if wf_in_group(dest) || wf_in_group(src) { return false }
+    let groups = Map.new<str, str>()
+    let occupied = Set.new<str>()
+    let seen = Set.new<str>()
+    let labels = Map.new<str, str>()
+    for line in dest.lines {
+        let _ = occupied.insert(std.text.ascii_lower_str(line.split(".")[0]))
+    }
+    for field in dest.fields {
+        if wf_mergeable(field.key) {
+            let _ = seen.insert("${field.key}:${filter_fold(field.value)}")
+        }
+    }
+    for field in src.fields {
+        if field.key == "X-ABLABEL" && field.group != "" {
+            let suffix = field.line[field.group.len()..field.line.len()].clone()
+            let prev = labels.lookup(field.group) ?? ""
+            labels.insert(field.group.clone(), "$prev$suffix\n")
+        }
+    }
+    for field in src.fields {
+        if !wf_mergeable(field.key) { continue }
+        if signed && field.key != "EMAIL" { return false }
+        if !seen.insert("${field.key}:${filter_fold(field.value)}") { continue }
+        if field.group == "" { dest.extra.push(field.line.clone()); continue }
+        if !groups.contains(field.group) {
+            let n = groups.len() + 1
+            while occupied.contains("item$n") { n += 1 }
+            let _ = occupied.insert("item$n")
+            groups.insert(field.group.clone(), "item$n")
+            let suffixes = labels.lookup(field.group) ?? ""
+            for suffix in suffixes.split("\n") {
+                if suffix != "" { dest.extra.push("item$n$suffix") }
+            }
+        }
+        let group = groups.lookup(field.group) ?? { return false }
+        let suffix = field.line[field.group.len()..field.line.len()].clone()
+        dest.extra.push("$group$suffix")
+    }
+    true
+}
+
+priv fn wf_in_group(card: MergeCard) -> bool {
+    for field in card.fields {
+        if field.key == "KIND" && filter_fold(field.value) == "group" { return true }
+    }
+    false
+}
+
+// Callers request a review first. Only the target's data is ever rendered.
+// The owner retains snapshot verification, review tokens and signatures.
+@derive(std.Json)
+priv struct MergeInput {
+    target_public: str,
+    target_private: str,
+    source_public: str,
+    source_private: str,
+    preview: bool,
+}
+
+fn wf_merge(args: std.json.DocNode) -> str {
+    let req = std.json.decode<MergeInput>(args.encode()) ?? { return "" }
+    let .Some(target) = wf_card(req.target_public) else { return "" }
+    let .Some(source) = wf_card(req.source_public) else { return "" }
+    let a = wf_values(target, "UID")
+    let b = wf_values(source, "UID")
+    if a.len() != 1 || b.len() != 1 || a[0] == "" || b[0] == "" || a == b { return "" }
+    let .Some(target_details) = wf_details(req.target_private, a[0]) else { return "" }
+    let .Some(source_details) = wf_details(req.source_private, b[0]) else { return "" }
+    if !wf_append_fields(mut target, source, true) || !wf_append_fields(mut target_details, source_details, false) { return "" }
+    let added = target.extra.clone()
+    for field in target_details.extra { added.push(field.clone()) }
+    let names = std.json.encode(wf_values(target, "FN"))
+    let other = std.json.encode(wf_values(source, "FN"))
+    let result = "{\"added\":${std.json.encode(added)},\"target_name\":$names,\"source_name\":$other"
+    if !req.preview && !added.is_empty() {
+        let details = if !target_details.extra.is_empty() || target_details.fields.len() > 2 {
+            std.json.encode(wf_render(target_details))
+        } else { "null" }
+        result.push(",\"public\":${std.json.encode(wf_render(target))},\"private\":$details")
+    }
+    result.push("}")
+    result
+}

@@ -1,0 +1,93 @@
+namespace proton
+
+// Exhaustive abstraction for a single (owner,operation) preview slot.
+// An attempt consumes the slot even if rejected. Freshness, request equality
+// and token equality are separate inputs, computed outside the native library.
+@derive(Copy, Eq, Hash)
+struct Slot {
+    pending: bool = false,
+    expired: bool = false,
+    changed: bool = false,
+    violation: bool = false,
+}
+@derive(Copy)
+enum Event { Preview, Expire, Change, Confirm, WrongToken }
+struct ApprovalModel { omit_freshness: bool = false }
+
+impl verify.Model<Slot, Event> for ApprovalModel {
+    fn init(_m: Self, mut out: Vec<Slot>) { out.push(Slot {}) }
+    fn actions(_m: Self, _s: Slot, mut out: Vec<Event>) {
+        out.push(.Preview)
+        out.push(.Expire)
+        out.push(.Change)
+        out.push(.Confirm)
+        out.push(.WrongToken)
+    }
+    fn step(m: Self, s: Slot, a: Event) -> Option<Slot> {
+        let next = s
+        if a is .Preview { return .Some(Slot { pending: true }) }
+        if a is .Expire { next.expired = true; return .Some(next) }
+        if a is .Change { next.changed = true; return .Some(next) }
+        let valid = a is .Confirm
+        let authorized = approval_allowed(Review {
+            pending: s.pending, fresh: m.omit_freshness || !s.expired,
+            same_token: valid, same_snapshot: !s.changed,
+        })
+        let expected = valid && s.pending && !s.expired && !s.changed
+        .Some(Slot { violation: authorized != expected })
+    }
+    fn check(_m: Self, s: Slot, mut broken: Vec<verify.FailureId>) {
+        if s.violation {
+            broken.push(verify.FailureId.invariant("confirm", .Custom("wrong approval decision")))
+        }
+    }
+}
+
+test "all preview, expiry, mutation and replay sequences respect authorization" {
+    let spec = verify.spec<ApprovalModel, Slot, Event>(ApprovalModel {})
+    let graph = spec.explore(verify.ExploreOptions {})
+    assert graph.is_exhausted()
+    assert graph.states_len() == 8
+    assert graph.generated_edges() == 40
+}
+
+test "negative control catches an approval gate that ignores expiry" {
+    let mutant = verify.spec<ApprovalModel, Slot, Event>(ApprovalModel { omit_freshness: true })
+    let result = mutant.try_explore(verify.ExploreOptions {})
+    assert result.verdict is .Violated { .. }
+}
+
+@tag("generated")
+test "header sanitation preserves limits and is idempotent" (seed: u64, mut random: std.Tape) {
+    let parts: Vec<str> = ["a", "\n", "\r", "☃", "🕊", "ע", "\t", " ", "é", std.text.from_scalar(8238), std.text.from_scalar(8295)]
+    let s = ""
+    for _ in 0..random.pick(128) { s.push(parts[random.pick(parts.len())]) }
+    let limit = random.pick(100)
+    let cleaned = clean_text(s, limit)
+    assert std.text.char_count(cleaned) <= limit
+    assert clean_text(cleaned, limit) == cleaned
+    assert !cleaned.contains("\n") && !cleaned.contains("\r")
+}
+
+@tag("generated")
+test "Drive paths cannot contain a traversal component" (seed: u64, mut random: std.Tape) {
+    let bad: Vec<str> = ["", "..", ".", "a\\b", "\n", std.text.from_scalar(8238), std.text.from_scalar(8295)]
+    let n = random.pick(515)
+    let path = std.text.repeat("x", n)
+    assert safe_path(path) == (n > 0 && n <= 512)
+    let part = bad[random.pick(bad.len())]
+    assert !safe_path("$path/$part/end")
+}
+
+test "sending and scheduling require independent grants" {
+    for mask in 0u64..8 {
+        let grants: Vec<str> = ["draft"]
+        if mask & 1 != 0 { grants.push("send") }
+        if mask & 2 != 0 { grants.push("schedule") }
+        let delayed = mask & 4 != 0
+        let data = "{\"method\":\"POST\",\"route\":\"mail/v4/messages/fixture\",\"scheduled\":$delayed,\"grants\":${std.json.encode(grants)}}"
+        let doc = std.json.Doc.parse(data)?
+        let expected = mask == 1 || mask == 3 || mask == 7
+        assert transport_call("transport.allowed", doc.root()) == std.json.encode(expected)
+    }
+}

@@ -1,0 +1,80 @@
+namespace proton
+
+@derive(Copy, Eq, Hash)
+struct BatchCheck { state: BatchState, violation: bool = false }
+@derive(Copy)
+struct BatchModel {}
+
+impl verify.Model<BatchCheck, u64> for BatchModel {
+    fn init(_m: Self, mut out: Vec<BatchCheck>) {
+        for undo in [false, true] {
+            out.push(BatchCheck { state: BatchState { count: 2, completed: 0, pending: false, stopped: false, undo } })
+        }
+    }
+    fn actions(_m: Self, _s: BatchCheck, mut out: Vec<u64>) {
+        for bits in 0..64 { out.push(bits) }
+    }
+    fn step(_m: Self, s: BatchCheck, bits: u64) -> Option<BatchCheck> {
+        let req = BatchRequest {
+            state: s.state, approved: bits & 1 != 0, snapshot_verified: bits & 2 != 0,
+            target_fresh: bits & 4 != 0, source_fresh: bits & 8 != 0,
+            readback_matches: bits & 16 != 0, failed: bits & 32 != 0,
+        }
+        let n = s.state
+        let action = wf_step(mut n, req)
+        let done = s.state.stopped || s.state.completed == s.state.count
+        let should_write = !done && !s.state.pending && !req.failed && req.approved && req.snapshot_verified
+            && req.target_fresh && (req.source_fresh || s.state.undo)
+        let should_stop = !done && (req.failed || (s.state.pending && !req.readback_matches))
+        let violation = (action == "update_target") != should_write
+            || (action == "unconfirmed") != should_stop
+            || (should_stop && !n.stopped)
+            || (done && (n != s.state || action != ""))
+            || (n.completed > n.count) || (n.stopped && n.pending)
+            || (n.pending && !should_write)
+        .Some(BatchCheck { state: n, violation })
+    }
+    fn check(_m: Self, s: BatchCheck, mut broken: Vec<verify.FailureId>) {
+        if s.violation {
+            broken.push(verify.FailureId.invariant("batch", .Custom("unsafe contact transition")))
+        }
+    }
+}
+test "workflow merge and restore fail closed after uncertainty" {
+    let spec = verify.spec<BatchModel, BatchCheck, u64>(BatchModel {})
+    let graph = spec.explore(verify.ExploreOptions {})
+    assert graph.is_exhausted()
+    assert graph.states_len() == 16
+    assert graph.generated_edges() == 1024
+}
+
+test "workflow delivery validates offset date and exact boundary" {
+    assert wf_stamp("2030-01-01T00:00:00Z", 0, 1893455940000) == 1893456000
+    assert wf_stamp("2030-01-01T00:00:00Z", 0, 1893455940001) == -1
+    assert wf_stamp("2030-01-01T05:30:00+05:30", 19800, 1) == 1893456000
+    assert wf_stamp("2030-01-01T05:30:00+05:30", 0, 1) == -1
+    assert wf_stamp("2100-02-29T00:00:00Z", 0, 1) == -1
+    assert wf_stamp("2000-02-29T00:00:00Z", 0, 1) == 951782400
+}
+
+@tag("generated")
+test "workflow disjoint contact pairs reject aliases across records" (seed: u64, mut tape: std.Tape) {
+    let a = tape.pick(6)
+    let b = tape.pick(6)
+    let c = tape.pick(6)
+    let d = tape.pick(6)
+    let doc = std.json.Doc.parse("{\"pairs\":[{\"target\":\"$a\",\"source\":\"$b\"},{\"target\":\"$c\",\"source\":\"$d\"}]}")?
+    let ok = workflows_call("workflow.contacts_pairs", doc.root()) != ""
+    assert ok == (a != b && c != d && a != c && a != d && b != c && b != d)
+}
+
+test "workflow contact merge keeps telephone bytes grouped labels and private fields" {
+    let request = r#"{"preview":false,"target_public":"BEGIN:VCARD\nVERSION:4.0\nUID:one\nFN:First\nEND:VCARD","source_public":"BEGIN:VCARD\nVERSION:4.0\nUID:two\nFN:Other\nEND:VCARD","target_private":"BEGIN:VCARD\nVERSION:4.0\nUID:one\nitem1.TEL:123\nEND:VCARD","source_private":"BEGIN:VCARD\nVERSION:4.0\nUID:two\ng.TEL;TYPE=home:+1 (345) 678 9\ng.X-ABLabel:Office\nEND:VCARD"}"#
+    let doc = std.json.Doc.parse(request)?
+    let result = std.json.Doc.parse(workflows_call("workflow.contacts_merge", doc.root()))?
+    let details = provider_string(result.root(), "private")
+    assert details.contains("item2.X-ABLabel:Office\r\nitem2.TEL;TYPE=home:+1 (345) 678 9\r\n")
+    assert !provider_string(result.root(), "public").contains("TEL")
+    let invalid = std.json.Doc.parse(request.replace("UID:two", "UID:one"))?
+    assert workflows_call("workflow.contacts_merge", invalid.root()) == ""
+}

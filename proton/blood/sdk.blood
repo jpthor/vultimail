@@ -1,0 +1,561 @@
+namespace proton
+
+// All SDK transformations are pure. Only explicit arguments cross the ABI.
+priv fn sdk_text(args: std.json.DocNode, key: str) -> str {
+    let .Some(v) = args.get(key) else { return "" }
+    v.as_str() ?? ""
+}
+
+priv fn sdk_int(args: std.json.DocNode, key: str, fallback: i64) -> i64 {
+    let .Some(v) = args.get(key) else { return fallback }
+    v.as_i64() ?? fallback
+}
+
+// Python str.strip also recognizes C0 file/group/record/unit separators.
+priv fn sdk_trim(s: str) -> str {
+    let lo = s.len()
+    let hi = s.len()
+    for (i, c) in std.text.char_indices(s) {
+        if std.text.is_whitespace(c) || (c >= 28 && c <= 31) {
+            if hi == s.len() { hi = i }
+        } else {
+            if lo == s.len() { lo = i }
+            hi = s.len()
+        }
+    }
+    if lo == s.len() { return "" }
+    s[lo..hi].clone()
+}
+
+priv fn sdk_escape(s: str) -> str {
+    s.replace("\\", "\\\\").replace("\n", "\\n").replace(",", "\\,").replace(";", "\\;")
+}
+
+priv fn sdk_unescape(s: str) -> str {
+    let escaped = false
+    let out = ""
+    for c in s.chars() {
+        if escaped {
+            if c == 78 || c == 110 { out.push("\n") } else { std.text.push_char(mut out, c) }
+            escaped = false
+        } else if c == 92 { escaped = true }
+        else { std.text.push_char(mut out, c) }
+    }
+    if escaped { out.push("\\") }
+    out
+}
+
+priv fn sdk_unfold(s: str) -> Vec<str> {
+    let lines: Vec<str> = []
+    let current = ""
+    let first = true
+    for raw in s.replace("\r\n", "\n").split("\n") {
+        if !first && (raw.starts_with(" ") || raw.starts_with("\t")) {
+            current.push(raw[1..raw.len()])
+        } else {
+            if !first { lines.push(move current) }
+            current = raw.clone()
+        }
+        first = false
+    }
+    lines.push(move current)
+    lines
+}
+
+fn sdk_fold(line: str) -> str {
+    let at = 0u64
+    let out = ""
+    while at < line.len() {
+        let width = if at == 0 { 75u64 } else { 74u64 }
+        let end = line.floor_char_boundary(std.num.min(at + width, line.len()))
+        if at > 0 { out.push("\r\n ") }
+        out.push(line[at..end])
+        at = end
+    }
+    out
+}
+
+priv fn sdk_vcard(s: str) -> str {
+    let values = Map.new<str, str>()
+    let emails: Vec<str> = []
+    let phones: Vec<str> = []
+    let seen_email = Set.new<str>()
+    let seen_phone = Set.new<str>()
+    for line in sdk_unfold(s) {
+        let colon = line.find(":") ?? line.len()
+        if colon == line.len() || line.starts_with("BEGIN") || line.starts_with("END") { continue }
+        let key = line[0..colon].clone().split(";")[0].split(".")
+        let name = std.text.upper(key[key.len() - 1])
+        let value = sdk_unescape(sdk_trim(line[colon+1..line.len()]))
+        if value == "" { continue }
+        match name {
+            "FN" => values.insert("name", move value),
+            "TITLE" => values.insert("title", move value),
+            "NOTE" => values.insert("note", move value),
+            "ORG" => values.insert("org", sdk_trim(value.replace(";", " "))),
+            "EMAIL" => if seen_email.insert(value.clone()) { emails.push(move value) },
+            "TEL" => if seen_phone.insert(value.clone()) { phones.push(move value) },
+            _ => (),
+        }
+    }
+    let out = "{\"emails\":${std.json.encode(emails)},\"phones\":${std.json.encode(phones)}"
+    for key in values.keys_view() {
+        out.push(",${std.json.encode(key)}:${std.json.encode(values.lookup(key) ?? "")}")
+    }
+    out.push("}")
+    out
+}
+
+priv fn sdk_cards(args: std.json.DocNode) -> str {
+    let uid = sdk_text(args, "uid")
+    if uid == "" { return "" }
+    let signed = "BEGIN:VCARD\r\nVERSION:4.0\r\nPRODID:-//protonlite//EN\r\n"
+    let name = sdk_text(args, "name")
+    if name != "" { signed.push("FN:${sdk_escape(name)}\r\n") }
+    if args.get("emails") is .Some(emails) {
+        if !emails.is_array() && !emails.is_null() { return "" }
+        let it = emails.elems()
+        let i = 0u64
+        while it.next(emails) is .Some(node) {
+            let .Some(email) = node.as_str() else { return "" }
+            i += 1
+            signed.push("item${i}.EMAIL;PREF=$i:${sdk_trim(email)}\r\n")
+        }
+    }
+    let footer = "UID:$uid\r\nEND:VCARD\r\n"
+    signed.push(footer)
+    let details = ""
+    if args.get("phones") is .Some(phones) {
+        if !phones.is_array() && !phones.is_null() { return "" }
+        let it = phones.elems()
+        while it.next(phones) is .Some(node) {
+            let .Some(phone) = node.as_str() else { return "" }
+            details.push("TEL:${sdk_trim(phone)}\r\n")
+        }
+    }
+    for key in ["org", "title", "note"] {
+        let v = sdk_text(args, key)
+        if v != "" { details.push("${std.text.upper(key)}:${sdk_escape(v)}\r\n") }
+    }
+    let hidden = if details == "" { "null" } else { std.json.encode("BEGIN:VCARD\r\nVERSION:4.0\r\n$details$footer") }
+    "[${std.json.encode(signed)},$hidden]"
+}
+
+priv fn sdk_event_fields(ical: str) -> str {
+    let values = Map.new<str, str>()
+    let names: Vec<str> = ["SUMMARY", "LOCATION", "DESCRIPTION", "ORGANIZER", "RRULE"]
+    for line in sdk_unfold(ical) {
+        let colon = line.find(":") ?? line.len()
+        if colon == line.len() { continue }
+        let head = line[0..colon].clone().split(";")
+        let key = std.text.upper(head[0])
+        if !names.contains(key) { continue }
+        let value = line[colon+1..line.len()].clone()
+        if key == "ORGANIZER" {
+            let cn = ""
+            for part in head {
+                if std.text.upper(part).starts_with("CN=") && part.len() >= 3 {
+                    cn = std.text.trim_matches(part[3..part.len()].clone(), "\"")
+                }
+            }
+            if cn == "" {
+                cn = sdk_address(value)
+            }
+            values.insert(move key, move cn)
+        } else {
+            values.insert(move key, sdk_unescape(value))
+        }
+    }
+    std.json.encode(values)
+}
+
+priv fn sdk_vevent(args: std.json.DocNode) -> str {
+    let .Some(properties) = args.get("properties") else { return "" }
+    if !properties.is_array() { return "" }
+    let raw: Vec<str> = ["DTSTART", "DTEND", "DTSTAMP", "ORGANIZER", "ATTENDEE", "SEQUENCE", "RRULE"]
+    let out = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:${sdk_text(args, "uid")}"
+    let it = properties.elems()
+    while it.next(properties) is .Some(pair) {
+        if !pair.is_array() || pair.len() != 2 { return "" }
+        let .Some(k) = pair.at(0) else { return "" }
+        let .Some(v) = pair.at(1) else { return "" }
+        let .Some(key) = k.as_str() else { return "" }
+        let .Some(value) = v.as_str() else { return "" }
+        let escaped = if raw.contains(std.text.upper(key.split(";")[0])) { value } else { sdk_escape(value) }
+        out.push("\r\n")
+        out.push(sdk_fold("$key:$escaped"))
+    }
+    out.push("\r\nEND:VEVENT\r\nEND:VCALENDAR")
+    std.json.encode(out)
+}
+
+priv fn sdk_html(text: str) -> str {
+    let escaped = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    let out = ""
+    for block in escaped.split("\n\n") {
+        if sdk_trim(block) == "" { continue }
+        if out != "" { out.push("\n") }
+        out.push("<p>")
+        out.push(block.replace("\n", "<br>\n"))
+        out.push("</p>")
+    }
+    if out == "" { "<p></p>" } else { out }
+}
+
+priv fn sdk_collapse(text: str) -> str {
+    let out = ""
+    let gap = false
+    let line = ""
+    let normalized = text.replace("\r\n", "\n")
+    for c in normalized.chars() {
+        if (c >= 10 && c <= 13) || (c >= 28 && c <= 30) || c == 133 || c == 8232 || c == 8233 {
+            let item = sdk_trim(line)
+            if item != "" {
+                if out != "" { out.push(if gap { "\n\n" } else { "\n" }) }
+                out.push(item)
+                gap = false
+            } else { gap = true }
+            line = ""
+        } else { std.text.push_char(mut line, c) }
+    }
+    let last = sdk_trim(line)
+    if last != "" {
+        if out != "" { out.push(if gap { "\n\n" } else { "\n" }) }
+        out.push(last)
+    }
+    out
+}
+
+priv fn sdk_looks_like_html(body: str, mime_type: str) -> bool {
+    if std.text.lower(mime_type).contains("html") { return true }
+    let head = ""
+    let count = 0u64
+    for c in body.chars() {
+        if count == 0 && (std.text.is_whitespace(c) || (c >= 28 && c <= 31)) { continue }
+        std.text.push_char(mut head, c)
+        count += 1
+        if count == 200 { break }
+    }
+    let lower = std.text.lower(head)
+    lower.starts_with("<!doctype html") || lower.starts_with("<html") || lower.contains("<body")
+}
+
+priv fn sdk_render(args: std.json.DocNode) -> str {
+    let fmt = std.text.lower(sdk_text(args, "fmt"))
+    let body = sdk_text(args, "body")
+    let parts: Vec<str> = match fmt {
+        "auto" | "" => [sdk_html(body), "text/html"],
+        "html" => [move body, "text/html"],
+        "text" => [move body, "text/plain"],
+        _ => { return "" },
+    }
+    std.json.encode(parts)
+}
+
+priv fn sdk_id(value: str) -> str {
+    if value.len() < 1 || value.len() > 512 { return "" }
+    for c in std.bytes.of_str(value) {
+        if !std.text.is_ascii_alnum(c) && c != '_' && c != '-' && c != '=' { return "" }
+    }
+    std.json.encode(value)
+}
+
+priv fn sdk_batch(args: std.json.DocNode, strict: bool) -> str {
+    let .Some(payload) = args.get("payload") else { return "" }
+    if !payload.is_object() { return "" }
+    let default_result = if strict {
+        std.json.encode(sdk_int(payload, "Code", 0) == 1000)
+    } else { std.json.encode(sdk_int(args, "fallback", 0)) }
+    let .Some(rows) = payload.get("Responses") else { return default_result }
+    if rows.is_null() { return default_result }
+    if !rows.is_array() { return "" }
+    if rows.len() == 0 { return if strict { "false" } else { default_result } }
+    let it = rows.elems()
+    let ok = 0i64
+    while it.next(rows) is .Some(row) {
+        if row.get("Response") is .Some(reply) {
+            if sdk_int(reply, "Code", 0) == 1000 { ok += 1 }
+        }
+    }
+    if strict {
+        std.json.encode(ok == rows.len().to_i64() && ok == sdk_int(args, "count", -1))
+    } else { std.json.encode(ok) }
+}
+
+priv fn sdk_revision(args: std.json.DocNode) -> bool {
+    let .Some(l) = args.get("expected_link") else { return false }
+    let .Some(r) = args.get("expected_revision") else { return false }
+    let .Some(link) = l.as_str() else { return false }
+    let .Some(rev) = r.as_str() else { return false }
+    if link == "" && rev == "" { return true }
+    let .Some(child) = args.get("child") else { return false }
+    if link == "" || rev == "" || sdk_text(child, "LinkID") != link { return false }
+    let kind = sdk_int(child, "Type", 0)
+    if rev == "DIRECTORY" { return kind == 1 }
+    if kind != 2 { return false }
+    let .Some(file) = child.get("FileProperties") else { return false }
+    let .Some(active) = file.get("ActiveRevision") else { return false }
+    sdk_text(active, "ID") == rev
+}
+
+priv fn sdk_windows(start: i64, end: i64) -> str {
+    let edge = start
+    let out = "["
+    // Window calculations never add past the signed timestamp range.
+    loop {
+        let next = if edge > 9223372036846740607i64 { end } else { std.num.min(edge + 8035200i64, end) }
+        out.push("[$edge,$next]")
+        if next >= end { break }
+        if out.len() > 8388608 { return "" }
+        out.push(",")
+        edge = next
+    }
+    out.push("]")
+    out
+}
+
+// Missing or mistyped request values must not silently remove a filter,
+// narrow a write precondition or replace caller content with an empty field.
+priv fn sdk_valid_args(op: str, args: std.json.DocNode) -> bool {
+    let texts: Vec<str> = match op {
+        "contacts.parse_vcard" | "contacts._unfold" => ["vcard"],
+        "contacts.build_contact_cards" => ["name", "org", "title", "note", "uid"],
+        "contacts._escape" | "contacts._unescape" | "calendar._escape" | "calendar._unescape" => ["value"],
+        "calendar._fields" | "calendar._unfold" => ["ical"],
+        "calendar._fold" => ["line"],
+        "calendar.vevent" => ["uid"],
+        "calendar.attendee_property" => ["email", "token"],
+        "calendar.parse_invite" => ["ics"],
+        "calendar.build_invite_ics" => ["uid", "organizer_email", "summary", "dtstamp", "dtstart", "dtend", "location", "description", "rrule", "suffix", "method"],
+        "calendar.build_reply_ics" => ["uid", "organizer_email", "summary", "dtstamp", "attendee_email", "partstat", "token"],
+        "client.list_messages" => ["label", "sender", "recipient", "subject", "conversation_id", "keyword"],
+        "htmltext.render_body" => ["body", "fmt"],
+        "htmltext.looks_like_html" => ["body", "mime_type"],
+        "htmltext.collapse" | "htmltext.plaintext_to_html" => ["text"],
+        _ => [],
+    }
+    for key in texts {
+        let .Some(value) = args.get(key) else { return false }
+        if !value.is_str() { return false }
+    }
+    let ints: Vec<str> = match op {
+        "calendar._overlaps" => ["start", "end", "lo", "hi"],
+        "calendar.build_invite_ics" => ["sequence"],
+        "client._window_slices" => ["start", "end"],
+        "client._batch_ok" => ["fallback"],
+        "client.list_messages" => ["limit", "page"],
+        "operations.batch_success" => ["count"],
+        _ => [],
+    }
+    for key in ints {
+        let .Some(value) = args.get(key) else { return false }
+        if value.as_i64().is_none() { return false }
+    }
+    if op == "client.list_messages" {
+        for key in ["unread_only", "has_attachments"] {
+            let .Some(value) = args.get(key) else { return false }
+            if !value.is_bool() { return false }
+        }
+    }
+    true
+}
+
+pub fn sdk_call(op: str, args: std.json.DocNode) -> str {
+    if !args.is_object() || !sdk_valid_args(op, args) { return "" }
+    match op {
+        "contacts.parse_vcard" => sdk_vcard(sdk_text(args, "vcard")),
+        "contacts.build_contact_cards" => sdk_cards(args),
+        "contacts._unfold" => std.json.encode(sdk_unfold(sdk_text(args, "vcard"))),
+        "calendar._unfold" => std.json.encode(sdk_unfold(sdk_text(args, "ical"))),
+        "calendar._escape" | "contacts._escape" => std.json.encode(sdk_escape(sdk_text(args, "value"))),
+        "calendar._unescape" | "contacts._unescape" => std.json.encode(sdk_unescape(sdk_text(args, "value"))),
+        "calendar._fold" => std.json.encode(sdk_fold(sdk_text(args, "line"))),
+        "calendar._fields" => sdk_event_fields(sdk_text(args, "ical")),
+        "calendar.vevent" => sdk_vevent(args),
+        "calendar.attendee_property" => {
+            let email = sdk_text(args, "email")
+            let token = sdk_text(args, "token")
+            let fields: Vec<str> = [sdk_attendee(email, token), "mailto:$email"]
+            std.json.encode(fields)
+        },
+        "calendar.parse_invite" => sdk_parse_invite(sdk_text(args, "ics")),
+        "calendar.build_invite_ics" => sdk_ics(args, false),
+        "calendar.build_reply_ics" => sdk_ics(args, true),
+        "client.list_messages" => sdk_list_params(args),
+        "calendar._overlaps" => {
+            let start = sdk_int(args, "start", 0)
+            let lo = sdk_int(args, "lo", 0)
+            std.json.encode(start <= sdk_int(args, "hi", 0) && (sdk_int(args, "end", 0) > lo || start >= lo))
+        },
+        "client._window_slices" => sdk_windows(sdk_int(args, "start", 0), sdk_int(args, "end", 0)),
+        "client._batch_ok" => sdk_batch(args, false),
+        "htmltext.plaintext_to_html" => std.json.encode(sdk_html(sdk_text(args, "text"))),
+        "htmltext.collapse" => std.json.encode(sdk_collapse(sdk_text(args, "text"))),
+        "htmltext.render_body" => sdk_render(args),
+        "htmltext.looks_like_html" => std.json.encode(sdk_looks_like_html(sdk_text(args, "body"), sdk_text(args, "mime_type"))),
+        "operations.identifier" => sdk_id(sdk_text(args, "value")),
+        "operations.batch_success" => sdk_batch(args, true),
+        "drive._check_file" => std.json.encode(sdk_revision(args)),
+        _ => "",
+    }
+}
+
+test "vCard and iCalendar preserve Unicode at 75-octet folds" {
+    let data = std.text.repeat("界☃", 37)
+    let folded = sdk_fold(data)
+    for line in folded.split("\r\n") { assert line.len() <= 75 }
+    assert sdk_unfold(folded)[0] == data
+    assert sdk_unescape(sdk_escape("a\\b,;\n☃")) == "a\\b,;\n☃"
+    let doc = std.json.Doc.parse(sdk_vcard("FN:雪\r\nitem1.TEL: +1 0203\r\nTEL:+1 0203\r\n"))?
+    assert sdk_text(doc.root(), "name") == "雪"
+    assert doc.root().encode().contains(r#""phones":["+1 0203"]"#)
+}
+
+test "mail formatting, identifiers and exact window bounds" {
+    assert sdk_html("☃\n<text>&\n\nbye") == "<p>☃<br>\n&lt;text&gt;&amp;</p>\n<p>bye</p>"
+    assert sdk_collapse("\n  a \r\n\r\n b  \n") == "a\n\nb"
+    assert sdk_windows(0, 8035201) == "[[0,8035200],[8035200,8035201]]"
+    assert sdk_id("a/b") == ""
+    assert sdk_id("Abc123_-=") != ""
+    assert sdk_id(std.text.repeat("a", 513)) == ""
+}
+
+priv fn sdk_address(source: str) -> str {
+    let i = source.find("mailto:") ?? source.len()
+    if i == source.len() { return source.clone() }
+    "${source[0..i]}${source[i+7..source.len()]}"
+}
+
+priv fn sdk_parse_invite(ics: str) -> str {
+    let result = Map.new<str, str>()
+    let timing: Vec<str> = []
+    let attendees: Vec<Map<str, str>> = []
+    for line in sdk_unfold(ics) {
+        let colon = line.find(":") ?? line.len()
+        if colon == line.len() { continue }
+        let head = line[0..colon].clone().split(";")
+        let key = std.text.upper(head[0])
+        let value = line[colon+1..line.len()].clone()
+        match key {
+            "UID" => result.insert("uid", move value),
+            "ORGANIZER" => result.insert("organizer", sdk_trim(sdk_address(value))),
+            "DTSTART" | "DTEND" => timing.push(line.clone()),
+            "SUMMARY" | "LOCATION" | "DESCRIPTION" => result.insert(std.text.lower(key), sdk_unescape(value)),
+            "ATTENDEE" => {
+                let token = ""
+                for param in head {
+                    if std.text.ascii_upper_str(param).starts_with("X-PM-TOKEN=") {
+                        token = param[11..param.len()].clone()
+                    }
+                }
+                let entry = Map.new<str, str>()
+                entry.insert("email", sdk_trim(sdk_address(value)))
+                entry.insert("token", move token)
+                attendees.push(move entry)
+            },
+            _ => (),
+        }
+    }
+    let out = "{\"timing\":${std.json.encode(timing)},\"attendees\":${std.json.encode(attendees)}"
+    for key in result.keys_view() {
+        out.push(",${std.json.encode(key)}:${std.json.encode(result.lookup(key) ?? "")}")
+    }
+    out.push("}")
+    out
+}
+
+priv fn sdk_attendee(email: str, token: str) -> str {
+    "ATTENDEE;CUTYPE=INDIVIDUAL;ROLE=REQ-PARTICIPANT;RSVP=TRUE;PARTSTAT=NEEDS-ACTION;X-PM-TOKEN=$token;CN=$email"
+}
+
+priv fn sdk_ics(args: std.json.DocNode, reply: bool) -> str {
+    let method = if reply { "REPLY" } else { sdk_text(args, "method") }
+    let organizer = sdk_text(args, "organizer_email")
+    let lines: Vec<str> = [
+        "BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Proton AG//protonlite//EN",
+        "METHOD:$method", "CALSCALE:GREGORIAN", "BEGIN:VEVENT",
+        "UID:${sdk_text(args, "uid")}", "DTSTAMP:${sdk_text(args, "dtstamp")}",
+    ]
+    if reply {
+        let .Some(timing) = args.get("timing") else { return "" }
+        if !timing.is_array() { return "" }
+        let it = timing.elems()
+        while it.next(timing) is .Some(stamp) {
+            let .Some(text) = stamp.as_str() else { return "" }
+            lines.push(sdk_fold(text))
+        }
+        lines.push(sdk_fold("ORGANIZER:mailto:$organizer"))
+        let att = "ATTENDEE;PARTSTAT=${sdk_text(args, "partstat")}"
+        let token = sdk_text(args, "token")
+        if token != "" { att.push(";X-PM-TOKEN=$token") }
+        lines.push(sdk_fold("$att:mailto:${sdk_text(args, "attendee_email")}"))
+    } else {
+        let suffix = sdk_text(args, "suffix")
+        lines.push("DTSTART$suffix:${sdk_text(args, "dtstart")}")
+        lines.push("DTEND$suffix:${sdk_text(args, "dtend")}")
+        let rule = sdk_text(args, "rrule")
+        if rule != "" { lines.push(sdk_fold("RRULE:$rule")) }
+        lines.push("SEQUENCE:${sdk_int(args, "sequence", 0)}")
+        lines.push(sdk_fold("ORGANIZER;CN=$organizer:mailto:$organizer"))
+    }
+    for key in ["summary", "location", "description"] {
+        let text = sdk_text(args, key)
+        if text != "" { lines.push(sdk_fold("${std.text.upper(key)}:${sdk_escape(text)}")) }
+    }
+    if !reply {
+        let .Some(attendees) = args.get("attendees") else { return "" }
+        if !attendees.is_array() { return "" }
+        let it = attendees.elems()
+        while it.next(attendees) is .Some(pair) {
+            if !pair.is_array() || pair.len() != 2 { return "" }
+            let .Some(addr) = pair.at(0) else { return "" }
+            let .Some(tok) = pair.at(1) else { return "" }
+            let .Some(email) = addr.as_str() else { return "" }
+            let .Some(token) = tok.as_str() else { return "" }
+            lines.push(sdk_fold("${sdk_attendee(email, token)}:mailto:$email"))
+        }
+    }
+    lines.push("END:VEVENT")
+    lines.push("END:VCALENDAR")
+    std.json.encode(std.text.join(lines, "\r\n"))
+}
+
+priv fn sdk_list_params(args: std.json.DocNode) -> str {
+    let label = sdk_text(args, "label")
+    let id = match label {
+        "inbox" => "0", "all-drafts" => "1", "all-sent" => "2", "trash" => "3",
+        "spam" => "4", "all" => "5", "archive" => "6", "sent" => "7", "drafts" => "8",
+        "starred" => "10", _ => label.clone(),
+    }
+    let page = std.num.max(0i64, sdk_int(args, "page", 0))
+    let size = std.num.clamp(sdk_int(args, "limit", 20), 1, 150)
+    let params = "{\"Page\":$page,\"PageSize\":$size,\"LabelID\":${std.json.encode(id)},\"Sort\":\"Time\",\"Desc\":1"
+    if args.get("unread_only") is .Some(value) {
+        if value.as_bool() ?? false { params.push(",\"Unread\":1") }
+    }
+    for key in ["keyword", "sender", "recipient", "subject", "conversation_id"] {
+        let text = sdk_text(args, key)
+        if text == "" { continue }
+        let name = match key {
+            "keyword" => "Keyword", "sender" => "From", "recipient" => "To",
+            "subject" => "Subject", _ => "ConversationID",
+        }
+        params.push(",\"$name\":${std.json.encode(text)}")
+    }
+    if args.get("has_attachments") is .Some(value) {
+        if value.as_bool() ?? false { params.push(",\"Attachments\":1") }
+    }
+    params.push("}")
+    params
+}
+
+test "malformed revision preconditions cannot be confused with an unguarded change" {
+    for sample in [
+        r#"{"child":{},"expected_link":42,"expected_revision":true}"#,
+        r#"{"child":{},"expected_link":[],"expected_revision":""}"#,
+        r#"{"child":{}}"#,
+    ] {
+        let doc = std.json.Doc.parse(sample)?
+        assert sdk_call("drive._check_file", doc.root()) == "false"
+    }
+}

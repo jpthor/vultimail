@@ -1,0 +1,21 @@
+namespace proton
+
+// Length-delimited UTF-8 in caller-owned memory. No references survive an invocation.
+@export("vultimail_proton_call")
+pub fn invoke(request: [u8], mut output: [u8]) -> u64 {
+    if request.len == 0 || request.len > 8388608 { return 0 }
+    let opts = std.json.ParseOptions { surrogates: .Reject }
+    let doc = std.json.Doc.parse_bytes_with(request, opts) ?? std.json.Doc.new()
+    if doc.is_empty() { return 0 }
+    let .Some(key) = doc.root().get("op") else { return 0 }
+    let .Some(op) = key.as_str() else { return 0 }
+    let .Some(args) = doc.root().get("args") else { return 0 }
+    if !args.is_object() { return 0 }
+    let result = dispatch_native(op, args)
+    if result.len() > 8388608 { return 0 }
+    if result.len() <= output.len {
+        let bytes = std.bytes.of_str(result)
+        for i in 0..bytes.len() { output[i] = bytes[i] }
+    }
+    result.len()
+}

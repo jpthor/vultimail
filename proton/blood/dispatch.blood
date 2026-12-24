@@ -1,0 +1,13 @@
+namespace proton
+
+fn dispatch_native(op: str, args: std.json.DocNode) -> str {
+    if op == "drive.storage" || op == "drive.order" { return drive_call(op, args) }
+    if op.starts_with("workflow.") { return workflows_call(op, args) }
+    if op == "api.response" { return api_response(args) }
+    if op.starts_with("arrival.") { return arrival_call(op, args) }
+    if op.starts_with("transport.") { return transport_call(op, args) }
+    if op.starts_with("alias.") { return aliases_call(op, args) }
+    if op.starts_with("filter_") { return filters_call(op, args) }
+    if op.starts_with("provider.") { return provider_call(op, args) }
+    sdk_call(op, args)
+}

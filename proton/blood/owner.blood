@@ -1,0 +1,108 @@
+namespace proton
+
+// Synthetic, same-UID Unix service. No account files, login or egress.
+priv const OWNER_MAX: u64 = 8388608
+
+pub fn owner_main() -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Random } {
+    let dir = std.sys.Env.var("VULTIMAIL_OWNER_FIXTURE_DIR") ?? ""
+    let policy = std.sys.Env.var("VULTIMAIL_OWNER_FIXTURE_SCOPE") ?? "metadata"
+    if !dir.starts_with("/") || (policy != "metadata" && policy != "full") { return 2 }
+    owner_listen(dir, policy == "full") ?? 1
+}
+
+priv fn owner_listen(dir: str, full: bool) -> u8 needs { std.os.Libc, std.sys.Random } fails { std.os.Errno } {
+    let .Some(uid) = std.os.current_euid() else { return 1 }
+    let st = std.os.lstat(dir)?
+    if std.sys.stat_uid(st) != uid || std.sys.stat_mode(st) & 0o170077 != 0o040000 { return 2 }
+    let path = "$dir/socket"
+    if std.os.exists(path)? { return 2 }
+    let state = fixture_owner(full)?
+    let listener = std.os.unix_listen_with_mode(path, 16, 0o600)?
+    defer std.os.close(move listener)?
+    for _ in 0..1000000 {
+        let fd = std.os.unix_accept(listener)?
+        defer std.os.close(move fd)?
+        let _ = owner_client(fd, uid, mut state) ?? false
+    }
+    0
+}
+
+fn owner_ready(fd: std.os.Fd, events: i16, deadline: u64) -> bool needs { std.os.Libc } {
+    loop {
+        let now = std.perf.now_ns()
+        if now >= deadline { return false }
+        let wait = ((deadline - now + 999999) / 1000000).to_i32()
+        let rc = std.os.term_poll(fd.borrow().raw_fd(), events, wait)
+        if rc != -std.os.EINTR { break rc > 0 }
+    }
+}
+
+priv fn owner_client(fd: std.os.Fd, uid: u32, mut state: OwnerState) -> bool
+    needs { std.os.Libc, std.sys.Random } fails { std.os.Errno } {
+    if std.os.unix_peer(fd)?.uid() != uid { return false }
+    std.os.set_nonblocking(fd)?
+    let deadline = std.perf.now_ns() + 3000000000
+    let input = std.bytes.Bytes.with_capacity(4096)
+    loop {
+        let start = input.len()
+        if start > OWNER_MAX || !owner_ready(fd, 1, deadline) { return false }
+        let cap = std.num.min(OWNER_MAX + 1 - start, 65536)
+        let n = try { input.read_from_fd_upto(fd, cap)? }
+            catch { err => if err.code == std.os.EAGAIN { continue } else { fail err } }
+        if n == 0 { return false }
+        let end = std.bytes.find_byte(input, start, input.len(), '\n')
+        if end == input.len() { continue }
+        if end + 1 != input.len() { return false }
+        let reply = owner_frame(input.view_range(0, end), mut state, std.perf.now_ns())?
+        if reply == "" || reply.len() >= OWNER_MAX { return false }
+        let tx = std.bytes.Bytes.new()
+        tx.push_str(reply)
+        tx.push_byte('\n')
+        loop (pos: u64 = 0) {
+            if pos == tx.len() { break }
+            if !owner_ready(fd, 4, deadline) { return false }
+            let sent = try { std.os.send(fd, tx.view_range(pos, tx.len()))? }
+                catch { err => if err.code == std.os.EAGAIN { continue(pos) } else { fail err } }
+            if sent == 0 { return false }
+            continue(pos + sent)
+        }
+        break true
+    }
+}
+
+fn owner_frame(request: [u8], mut state: OwnerState, now: u64) -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let doc = std.json.Doc.parse_bytes_with(request, std.json.ParseOptions { surrogates: .Reject }) ?? std.json.Doc.new()
+    if doc.is_empty() { return "null" }
+    let root = doc.root()
+    if !root.is_array() || root.len() != 3 { return "null" }
+    let .Some(token) = root.at(0) else { return "null" }
+    if !std.crypto.ct_eq(token.as_str() ?? "", state.token) { return "" }
+    let .Some(name) = root.at(1) else { return "null" }
+    let .Some(args) = root.at(2) else { return "null" }
+    if !args.is_object() { return "null" }
+    let op = name.as_str() ?? ""
+    if op == "mail" { return owner_mail(state, args) }
+    if !state.full { return "null" }
+    if op == "empty_trash" || op == "empty_spam" {
+        let folder = if op == "empty_trash" { "Trash" } else { "Spam" }
+        return owner_cleanup(mut state, folder, args, now)?
+    }
+    if op == "contacts" || op == "calendar" || op == "bound_calendar" || op == "probe" ||
+        op == "read_event" || op == "read_contact" || op == "list_calendars" || op == "check_contact_account" {
+        return owner_dav(state, op, args)
+    }
+    owner_operation(mut state, op, args)?
+}
+
+// Reject unknown and duplicate fields, including escaped duplicate keys.
+fn owner_fields(args: std.json.DocNode, keys: Vec<str>) -> bool {
+    if !args.is_object() || args.len() > keys.len() { return false }
+    let seen: Vec<str> = []
+    let it = args.fields()
+    while it.next(args) is .Some(entry) {
+        let key = entry.key_str()
+        if !keys.contains(key) || seen.contains(key) { return false }
+        seen.push(move key)
+    }
+    true
+}

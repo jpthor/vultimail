@@ -1,0 +1,2 @@
+[console_scripts]
+protonlite = protonlite.cli:main

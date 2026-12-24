@@ -1,0 +1,104 @@
+namespace proton
+
+struct OwnerMessage {
+    id: str,
+    folder: str,
+    subject: str,
+    unread: bool = true,
+    flagged: bool = false,
+}
+struct OwnerPreview {
+    token: str = "",
+    expires: u64 = 0,
+    ids: Vec<str> = [],
+}
+struct OwnerState {
+    token: str,
+    full: bool,
+    contact: str = "",
+    event: str = "",
+    rows: Vec<OwnerMessage> = [],
+    folders: Vec<str> = ["INBOX"],
+    empty: Map<str, str> = Map.new<str, str>(),
+    previews: Map<str, OwnerPreview> = Map.new<str, OwnerPreview>(),
+}
+
+fn owner_nonce() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    std.enc.hex_str(std.sys.Random.bytes(32)?)
+}
+
+fn fixture_owner(full: bool) -> OwnerState needs { std.sys.Random } fails { std.os.Errno } {
+    let owner = OwnerState { token: std.text.repeat("a", 64), full: full }
+    owner.rows.push(OwnerMessage { id: owner_nonce()?, folder: "INBOX", subject: "Synthetic message" })
+    if full {
+        owner.event = owner_nonce()?
+        owner.contact = owner_nonce()?
+        owner.folders = ["INBOX", "Trash", "Archive", "Spam"]
+        owner.rows.push(OwnerMessage { id: owner_nonce()?, folder: "Trash", subject: "Synthetic trash" })
+        owner.rows.push(OwnerMessage { id: owner_nonce()?, folder: "Spam", subject: "Synthetic spam" })
+    }
+    for folder in owner.folders { owner.empty.insert(folder.clone(), owner_nonce()?) }
+    owner
+}
+
+fn owner_mail(state: OwnerState, args: std.json.DocNode) -> str {
+    if !owner_fields(args, ["folder","unread","limit","offset","page","query","after_id","full_text"]) { return "null" }
+    let folder = provider_string(args, "folder")
+    let limit = unsigned_arg(args, "limit", 0)
+    if !state.folders.contains(folder) || limit == 0 || limit > 50 { return "null" }
+    let .Some(unread_field) = args.get("unread") else { return "null" }
+    let .Some(unread) = unread_field.as_bool() else { return "null" }
+    for key in ["query","after_id"] {
+        if args.get(key) is .Some(v) && !v.is_str() { return "null" }
+    }
+    if args.get("full_text") is .Some(v) && !v.is_bool() { return "null" }
+    for key in ["page","offset"] {
+        if args.get(key) is .Some(v) && v.as_u64().is_none() { return "null" }
+    }
+    let page = unsigned_arg(args, "page", 0)
+    let offset = unsigned_arg(args, "offset", 0)
+    let query = std.text.ascii_lower_str(provider_string(args, "query"))
+    let full_text = provider_bool(args, "full_text")
+    let after = provider_string(args, "after_id")
+    if page > 1000 || offset >= 100 || std.text.char_count(query) > 160 ||
+        (full_text && (query == "" || unread)) ||
+        (!state.full && (full_text || after != "" || page > 0 || offset > 0)) ||
+        (after != "" && (page > 0 || offset > 0 || unread || query != "")) { return "null" }
+    let ids: Vec<u64> = []
+    if page == 0 {
+        for i in 0..state.rows.len() {
+            let row = state.rows[i]
+            if row.folder == folder && (!unread || row.unread) { ids.push(i) }
+        }
+    }
+    let empty = state.empty.get(folder) ?? ""
+    let cursor = ""
+    if state.full && !unread && query == "" && page == 0 {
+        let head = if ids.is_empty() { empty.clone() } else { state.rows[ids[0]].id.clone() }
+        cursor = ",\"cursor\":\"$head\""
+    }
+    if after != "" {
+        let n = 0u64
+        while n < ids.len() && state.rows[ids[n]].id != after { n += 1 }
+        if n == ids.len() && after != empty { return "null" }
+        let rev: Vec<u64> = []
+        for j in 0..n { rev.push(ids[n - 1 - j]) }
+        ids = move rev
+    }
+    let items: Vec<str> = []
+    for j in offset..ids.len() {
+        let row = state.rows[ids[j]]
+        if query != "" && !std.text.ascii_lower_str("fixture@example.invalid ${row.subject}").contains(query)
+            && (!full_text || !"fixture body".contains(query)) { continue }
+        let id = if state.full { ",\"message_id\":\"${row.id}\"" } else { "" }
+        items.push("{\"From\":\"fixture@example.invalid\",\"Subject\":${std.json.encode(row.subject)},\"Date\":\"2025-01-01T00:00:00+00:00\",\"unread\":${row.unread}$id}")
+        if items.len() == limit {
+            if j + 1 < ids.len() && state.full {
+                if after != "" { cursor = ",\"cursor\":\"${row.id}\",\"more_new\":true" }
+                else { cursor.push(",\"next_offset\":${j + 1}") }
+            }
+            break
+        }
+    }
+    "{\"recent_only\":true,\"page\":$page,\"more_pages\":false,\"messages\":[${std.text.join(items, ",")}]$cursor}"
+}

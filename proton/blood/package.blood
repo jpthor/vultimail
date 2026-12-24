@@ -1,0 +1,6 @@
+Package {
+    name: "proton"
+    version: "0.1.0"
+    ffi: .Some { value: Ffi { symbols: ["vultimail_proton_call"] } }
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

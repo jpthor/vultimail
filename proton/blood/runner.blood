@@ -1,0 +1,55 @@
+namespace proton
+
+// Stateless local operations. No session files, environment, sockets or subprocesses.
+// A malformed or unsupported operation yields a null frame.
+fn sdk_frame(line: str) -> str {
+    let opts = std.json.ParseOptions { surrogates: .Reject }
+    let bytes = std.bytes.of_str(line)
+    let doc = std.json.Doc.parse_bytes_with(bytes.view_of(), opts) ?? std.json.Doc.new()
+    if doc.is_empty() { return "null" }
+    let root = doc.root()
+    if !root.is_object() || root.len() != 2 { return "null" }
+    let .Some(op) = root.get("op") else { return "null" }
+    let .Some(name) = op.as_str() else { return "null" }
+    let .Some(args) = root.get("args") else { return "null" }
+    if !args.is_object() { return "null" }
+    let fields = args.fields()
+    let keys = Set.new<str>()
+    while fields.next(args) is .Some(field) {
+        if !keys.insert(field.key_str()) { return "null" }
+    }
+    let reply = dispatch_native(name, args)
+    if reply.is_empty() || reply.len() > 8388608 { return "null" }
+    reply
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    sdk_loop() ?? 1
+}
+
+priv fn sdk_loop() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.new()
+    let frame = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut buf)? > 0 {
+        for b in buf.view_of() {
+            if b == 10 {
+                let reply = sdk_frame(frame.to_str() ?? "")
+                std.sys.Stdio.write_out("$reply\n")?
+                frame.clear()
+            } else {
+                if frame.len() >= 8388608 { return 2 }
+                frame.push_byte(b)
+            }
+        }
+        buf.clear()
+    }
+    if frame.is_empty() { 0 } else { 2 }
+}
+
+test "local SDK fails closed for invalid requests" {
+    for bad in ["", "[]", "null", "{}", "{", "{\"op\":true}", "{\"op\":\"unsupported\",\"args\":{}}"] {
+        assert sdk_frame(bad) == "null"
+    }
+    assert sdk_frame(r#"{"op":"provider.text","args":{"value":"x","limit":1,"l\u0069mit":2}}"#) == "null"
+    assert sdk_frame(r#"{"op":"provider.text","args":{"value":"hi\n!","limit":3}}"#) == "\"hi!\""
+}

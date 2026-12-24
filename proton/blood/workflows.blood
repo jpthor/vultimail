@@ -1,0 +1,250 @@
+namespace proton
+
+// Input headers contain owner-bound handles in place of remote identifiers.
+// Only an already scoped page can be supplied by the owner. A Bcc address is
+// usable for matching but is never projected in the returned header.
+@derive(std.Json)
+priv struct WorkflowHeader {
+    folder: str,
+    message_id: str,
+    sender: str,
+    to: Vec<str>,
+    cc: Vec<str>,
+    bcc: Vec<str>,
+    subject: str,
+    time: u64,
+    unread: bool,
+    attachments: u64,
+    conversation_id: str,
+}
+
+priv fn wf_project(row: WorkflowHeader) -> str {
+    let out = "{\"folder\":${std.json.encode(row.folder)},\"message_id\":${std.json.encode(row.message_id)}"
+    out.push(",\"sender\":${std.json.encode(row.sender)},\"to\":${std.json.encode(row.to)},\"cc\":${std.json.encode(row.cc)}")
+    out.push(",\"subject\":${std.json.encode(row.subject)},\"time\":${row.time},\"unread\":${row.unread},\"attachments\":${row.attachments}")
+    if row.conversation_id != "" { out.push(",\"conversation_id\":${std.json.encode(row.conversation_id)}") }
+    out.push("}")
+    out
+}
+
+priv fn wf_in(values: Vec<str>, target: str) -> bool {
+    for address in values {
+        if filter_fold(address) == target { return true }
+    }
+    false
+}
+
+@derive(std.Json)
+priv struct WorkflowPage {
+    folder: str,
+    page: u64,
+    limit: u64,
+    sender: str,
+    recipient: str,
+    subject: str,
+    attachments: str,
+    conversation_id: str,
+    rows: Vec<WorkflowHeader>,
+    raw_count: u64,
+}
+
+priv fn wf_matches(page: WorkflowPage, row: WorkflowHeader, source: str, target: str, subject: str) -> bool {
+    if source != "" && filter_fold(row.sender) != source { return false }
+    if target != "" && !wf_in(row.to, target) && !wf_in(row.cc, target) && !wf_in(row.bcc, target) { return false }
+    if !filter_fold(row.subject).contains(subject) { return false }
+    if page.conversation_id != "" && row.conversation_id != page.conversation_id { return false }
+    page.attachments == "any" || ((row.attachments != 0) == (page.attachments == "with"))
+}
+
+priv fn wf_search(page: WorkflowPage) -> str {
+    if page.folder == "" || page.page > 10000 || page.limit < 1 || page.limit > 100 || page.raw_count > page.limit || page.rows.len() > page.raw_count { return "" }
+    if page.sender != "" && !address_allowed(page.sender) { return "" }
+    if page.recipient != "" && !address_allowed(page.recipient) { return "" }
+    if page.attachments != "any" && page.attachments != "with" && page.attachments != "without" { return "" }
+    if std.text.char_count(page.subject) > 400 { return "" }
+    let source = filter_fold(page.sender)
+    let target = filter_fold(page.recipient)
+    let subject = filter_fold(page.subject)
+    let items: Vec<str> = []
+    for row in page.rows {
+        if row.folder != page.folder || row.message_id == "" { return "" }
+        if wf_matches(page, row, source, target, subject) { items.push(wf_project(row)) }
+    }
+    "{\"messages\":[${std.text.join(items, ",")}],\"more\":${page.raw_count == page.limit},\"page\":${page.page}}"
+}
+
+fn workflows_call(op: str, args: std.json.DocNode) -> str {
+    if op.starts_with("workflow.contacts_") || op == "workflow.snapshots" { return wf_contacts(op, args) }
+    if op == "workflow.send_preview" { return wf_preview(std.json.decode<WorkflowSend>(args.encode()) ?? { return "" }) }
+    if op == "workflow.thread" { return wf_thread(std.json.decode<WorkflowThread>(args.encode()) ?? { return "" }) }
+    if op == "workflow.search" {
+        return wf_search(std.json.decode<WorkflowPage>(args.encode()) ?? { return "" })
+    }
+    ""
+}
+
+// Each count includes blocked rows, which never enter the two scoped vectors.
+// Sorting all matching rows together retains the first folder on equal dates.
+@derive(std.Json)
+priv struct WorkflowThread {
+    folder: str,
+    conversation_id: str,
+    page: u64,
+    limit: u64,
+    raw_count: u64,
+    sent_count: u64,
+    rows: Vec<WorkflowHeader>,
+    sent: Vec<WorkflowHeader>,
+}
+priv struct ThreadEntry { age: u64, position: u64, header: str, sent: bool }
+
+priv fn wf_thread(t: WorkflowThread) -> str {
+    if t.conversation_id == "" || t.folder == "" || t.folder == "Sent" || t.limit == 0 || t.limit > 100 || t.page > 10000 { return "" }
+    if t.rows.len() > t.raw_count || t.sent.len() > t.sent_count || t.raw_count > t.limit || t.sent_count > t.limit { return "" }
+    let entries: Vec<ThreadEntry> = []
+    let more: Vec<str> = []
+    if t.raw_count == t.limit { more.push(t.folder.clone()) }
+    if t.sent_count == t.limit { more.push("Sent") }
+    for row in t.rows {
+        if row.folder != t.folder || row.message_id == "" { return "" }
+        if row.conversation_id == t.conversation_id {
+            entries.push(ThreadEntry { age: std.u64.MAX - row.time, position: entries.len(), header: wf_project(row), sent: false })
+        }
+    }
+    for row in t.sent {
+        if row.folder != "Sent" || row.message_id == "" { return "" }
+        if row.conversation_id == t.conversation_id {
+            entries.push(ThreadEntry { age: std.u64.MAX - row.time, position: entries.len(), header: wf_project(row), sent: true })
+        }
+    }
+    entries.sort_by_key { row => (row.age, row.position) }
+    let latest = "null"
+    let last_sent = "null"
+    let items: Vec<str> = []
+    for entry in entries {
+        if !entry.sent && latest == "null" { latest = entry.header.clone() }
+        if entry.sent && last_sent == "null" { last_sent = entry.header.clone() }
+        items.push(entry.header.clone())
+    }
+    let by_folder = "{${std.json.encode(t.folder)}:$latest,\"Sent\":$last_sent}"
+    "{\"messages\":[${std.text.join(items, ",")}],\"more_in\":${std.json.encode(more)},\"page\":${t.page},\"latest_on_page\":$by_folder}"
+}
+
+// The caller supplies the owner clock and the offset resolved from trusted
+// IANA zone data at the requested instant. Never accept those from a worker.
+// Restrict timestamps to whole seconds and explicit RFC 3339 offsets.
+priv fn wf_digits(s: str) -> i64 {
+    if s == "" { return -1 }
+    for b in std.bytes.of_str(s) {
+        if b < '0' || b > '9' { return -1 }
+    }
+    std.num.parse_i64(s) ?? -1
+}
+
+fn wf_stamp(iso: str, zone_offset: i64, now_ms: u64) -> i64 {
+    if iso.len() != 20 && iso.len() != 25 { return -1 }
+    for c in iso.chars() { if c > 127 { return -1 } }
+    if iso.byte(4) != '-' || iso.byte(7) != '-' || iso.byte(10) != 'T' || iso.byte(13) != ':' || iso.byte(16) != ':' { return -1 }
+    let year = wf_digits(iso[0..4])
+    let month = wf_digits(iso[5..7])
+    let day = wf_digits(iso[8..10])
+    let hour = wf_digits(iso[11..13])
+    let minute = wf_digits(iso[14..16])
+    let second = wf_digits(iso[17..19])
+    if year < 1970 || month < 1 || month > 12 || day < 1 || hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 59 { return -1 }
+    let offset = 0i64
+    if iso.len() == 20 {
+        if iso.byte(19) != 'Z' { return -1 }
+    } else {
+        let sign = iso.byte(19)
+        if (sign != '+' && sign != '-') || iso.byte(22) != ':' { return -1 }
+        let oh = wf_digits(iso[20..22])
+        let om = wf_digits(iso[23..25])
+        if oh < 0 || oh >= 24 || om < 0 || om >= 60 { return -1 }
+        offset = (60 * oh + om) * 60
+        if sign == '-' { offset = -offset }
+    }
+    if offset != zone_offset { return -1 }
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+    let feb = if leap { 29i64 } else { 28i64 }
+    let lengths: [i64; 12] = [31, feb, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+    if day > lengths[(month - 1).to_u64()] { return -1 }
+    let y = year - 1
+    let days = y * 365 + y / 4 - y / 100 + y / 400 - 719162 + day - 1
+    for i in 0..(month - 1).to_u64() { days += lengths[i] }
+    let stamp = days * 86400 + hour * 3600 + minute * 60 + second - offset
+    if stamp < 60 || now_ms > (stamp - 60).to_u64() * 1000 { return -1 }
+    stamp
+}
+
+// Reply-To has already passed MIME parsing and duplicate-header rejection.
+// The original sender is supplied as the single reply address when absent.
+@derive(std.Json)
+priv struct WorkflowSend {
+    grants: Vec<str>,
+    senders: Vec<str>,
+    own: Vec<str>,
+    sender: str,
+    subject: str,
+    body: str,
+    folder: str,
+    message_id: str,
+    recipients: Vec<str>,
+    reply: Vec<str>,
+    to: Vec<str>,
+    cc: Vec<str>,
+    send_at: str,
+    timezone: str,
+    zone_offset_seconds: i64,
+    now_ms: u64,
+}
+priv fn wf_add_addresses(values: Vec<str>, mut seen: Set<str>, mut output: Vec<str>, unique: bool) -> bool {
+    for value in values {
+        if !address_allowed(value) { return false }
+        if seen.insert(std.text.ascii_lower_str(value)) { output.push(value.clone()) }
+        else if unique { return false }
+        if output.len() > 25 { return false }
+    }
+    true
+}
+
+// A preview has no authority to send. The host must bind the complete preview,
+// account and resolved parent to a single-use review before any mutation.
+priv fn wf_preview(req: WorkflowSend) -> str {
+    if !req.grants.contains("send") || !req.senders.contains(req.sender) || !address_allowed(req.sender) { return "" }
+    if req.body == "" || req.body.len() > 100000 || req.body.contains(std.text.from_scalar(0)) { return "" }
+    let delayed = req.send_at != "" || req.timezone != ""
+    let stamp = 0i64
+    if delayed {
+        if !req.grants.contains("schedule") || req.timezone == "" || req.now_ms == 0 { return "" }
+        stamp = wf_stamp(req.send_at, req.zone_offset_seconds, req.now_ms)
+        if stamp < 0 { return "" }
+    }
+    let reply_all = req.message_id != ""
+    let seen = Set.new<str>()
+    let to: Vec<str> = []
+    let cc: Vec<str> = []
+    let subject = req.subject.clone()
+    if reply_all {
+        if !req.grants.contains("content") || !req.recipients.is_empty() || req.reply.is_empty() || req.folder == "" { return "" }
+        let _ = seen.insert(std.text.ascii_lower_str(req.sender))
+        for own in req.own {
+            if !address_allowed(own) { return "" }
+            let _ = seen.insert(std.text.ascii_lower_str(own))
+        }
+        if !wf_add_addresses(req.reply, mut seen, mut to, false) ||
+           !wf_add_addresses(req.to, mut seen, mut to, false) ||
+           !wf_add_addresses(req.cc, mut seen, mut cc, false) { return "" }
+        if to.is_empty() { to = move cc; cc = [] }
+        if !filter_fold(subject).starts_with("re:") { subject = "Re: $subject" }
+    } else {
+        if !delayed || !req.reply.is_empty() || !req.to.is_empty() || !req.cc.is_empty() ||
+           !wf_add_addresses(req.recipients, mut seen, mut to, true) { return "" }
+    }
+    if subject == "" || clean_text(subject, 400) != subject || to.is_empty() || to.len() + cc.len() > 25 { return "" }
+    let out = "{\"sender\":${std.json.encode(req.sender)},\"to\":${std.json.encode(to)},\"cc\":${std.json.encode(cc)}"
+    out.push(",\"subject\":${std.json.encode(subject)},\"body\":${std.json.encode(req.body)},\"reply_all\":$reply_all")
+    out.push(",\"message_id\":${std.json.encode(req.message_id)},\"folder\":${std.json.encode(req.folder)}")
+    out.push(",\"send_at\":${std.json.encode(req.send_at)},\"timezone\":${std.json.encode(req.timezone)},\"delivery_time\":$stamp}")
+    out
+}
