@@ -2,6 +2,7 @@ namespace proton
 
 fn drive_operation(op: str, args: std.json.DocNode) -> bool {
     match op {
+        "list_drive_acl" | "manage_drive_acl" => true,
         "list_file_versions" | "snapshot_file" | "restore_file_version" |
         "list_share_destinations" | "list_shared_files" | "share_file" | "unshare_file" => true,
         "probe" => provider_string(args,"service")=="drive",
@@ -13,6 +14,7 @@ fn drive_operation(op: str, args: std.json.DocNode) -> bool {
 
 fn drive_permitted(grants: Vec<str>, op: str) -> bool {
     match op {
+        "list_drive_acl" | "manage_drive_acl" => drive_copy_scope(grants) && grants.contains("shares") && grants.contains("acl"),
         "list_file_versions" | "snapshot_file" | "restore_file_version" => drive_copy_scope(grants) && grants.contains("tree_write"),
         "list_share_destinations" | "list_shared_files" | "share_file" | "unshare_file" => drive_copy_scope(grants) && grants.contains("shares"),
         "probe" | "drive" => true,
@@ -174,6 +176,7 @@ fn drive_change(mut a: Account, op: str, args: std.json.DocNode) -> str needs { 
 fn drive_request(mut a: Account, op: str, args: std.json.DocNode) -> str needs { Vault, ProtonCurl, std.sys.Random } {
     if a.failed || a.drive_root=="" || !drive_permitted(a.drive_grants,op) {return "null"}
     match op {
+        "list_drive_acl" | "manage_drive_acl" => drive_acl(mut a,op,args),
         "probe" | "drive" | "search_files" => drive_listing(mut a,op,args),
         "rename_file" | "trash_file" | "create_folder" => drive_change(mut a,op,args),
         "download_file" => {
@@ -205,9 +208,10 @@ struct DriveAccess {
     edit: bool = false,
     versions: bool = false,
     shares: bool = false,
+    acl: bool = false,
 }
 @derive(Copy)
-enum DriveAction { Tree, Download, Upload, Edit, Versions, Shares }
+enum DriveAction { Tree, Download, Upload, Edit, Versions, Shares, Acl }
 struct DriveModel {}
 
 impl verify.Model<DriveAccess,DriveAction> for DriveModel {
@@ -219,6 +223,7 @@ impl verify.Model<DriveAccess,DriveAction> for DriveModel {
         out.push(.Edit)
         out.push(.Versions)
         out.push(.Shares)
+        out.push(.Acl)
     }
     fn step(_m: Self,state: DriveAccess,action: DriveAction) -> Option<DriveAccess> {
         let next=state
@@ -228,6 +233,7 @@ impl verify.Model<DriveAccess,DriveAction> for DriveModel {
             .Upload => {next.upload = !state.upload},
             .Edit => {next.edit = !state.edit},
             .Versions => {next.versions = !state.versions},
+            .Acl => {next.acl = !state.acl},
             .Shares => {next.shares = !state.shares},
         }
         .Some(next)
@@ -239,8 +245,14 @@ impl verify.Model<DriveAccess,DriveAction> for DriveModel {
         if state.upload {grants.push("upload")}
         if state.edit {grants.push("file_edit")}
         if state.versions {grants.push("tree_write")}
+        if state.acl {grants.push("acl")}
         if state.shares {grants.push("shares")}
         let copy=state.tree && state.download && state.upload && state.edit
+        for name in ["list_drive_acl","manage_drive_acl"] {
+            if drive_permitted(grants,name)!=(copy && state.shares && state.acl) {
+                broken.push(verify.FailureId.invariant("drive",.Custom("ACL requires separate approval")))
+            }
+        }
         for name in ["list_share_destinations","list_shared_files","share_file","unshare_file"] {
             if drive_permitted(grants,name)!=(copy && state.shares) {
                 broken.push(verify.FailureId.invariant("drive",.Custom("incorrect sharing scope")))
@@ -266,5 +278,5 @@ impl verify.Model<DriveAccess,DriveAction> for DriveModel {
 
 test "Drive grants remain independent through every policy change" {
     let graph=verify.spec<DriveModel,DriveAccess,DriveAction>(DriveModel {}).explore(verify.ExploreOptions {})
-    assert graph.is_exhausted() && graph.states_len()==64 && graph.generated_edges()==384
+    assert graph.is_exhausted() && graph.states_len()==128 && graph.generated_edges()==896
 }

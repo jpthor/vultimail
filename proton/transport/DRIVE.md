@@ -1,17 +1,17 @@
 # Native Drive sharing and file versions
 
-The authenticated owner implements the seven Drive sharing and versioning
+The authenticated owner implements Drive membership, copy sharing and versioning
 operations in the [MCP catalog](../../blood/catalog.blood). Sharing publishes
 a new encrypted copy in an existing dedicated shared folder. Versioning
-uses the VultiMail snapshot directory. These workflows leave Proton ACLs,
-public links and the provider's internal revision history unchanged.
+uses the VultiMail snapshot directory. Direct access control has its own
+grant. Public links and provider revision history remain unchanged.
 
 ## Owner policy
 
 The [owner policy](../AUTHENTICATED.md) and worker configuration each need
 the relevant grants. Both `shares` and `tree_write` require `tree`,
-`download`, `upload` and `file_edit`. Grant them independently. Membership
-and audience management are owner responsibilities.
+`download`, `upload` and `file_edit`. Grant them independently. Owner approval is
+required for each audience change.
 
 An example fragment for a private folder and a separately shared folder
 is shown below. Configure only the alias and exact destination that the
@@ -49,6 +49,41 @@ Drive share. Only aliases are returned by `list_share_destinations`.
    parent, link, filename and active revision before moving the copy to
    Trash. Anyone who already downloaded it can keep it.
 
+## Direct access control
+
+The owner can enable the separate `acl` grant in both policies in addition
+to `shares` and its prerequisites. It allows the bot to review and change
+membership for every configured alias. Each target must already be the
+root of a standard share owned by the active address. Granting access may
+expose **all existing and future files under that folder**.
+
+1. Use `list_drive_acl` with the approved `destination` alias. Check the owner,
+   members, pending invitations and number of public links. Link secrets
+   are excluded. Check other access paths separately, including inherited
+   access and public links.
+2. Call `manage_drive_acl` with the same destination, the exact `email`, and
+   an `action` of `grant`, `change` or `revoke`. Choose `viewer` or `editor` as
+   the `role` for grants and changes. Omit role for revocation. A grant
+   sends an invitation upon confirmation. The preview identifies the
+   invitation type and the complete directly listed audience. No request
+   may change the owner's own access, an administrator or an ambiguous entry.
+3. Obtain explicit owner approval for that exact preview and invitation,
+   then repeat the request with its single-use `confirmation` within five
+   minutes. A new review or listing clears the pending approval. Changes
+   to the share, target key, audience, role or invitation type invalidate
+   confirmation. Each write is submitted once. Re-list to verify the
+   outcome, especially after any error. There is no atomic provider-side
+   compare-and-swap and revocation cannot recall downloaded files.
+
+The [Drive API client](https://github.com/ProtonDriveApps/sdk/blob/main/client/js/src/internal/sharing/apiService.ts)
+defines separate member and invitation routes. The native owner uses the
+[Drive signing contexts](https://github.com/ProtonDriveApps/sdk/blob/main/client/js/src/crypto/driveCrypto.ts)
+for both Proton and external invitations. External invitations require
+explicit external classification and an empty key list. The owner checks
+the share passphrase signature and uses the provider's returned public key
+for internal invitations. It does not independently verify key transparency.
+Creating a share or public link and transferring ownership are unsupported.
+
 ## Versions
 
 `snapshot_file` validates the reviewed source and creates a timestamped,
@@ -68,8 +103,10 @@ ETags expire on owner restart. Provider changes can race the final check
 and write. A failed upload can leave a partial draft. Inspect the result
 before any retry.
 
-Blood verification explores all 64 combinations of the six Drive grants
-and all 384 single-grant changes. The synthetic encrypted integration
+Blood verification explores all 128 combinations of the seven Drive grants
+and all 896 single-grant changes. The synthetic encrypted integration
 tests cover listing, publication, rejection of stale handles and unsafe
-paths, removal, snapshots and restoration to a new file. Live Proton
+paths, removal, snapshots and restoration to a new file. The Go mock suite
+checks ACL changes, stale approvals, replay, administrator protection
+and invitation signatures. Live Proton
 interoperability remains unverified.

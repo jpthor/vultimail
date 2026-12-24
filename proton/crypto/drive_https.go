@@ -53,6 +53,8 @@ static long driveTransferC(char *url,char *method,char *uid,char *auth,char *dat
         DSET(CURLOPT_CUSTOMREQUEST,method);
         DSET(CURLOPT_POSTFIELDSIZE,(long)n);
         DSET(CURLOPT_POSTFIELDS,data);
+    } else if(*uid && !strcmp(method,"DELETE")) {
+        DSET(CURLOPT_CUSTOMREQUEST,"DELETE");
     } else if(n) {
         mime=curl_mime_init(c);
         if(!mime) goto done;

@@ -1,0 +1,172 @@
+namespace proton
+
+struct DriveAcl {
+    view:str,
+    digest:str,
+    record:str,
+    old:str,
+    kind:str,
+}
+
+fn drive_role(mask:u64) -> str {
+    match mask {4=>"viewer",6=>"editor",22=>"admin",_=>""}
+}
+
+fn drive_acl_action(action:str,role:str,old:str) -> bool {
+    let writable=role=="viewer" || role=="editor"
+    let mutable=old=="viewer" || old=="editor"
+    match action {
+        "grant" => writable && old=="",
+        "change" => mutable && writable && old!=role,
+        "revoke" => mutable && role=="",
+        _ => false,
+    }
+}
+
+// Keep opaque identifiers, key packets, URL tokens and private paths out
+// of both the listing and the confirmation response.
+priv fn drive_audience(mut a:Account,node:DriveNode,alias:str,email:str) -> Option<DriveAcl>
+    needs { Vault, ProtonCurl, std.sys.Random } {
+    let entries:Vec<str>=[]
+    let ids=Set.new<str>()
+    let seen=Set.new<str>()
+    let record=""
+    let kind=""
+    let old=""
+    let binding:Vec<str>=[node.id.clone(),node.shared.clone(),node.address_id.clone(),node.email.clone(),a.expected.clone()]
+    for table in ["members","invitations","external-invitations"] {
+        let raw=drive_api(mut a,"/drive/v2/shares/${node.shared}/$table","GET","")
+        let doc=obj(raw)
+        if doc.is_empty() {return .None}
+        let key=if table=="members" {"Members"} else if table=="invitations" {"Invitations"} else {"ExternalInvitations"}
+        let root=doc.root()
+        let .Some(rows)=root.get(key) else {return .None}
+        if !rows.is_array() || rows.len()>500 || root.get("More").is_some() || root.get("AnchorID").is_some() {return .None}
+        binding.push(fixture_digest(raw))
+        let iter=rows.elems()
+        while iter.next(rows) is .Some(row) {
+            let addr=provider_string(row,if table=="members" {"Email"} else {"InviteeEmail"})
+            let id=provider_string(row,if table=="members" {"MemberID"} else if table=="invitations" {"InvitationID"} else {"ExternalInvitationID"})
+            let role=drive_role(unsigned_arg(row,"Permissions",0))
+            if !address_allowed(addr) || !valid_handle(id) || role=="" || !ids.insert("$table/$id") || !seen.insert(filter_fold(addr)) {return .None}
+            if row.get("ShareID").is_some() && provider_string(row,"ShareID")!=node.shared {return .None}
+            if filter_fold(addr)==filter_fold(email) {
+                if addr!=email {return .None}
+                record="$table/$id"
+                old=role.clone()
+                kind=table.clone()
+            }
+            entries.push("{\"email\":${quoted(addr)},\"role\":\"$role\",\"type\":\"$table\"}")
+        }
+    }
+    let urls=obj(drive_api(mut a,"/drive/shares/${node.shared}/urls","GET",""))
+    if urls.is_empty() {return .None}
+    let .Some(links)=urls.root().get("ShareURLs") else {return .None}
+    if !links.is_array() || links.len()>100 {return .None}
+    binding.push(fixture_digest(links.encode()))
+    let view="\"destination\":${quoted(alias)},\"owner\":${quoted(node.email)},\"access\":[${std.text.join(entries,",")}],\"public_links\":${links.len()}"
+    .Some(DriveAcl {view:move view,record:move record,old:move old,kind:move kind,digest:fixture_digest(std.json.encode(binding))})
+}
+
+struct DriveInvitation {
+    kind:str, body:str, digest:str,
+}
+
+priv fn drive_invitation(mut a:Account,node:DriveNode,meta:std.json.DocNode,email:str,mask:u64) -> Option<DriveInvitation>
+    needs { Vault, ProtonCurl, std.sys.Random } {
+    let info=obj(fetch(mut a,"/core/v4/keys?Email=${mail_query(email)}"))
+    if info.is_empty() {return .None}
+    let recipient=unsigned_arg(info.root(),"RecipientType",0)
+    let .Some(keys)=info.root().get("Keys") else {return .None}
+    if !keys.is_array() || keys.len()>64 {return .None}
+    let external=recipient==2 && keys.len()==0
+    let armor=""
+    if !external {
+        if recipient!=1 {return .None}
+        let .Some(top)=keys.at(0) else {return .None}
+        armor=provider_string(top,"PublicKey")
+        if armor=="" {return .None}
+    }
+    let pass=provider_string(meta,"Passphrase")
+    let sig=provider_string(meta,"PassphraseSignature")
+    if pass=="" || sig=="" {return .None}
+    let payload=drive_rpc("invite","\"Node\":${node.signer},\"Data\":${quoted(pass)},\"Hash\":${quoted(sig)},\"Name\":${quoted(email)},\"Public\":${quoted(armor)},\"External\":$external")
+    if payload.len()<3 {return .None}
+    let inviter=if external {"\"InviterAddressID\":${quoted(node.address_id)}"} else {"\"InviterEmail\":${quoted(node.email)}"}
+    let name=if external {"ExternalInvitation"} else {"Invitation"}
+    let kind=if external {"external-invitations"} else {"invitations"}
+    let body="{\"$name\":{$inviter,\"InviteeEmail\":${quoted(email)},\"Permissions\":$mask,${payload[1..payload.len()]},\"EmailDetails\":{}}"
+    .Some(DriveInvitation {kind:kind.clone(),body:move body,digest:fixture_digest(armor)})
+}
+
+fn drive_acl(mut a:Account,op:str,args:std.json.DocNode) -> str needs { Vault, ProtonCurl, std.sys.Random } {
+    let prior=RuleReview {token:a.drive_review.token.clone(),snapshot:a.drive_review.snapshot.clone(),until:a.drive_review.until}
+    a.drive_review=RuleReview {}
+    let listing=op=="list_drive_acl"
+    if listing && !owner_fields(args,["destination"]) {return "null"}
+    if !listing && !owner_fields(args,["destination","action","email","role","confirmation"]) {return "null"}
+    for key in ["destination","action","email","role","confirmation"] {
+        if args.get(key) is .Some(v) && !v.is_str() {return "null"}
+    }
+    let alias=provider_string(args,"destination")
+    let path=a.drive_shares.get(alias) ?? {return "null"}
+    let token=provider_string(args,"confirmation")
+    if token!="" && (std.perf.now_ns()>=prior.until || !std.crypto.ct_eq(token,prior.token)) {return "null"}
+    let email=provider_string(args,"email")
+    if !listing && !address_allowed(email) {return "null"}
+    let .Some(node)=drive_absolute_folder(mut a,path) else {return "null"}
+    if !valid_handle(node.shared) || node.shared==node.share {return "null"}
+    let share=obj(drive_api(mut a,"/drive/shares/${node.shared}","GET",""))
+    if share.is_empty() {return "null"}
+    let meta=share.root()
+    if provider_string(meta,"LinkID")!=node.id || provider_string(meta,"ShareID")!=node.shared ||
+       unsigned_arg(meta,"Type",0)!=2 || provider_string(meta,"AddressID")!=node.address_id ||
+       filter_fold(provider_string(meta,"Creator"))!=filter_fold(node.email) {return "null"}
+    let .Some(acl)=drive_audience(mut a,node,alias,email) else {return "null"}
+    if listing {return "{${acl.view}}"}
+    let addresses=obj(a.addresses)
+    if addresses.is_empty() {return "null"}
+    let ai=addresses.root().elems()
+    while ai.next(addresses.root()) is .Some(address) {
+        if filter_fold(provider_string(address,"Email"))==filter_fold(email) {return "null"}
+    }
+    let action=provider_string(args,"action")
+    let role=provider_string(args,"role")
+    if !drive_acl_action(action,role,acl.old) {return "null"}
+    let mask=if role=="editor" {6u64} else {4u64}
+    let method=if action=="grant" {"POST"} else if action=="change" {"PUT"} else {"DELETE"}
+    let route=acl.record.clone()
+    let kind=acl.kind.clone()
+    let body=if action=="change" {"{\"Permissions\":$mask}"} else {""}
+    let digest=""
+    if action=="grant" {
+        let .Some(invitation)=drive_invitation(mut a,node,meta,email,mask) else {return "null"}
+        route=invitation.kind.clone()
+        kind=invitation.kind.clone()
+        digest=invitation.digest.clone()
+        body=invitation.body.clone()
+    }
+    let view="${acl.view},\"action\":\"$action\",\"email\":${quoted(email)},\"previous_role\":\"${acl.old}\",\"role\":\"$role\",\"type\":\"$kind\""
+    let fields:Vec<str>=[acl.digest.clone(),view.clone(),path.clone(),route.clone(),digest.clone(),fixture_digest(meta.encode())]
+    let snapshot=fixture_digest(std.json.encode(fields))
+    if token=="" {
+        let nonce=owner_nonce() ?? {return "null"}
+        a.drive_review=RuleReview {token:nonce.clone(),snapshot:move snapshot,until:std.perf.now_ns()+300000000000}
+        return "{$view,\"requires_confirmation\":true,\"expires_in\":300,\"confirmation\":\"$nonce\"}"
+    }
+    if !review_valid(prior,std.perf.now_ns(),token,snapshot) {return "null"}
+    let reply=drive_api(mut a,"/drive/v2/shares/${node.shared}/$route",method,body)
+    if !drive_success(reply,"") {return "null"}
+    "{\"submitted\":true,\"action\":\"$action\",\"destination\":${quoted(alias)},\"email\":${quoted(email)},\"role\":\"$role\"}"
+}
+
+test "Drive ACL role transitions cannot promote to admin or mutate an admin" {
+    assert drive_acl_action("grant","viewer","")
+    assert drive_acl_action("change","editor","viewer")
+    assert drive_acl_action("revoke","","editor")
+    for role in ["","viewer","editor","admin","owner"] {
+        assert !drive_acl_action("change",role,"admin")
+        assert !drive_acl_action("grant","admin",role)
+        assert !drive_acl_action("revoke",role,"admin")
+    }
+}

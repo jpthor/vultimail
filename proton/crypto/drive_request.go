@@ -18,6 +18,9 @@ type driveWire struct {
 var driveRead = regexp.MustCompile(`^/drive/shares(/[a-zA-Z0-9_=-]{1,512}(/(links/[a-zA-Z0-9_=-]{1,512}(/revisions/[a-zA-Z0-9_=-]{1,512}/verification)?|folders/[a-zA-Z0-9_=-]{1,512}/children\?Page=[0-9]{1,3}&PageSize=100|files/[a-zA-Z0-9_=-]{1,512}/revisions/[a-zA-Z0-9_=-]{1,512}\?FromBlockIndex=[0-9]{1,3}&PageSize=50))?)?$`)
 var drivePost = regexp.MustCompile(`^/drive/(blocks|shares/[a-zA-Z0-9_=-]{1,512}/(files|folders|folders/[a-zA-Z0-9_=-]{1,512}/trash_multiple))$`)
 var drivePut = regexp.MustCompile(`^/drive/shares/[a-zA-Z0-9_=-]{1,512}/(links/[a-zA-Z0-9_=-]{1,512}/rename|files/[a-zA-Z0-9_=-]{1,512}/revisions/[a-zA-Z0-9_=-]{1,512})$`)
+var driveAudience = regexp.MustCompile(`^/drive/(v2/shares/[a-zA-Z0-9_=-]{1,512}/(members|invitations|external-invitations)|shares/[a-zA-Z0-9_=-]{1,512}/urls)$`)
+var driveInvite = regexp.MustCompile(`^/drive/v2/shares/[a-zA-Z0-9_=-]{1,512}/(invitations|external-invitations)$`)
+var driveMember = regexp.MustCompile(`^/drive/v2/shares/[a-zA-Z0-9_=-]{1,512}/(members|invitations|external-invitations)/[a-zA-Z0-9_=-]{1,512}$`)
 var driveHost = regexp.MustCompile(`^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+(proton\.me|protonmail\.ch|protonusercontent\.com)$`)
 
 func drivePrintable(value string) bool {
@@ -70,15 +73,19 @@ func driveHTTP(r *Request) []byte {
 	}
 	switch q.Method {
 	case "GET":
-		if !driveRead.MatchString(q.Route) || q.Body != nil {
+		if (!driveRead.MatchString(q.Route) && !driveAudience.MatchString(q.Route)) || q.Body != nil {
 			return nil
 		}
 	case "POST":
-		if !drivePost.MatchString(q.Route) || len(q.Body) == 0 || q.Body[0] != '{' {
+		if (!drivePost.MatchString(q.Route) && !driveInvite.MatchString(q.Route)) || len(q.Body) == 0 || q.Body[0] != '{' {
+			return nil
+		}
+	case "DELETE":
+		if !driveMember.MatchString(q.Route) || q.Body != nil {
 			return nil
 		}
 	case "PUT":
-		if !drivePut.MatchString(q.Route) || len(q.Body) == 0 || q.Body[0] != '{' {
+		if (!drivePut.MatchString(q.Route) && !driveMember.MatchString(q.Route)) || len(q.Body) == 0 || q.Body[0] != '{' {
 			return nil
 		}
 	default:

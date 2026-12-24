@@ -7,6 +7,7 @@ fn drive_copy_scope(grants:Vec<str>) -> bool {
 fn drive_share_policy(cfg:std.json.DocNode,root:str,grants:Vec<str>) -> Option<Map<str,str>> {
     let result=Map.new<str,str>()
     let shares=grants.contains("shares")
+    if grants.contains("acl") && !shares {return .None}
     if (shares || grants.contains("tree_write")) && !drive_copy_scope(grants) {return .None}
     if root!="/" && !drive_path(root) {return .None}
     if !shares {

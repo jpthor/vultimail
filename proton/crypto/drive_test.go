@@ -91,7 +91,17 @@ func TestDriveFixture(t *testing.T) {
 		newFolder := func(name, id, keyName, key string, parent, child *pgp.KeyRing) record {
 			return record{"State": 1, "Type": 1, "LinkID": id, "Name": driveWrap(parent, []byte(name), address), "NodeKey": key, "NodePassphrase": driveWrap(parent, []byte("pass-"+keyName), nil), "FolderProperties": record{"NodeHashKey": driveWrap(child, []byte("folder-hash"), child)}}
 		}
-		write("/drive/shares/S/folders/R/children?Page=0&PageSize=100", record{"Links": []record{folder, newFolder("Public", "P", "public", public, node, audience)}})
+		published := newFolder("Public", "P", "public", public, node, audience)
+		published["SharingDetails"] = record{"ShareID": "A"}
+		write("/drive/shares/S/folders/R/children?Page=0&PageSize=100", record{"Links": []record{folder, published}})
+		write("/drive/shares/A", record{"Type": 2, "ShareID": "A", "LinkID": "P", "Creator": email, "AddressID": "addr", "Key": share, "Passphrase": driveWrap(address, []byte("pass-share"), nil), "PassphraseSignature": driveSign(address, []byte("pass-share"))})
+		write("/drive/v2/shares/A/members", record{"Members": []record{{"Email": "read@example.invalid", "Permissions": 4, "MemberID": "READ"}, {"Email": "admin@example.invalid", "Permissions": 22, "MemberID": "ADMIN"}}})
+		write("/drive/v2/shares/A/invitations", record{"Invitations": []record{{"InviteeEmail": "pending@example.invalid", "Permissions": 6, "InvitationID": "WAIT"}}})
+		write("/drive/v2/shares/A/external-invitations", record{"ExternalInvitations": []record{}})
+		write("/drive/shares/A/urls", record{"ShareURLs": []record{{"Token": "hidden-link"}}})
+		keys := fixture[*pgp.Key](t)(pgp.NewKeyFromArmored(leaf))
+		pub := fixture[string](t)(keys.GetArmoredPublicKey())
+		save("keys.json", driveJSON(record{"Code": 1000, "RecipientType": 1, "Keys": []record{{"PublicKey": pub}}}))
 		file["Name"] = driveWrap(sub, []byte("sample.txt"), address)
 		file["NodePassphrase"] = driveWrap(sub, []byte("pass-file"), nil)
 		write("/drive/shares/S/folders/F/children?Page=0&PageSize=100", record{"Links": []record{file, newFolder("VultiMail Versions", "T", "versions", versions, sub, archive)}})

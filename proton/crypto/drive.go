@@ -20,6 +20,8 @@ type driveArgs struct {
 	Kind                         string
 	Node, Signer                 driveKey
 	Data, Name, Hash             string
+	Public                       string
+	External                     bool
 	Names                        []string
 	Packet, Block, Code, Session []byte
 	Chunks                       [][]byte
@@ -249,6 +251,8 @@ func driveCrypto(r *Request) []byte {
 	}
 	defer node.ClearPrivateParams()
 	switch q.Kind {
+	case "invite":
+		return driveInvitation(node, &q)
 	case "open":
 		plain := driveOpen(node, q.Data)
 		if len(plain) == 0 || len(plain) > 8192 {
