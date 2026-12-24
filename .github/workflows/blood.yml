@@ -1,5 +1,8 @@
 name: Native Linux
 on:
+  push:
+    branches: [blood/native-proton-dav]
+    paths-ignore: ['benchmarks/*.jsonl', 'benchmarks/*.md']
   pull_request:
   workflow_dispatch:
 permissions:
@@ -22,6 +25,7 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+          fetch-depth: 0
       - uses: actions/setup-go@v6
         with:
           go-version-file: proton/crypto/go.mod
@@ -49,3 +53,37 @@ jobs:
           sudo bash tests/native_access_linux.sh --disposable-guest
           tar -xzf dist/vultimail-native-linux-${{ matrix.arch }}.tar.gz
           sudo bash tests/native_upgrade_linux.sh --disposable-guest "$PWD/vultimail-native"
+      - name: Collect verified suite
+        run: |
+          mkdir -p "$RUNNER_TEMP/verified"
+          cd "$RUNNER_TEMP/vultimail-source"
+          sha256sum --check dist/*.tar.gz.sha256
+          name=vultimail-suite-linux-${{ matrix.arch }}.tar.gz
+          cp dist/vultimail-native-linux-${{ matrix.arch }}.tar.gz "$RUNNER_TEMP/verified/$name"
+          cd "$RUNNER_TEMP/verified"
+          sha256sum "$name" > "$name.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: suite-linux-${{ matrix.arch }}
+          path: ${{ runner.temp }}/verified
+          if-no-files-found: error
+          compression-level: 0
+      - name: Measure synthetic workloads against the archived reference
+        if: github.event_name == 'push'
+        run: |
+          sudo apt-get install -y python3-venv
+          base="$RUNNER_TEMP/reference"
+          mkdir "$base"
+          git archive 195265958c3f61767e6c6c63e4c0b947a04f9029 -- requirements.txt requirements-dav.txt requirements-protonlite.txt | tar xf - -C "$base"
+          for env in owner dav; do python3 -m venv "$base/$env"; done
+          "$base/owner/bin/python" -m pip install --require-hashes --only-binary=:all: -r "$base/requirements.txt" -r "$base/requirements-protonlite.txt"
+          "$base/dav/bin/python" -m pip install --require-hashes --only-binary=:all: -r "$base/requirements-dav.txt"
+          "$RUNNER_TEMP/vultimail-source/proton/native.sh"
+          benchmarks/audit-linux.sh "$RUNNER_TEMP/vultimail-source" "$base/owner/bin/python" "$base/dav/bin/python" > "$RUNNER_TEMP/results.jsonl"
+          test "$(wc -l < "$RUNNER_TEMP/results.jsonl")" -eq 9
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push'
+        with:
+          name: timings-linux-${{ matrix.arch }}
+          path: ${{ runner.temp }}/results.jsonl
+          if-no-files-found: error
