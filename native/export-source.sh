@@ -7,7 +7,8 @@ out=dist/vultimail-native-source.tar.gz
 tmp=$(mktemp -d dist/.source.XXXXXXXX)
 trap 'rm -rf "$tmp"' EXIT
 git archive --format=tar --prefix=vultimail-source/ HEAD -- \
-    AGENTS.md README.md CONNECTOR.md mcp.example.json check-mail.sh install.sh install-ubuntu.sh native \
+    AGENTS.md README.md CONNECTOR.md WORKFLOWS.md BACKUP.md PROTONLITE.md SYNC.md DAV.md HEADLESS.md IMPORT.md ENROLLMENT.md \
+    mcp.example.json check-mail.sh install.sh install-ubuntu.sh native \
     'blood/*.blood' blood/AGENTS.md blood/README.md blood/build-linux.sh blood/verify-linux.sh dav-blood \
     proton/{aliases,authenticated,blood,crypto,vmdb,vmhttp,deploy,transport,LICENSE,README.md,AUTHENTICATED.md,ENROLLMENT.md,native.sh,owner-entry.txt} \
     deploy/PROTONLITE-NOTICES.md \
