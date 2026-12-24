@@ -75,7 +75,7 @@ dest="$PWD/$stage/check"
 [[ -x $stage/check/home/fixture/.local/libexec/vultimail-auth ]]
 [[ -x $stage/check/opt/vultimail-native/libexec/vultimail-blood && -x $stage/check/opt/vultimail-native/libexec/vultimail-tools ]]
 archive="dist/vultimail-native-linux-$arch.tar.gz"
-tar --owner=0 --group=0 --numeric-owner --sort=name --mtime=@0 -C "$stage" -cf - vultimail-native | gzip -n > "$stage/package"
+tar --owner=0 --group=0 --numeric-owner --sort=name --mtime=@0 -C "$stage" -cf - vultimail-native | gzip -9n > "$stage/package"
 mkdir "$stage/extracted"
 tar -xzf "$stage/package" -C "$stage/extracted"
 native/check-package.sh "$stage/extracted/vultimail-native"

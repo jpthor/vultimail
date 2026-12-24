@@ -10,5 +10,5 @@ if [[ " $* " == *" --check "* ]]; then
     blood test --asan
     blood test --release
 fi
-blood build vmdb --emit staticlib --rt-prefix vmdb --release \
+blood build vmdb --emit staticlib --rt-prefix vmdb --release --opt z \
     --emit-header ../build/vmdb.h -o ../build/libvmdb.a

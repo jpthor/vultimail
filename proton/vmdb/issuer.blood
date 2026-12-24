@@ -1,0 +1,21 @@
+namespace vmdb
+
+// A single reader snapshot for settings. Never cache the seed or a file handle
+// between requests. The writer still owns first enrollment and all mutations.
+fn read_seed(path:str,mut out:[u8]) -> bool needs {std.sys.Fs} {
+    if out.len()!=32 {return false}
+    let db=bsqlite.Database.open(path) ?? return false
+    defer bsqlite.Database.close(move db)
+    let rows=db.query("SELECT secret FROM issuer WHERE id=1 LIMIT 2") ?? return false
+    if rows.len()!=1 {return false}
+    let .Some(value)=rows.cell(0,0) else {return false}
+    let .Blob(seed)=value else {return false}
+    if seed.len()!=32 {return false}
+    std.slice.copy_from(mut out,seed.view_of())==32
+}
+
+@export("bsqlite_read_seed")
+pub fn issuer(path:[u8],mut out:[u8]) -> bool {
+    let name=std.text.from_utf8_slice(path) ?? return false
+    provide {std.sys.SystemFs} {read_seed(name,mut out)}
+}

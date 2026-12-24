@@ -9,3 +9,11 @@ test "DAV transactions roll back and address uniqueness uses NOCASE" {
     assert vmdb.c_bs_exec(db, b"INSERT INTO members VALUES('two','a@example.org','x')") == bsqlite.ABI_OK
     assert vmdb.c_bs_exec(db, b"INSERT INTO members VALUES('one','A@example.org','x')") == bsqlite.ABI_CONSTRAINT
 }
+
+test "issuer snapshots reject a missing database and a short output buffer" {
+    let out:Vec<u8>=[1,2,3]
+    assert !vmdb.issuer(b":memory:",mut out.view_of_mut())
+    assert out[0]==1 && out[1]==2 && out[2]==3
+    let full=std.bytes.Bytes.zeroed(32)
+    assert !vmdb.issuer(b":memory:",mut full.slice_mut(0,32))
+}

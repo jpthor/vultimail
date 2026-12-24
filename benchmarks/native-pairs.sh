@@ -7,10 +7,12 @@ after=$(realpath "$2")
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 export GOWORK=off
-# Keep test sources out of each build and inject identical database work.
+# Keep test sources out of each build and measure the issuer lookup used by each revision.
 for side in before after; do
     root=${!side}
-    printf '{"Replace":{"%s/proton/crypto/perf_test.go":"%s/native-db.go.txt"}}' "$root" "$here" >"$tmp/$side.json"
+    driver=native-db.go.txt
+    if grep -q '^func currentIssuer(' "$root/proton/crypto/dav_invite.go"; then driver=current-db.go.txt; fi
+    printf '{"Replace":{"%s/proton/crypto/perf_test.go":"%s/%s"}}' "$root" "$here" "$driver" >"$tmp/$side.json"
     go -C "$root/proton/crypto" test -overlay="$tmp/$side.json" -tags vmfixture -c -o "$tmp/$side"
 done
 # Use the same gateway fixture and validate every status, owner call and response.

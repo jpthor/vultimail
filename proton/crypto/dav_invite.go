@@ -143,18 +143,24 @@ type inviteRequest struct {
 	Issued                                       int64
 }
 
-func openInviteStore(path string) *inviteStore {
+func privateInviteFile(path string) bool {
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0600)
 	if err != nil {
-		return nil
+		return false
 	}
 	info, err := f.Stat()
 	f.Close()
 	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0600 {
-		return nil
+		return false
 	}
 	st := info.Sys().(*syscall.Stat_t)
 	if int(st.Uid) != os.Geteuid() || st.Nlink != 1 {
+		return false
+	}
+	return true
+}
+func openInviteStore(path string) *inviteStore {
+	if !privateInviteFile(path) {
 		return nil
 	}
 	// Blood's embedding API requires entry and exit on the same OS thread.
@@ -198,6 +204,15 @@ func davInvite(r *Request) []byte {
 		return nil
 	}
 	path := filepath.Join(root, "dav-invitations.sqlite")
+	if req.Action == "settings" {
+		key := currentIssuer(path)
+		if key == nil {
+			return nil
+		}
+		defer keyClearInvite(key)
+		data, _ := json.Marshal(map[string]any{"enabled": true, "origin": cfg.Origin, "now": time.Now().Unix(), "public_key": hex.EncodeToString(key.Public().(ed25519.PublicKey))})
+		return data
+	}
 	d := openInviteStore(path)
 	if d == nil {
 		return nil
@@ -213,14 +228,6 @@ func davInvite(r *Request) []byte {
 	defer keyClearInvite(key)
 	now := time.Now().Unix()
 	result := map[string]any{"enabled": true, "origin": cfg.Origin, "now": now}
-	if req.Action == "settings" {
-		result["public_key"] = hex.EncodeToString(key.Public().(ed25519.PublicKey))
-		if !d.exec("COMMIT") {
-			return nil
-		}
-		data, _ := json.Marshal(result)
-		return data
-	}
 	if req.Address == "" {
 		return nil
 	}
@@ -292,3 +299,48 @@ func davInvite(r *Request) []byte {
 }
 
 func keyClearInvite(key ed25519.PrivateKey) { clear(key) }
+
+// Load the existing issuer through one read-only Blood snapshot. An absent
+// issuer still needs the serialized bootstrap path, including a second
+// lookup under BEGIN IMMEDIATE in case another process just initialized it.
+func currentIssuer(path string) ed25519.PrivateKey {
+	if !privateInviteFile(path) {
+		return nil
+	}
+	if key := readIssuer(path); key != nil {
+		return key
+	}
+	d := openInviteStore(path)
+	if d == nil {
+		return nil
+	}
+	defer d.close()
+	if !d.exec("BEGIN IMMEDIATE") {
+		return nil
+	}
+	key := d.key()
+	if key == nil {
+		return nil
+	}
+	if !d.exec("COMMIT") {
+		keyClearInvite(key)
+		return nil
+	}
+	return key
+}
+
+func readIssuer(path string) ed25519.PrivateKey {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	if C.vmdb_thread_enter() != 0 {
+		return nil
+	}
+	defer C.vmdb_thread_leave()
+	var seed [ed25519.SeedSize]byte
+	defer clear(seed[:])
+	name := []byte(path)
+	if !bool(C.bsqlite_read_seed((*C.uint8_t)(unsafe.Pointer(&name[0])), C.size_t(len(name)), (*C.uint8_t)(unsafe.Pointer(&seed[0])), C.size_t(len(seed)))) {
+		return nil
+	}
+	return ed25519.NewKeyFromSeed(seed[:])
+}

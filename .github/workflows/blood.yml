@@ -33,7 +33,7 @@ jobs:
       - name: Install pinned Blood and build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y openssl sqlite3 libssl-dev clang-18 libclang-rt-18-dev gnupg tzdata build-essential
+          sudo apt-get install -y openssl sqlite3 time libssl-dev clang-18 libclang-rt-18-dev gnupg tzdata build-essential
           mkdir "$RUNNER_TEMP/blood"
           curl -fsSL https://github.com/anomalyco/blood/releases/download/v0.0.22/blood-0.0.22-linux-${{ matrix.arch }}.tar.gz -o "$RUNNER_TEMP/blood.tar.gz"
           echo "${{ matrix.sha }}  $RUNNER_TEMP/blood.tar.gz" | sha256sum --check
@@ -80,6 +80,22 @@ jobs:
           path: dist/vultimail-native-source.tar.gz*
           if-no-files-found: error
           compression-level: 0
+      - name: Measure issuer and DAV against the previous bsqlite release
+        if: github.event_name == 'push'
+        run: |
+          previous="$RUNNER_TEMP/previous-db"
+          mkdir "$previous"
+          git archive 981bb832f6e81c5839b76a31a842aa2ccbd5444a proton/crypto proton/vmdb dav-blood | tar xf - -C "$previous"
+          "$previous/proton/vmdb/build.sh"
+          (cd "$previous/dav-blood" && blood pkg fetch && blood check && BLOOD_CPU=generic blood build --release -o davpilot)
+          benchmarks/native-pairs.sh "$previous" "$RUNNER_TEMP/vultimail-source" > "$RUNNER_TEMP/issuer.csv"
+          test "$(wc -l < "$RUNNER_TEMP/issuer.csv")" -eq 41
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push'
+        with:
+          name: issuer-linux-${{ matrix.arch }}
+          path: ${{ runner.temp }}/issuer.csv
+          if-no-files-found: error
       - name: Measure synthetic workloads against the archived reference
         if: github.event_name == 'push'
         run: |

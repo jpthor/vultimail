@@ -161,3 +161,52 @@ func TestDAVConcurrentWriter(t *testing.T) {
 		})
 	}
 }
+
+func TestIssuerSnapshot(t *testing.T) {
+	for _, mode := range []string{"delete", "wal"} {
+		t.Run(mode, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "issuer.sqlite")
+			first := currentIssuer(path)
+			if first == nil {
+				t.Fatal("bootstrap")
+			}
+			defer keyClearInvite(first)
+			if got := readIssuer(path); !bytes.Equal(got, first) {
+				t.Fatal("snapshot mismatch")
+			}
+			// Simulate a rotation through an independent SQLite connection.
+			run := func(sql string) {
+				t.Helper()
+				if out, err := exec.Command("sqlite3", "-batch", "-bail", "-init", os.DevNull, path, sql).CombinedOutput(); err != nil {
+					t.Fatalf("%v %s", err, out)
+				}
+			}
+			run("PRAGMA journal_mode=" + mode + ";UPDATE issuer SET secret=zeroblob(32)")
+			rotated := currentIssuer(path)
+			if rotated == nil || !bytes.Equal(rotated.Seed(), make([]byte, 32)) {
+				t.Fatal("stale key")
+			}
+			defer keyClearInvite(rotated)
+			if err := os.Chmod(path, 0644); err != nil {
+				t.Fatal(err)
+			}
+			if currentIssuer(path) != nil {
+				t.Fatal("unsafe permissions")
+			}
+			if err := os.Chmod(path, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(path, path+".link"); err != nil {
+				t.Fatal(err)
+			}
+			if currentIssuer(path+".link") != nil {
+				t.Fatal("symlink accepted")
+			}
+			run("UPDATE issuer SET secret=zeroblob(31)")
+			if currentIssuer(path) != nil {
+				t.Fatal("malformed seed accepted")
+			}
+		})
+	}
+}
