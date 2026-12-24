@@ -126,6 +126,32 @@ including the extension. A leading dot is forbidden. A 64-digit lowercase
 hexadecimal stem is reserved for the matching SHA-256 of the unfolded UID.
 Mappings survive deletion to prevent filename reuse by a different UID.
 
+### Owner commands
+
+Run the installed `vultimail-dav-blood` as the gateway owner with
+`VULTIDAV_CONFIG_DIR` set. In the source build the executable is `davpilot`.
+The following commands use the native JSON configuration above.
+
+- `enroll` installs a private `candidate.json` as the initial `config.json`.
+  It requires an already enrolled native owner, an empty devices array
+  and matching contact, account and calendar pins. It refuses to replace
+  existing configuration.
+- `check` validates the private configuration offline. `serve` runs the
+  configured gateway. Omitting the command still starts the gateway.
+- `pair phone https://dav.example.invalid` adds a unique device with
+  read-only contacts access and prints its credentials once to the owner's
+  controlling terminal. Use `--qr` for a five-minute DAVx⁵ setup URI.
+  Keep both the URI and password private.
+- `--scope` accepts one of the documented scopes. `--contacts-only` selects
+  contacts. Repeat `--calendar ALIAS` to choose exact mounted calendars.
+  Selecting aliases without a scope enables read-only contacts and those
+  calendars. Calendar-enabled scopes without aliases use the default only.
+- `devices` lists labels and scopes. `revoke phone` removes the exact
+  labelled grant for subsequent requests. Use 1–48 lowercase letters,
+  digits, hyphens or underscores starting with a letter. Existing unlabelled
+  grants remain valid. Assign each a unique `label` in the configuration
+  before revoking by name. Revoke and pair again if credential display fails.
+
 ### One-time DAVx⁵ setup
 
 An owner-only launcher can run `VULTIDAV_ISSUE_TICKET=1 davpilot` separately

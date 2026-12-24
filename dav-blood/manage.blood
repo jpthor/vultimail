@@ -1,0 +1,190 @@
+namespace davpilot
+
+fn device_label(label:str) -> bool {
+    if label=="" || label.len()>48 || label.byte(0)<'a' || label.byte(0)>'z' {return false}
+    for b in std.bytes.of_str(label) {
+        if (b<'a' || b>'z') && !std.text.is_ascii_digit(b) && b!='-' && b!='_' {return false}
+    }
+    true
+}
+
+// Keep every prior entry, including unlabelled legacy grants. Only a
+// single explicitly named entry may be removed. Refuse silent replacement.
+priv fn edit_devices(raw:str,label:str,add:str) -> str {
+    if !device_label(label) {return ""}
+    let doc=std.json.Doc.parse(raw) ?? return ""
+    if doc.is_empty() || parse_config(raw).is_none() {return ""}
+    let root=doc.root()
+    let fields:Vec<str>=[]
+    let it=root.fields()
+    while it.next(root) is .Some(entry) {
+        if entry.key_str()!="devices" {fields.push("${std.json.encode(entry.key_str())}:${entry.value.encode()}")}
+    }
+    let .Some(rows)=root.get("devices") else {return ""}
+    let entries:Vec<str>=[]
+    let scan=rows.elems()
+    let found=false
+    while scan.next(rows) is .Some(row) {
+        if field(row,"label")==label {found=true} else {entries.push(row.encode())}
+    }
+    if found!=(add=="") {return ""}
+    if add!="" {
+        let item=std.json.Doc.parse(add) ?? return ""
+        if item.is_empty() || field(item.root(),"label")!=label {return ""}
+        entries.push(add.clone())
+    }
+    fields.push("\"devices\":[${std.text.join(entries,",")}]")
+    let result="{${std.text.join(fields,",")}}"
+    if result.len()>65536 || parse_config(result).is_none() {return ""}
+    move result
+}
+
+struct DeviceGrant { entry:str, output:str }
+
+priv fn plan_device(cfg:Config,args:Vec<str>,secret:str,expires:i64) -> Option<DeviceGrant> {
+    if args.len()<3 || !device_label(args[1]) || secret.len()!=43 {return .None}
+    let label=args[1]
+    let origin=args[2]
+    let p=Pairing {username:"vulti",origin:origin.clone(),ticket_sha256:digest(secret),expires:expires}
+    if !valid_pairing(p) {return .None}
+    let ticket=false
+    let scope=""
+    let pins:Vec<str>=[]
+    let i=3u64
+    while i<args.len() {
+        let key=args[i]
+        i+=1
+        if key=="--qr" && !ticket {ticket=true;continue}
+        if key=="--contacts-only" && scope=="" {scope="contacts";continue}
+        if i>=args.len() {return .None}
+        let value=args[i]
+        i+=1
+        if key=="--scope" && scope=="" && value!="" {scope=value.clone();continue}
+        if key!="--calendar" {return .None}
+        let pin=""
+        if value=="default" {pin=cfg.calendar_identity.clone()}
+        for mount in cfg.calendars {if mount.alias==value {pin=mount.identity.clone()}}
+        if pin=="" || pins.contains(pin) {return .None}
+        pins.push(move pin)
+    }
+    if scope=="" {scope=if pins.is_empty() {"contacts"} else {"all"}}
+    if scope.starts_with("contacts") && !pins.is_empty() {return .None}
+    let selections=if pins.is_empty() {""} else {",\"calendar_identities\":${std.json.encode(pins)}"}
+    let prefix="\"label\":\"$label\",\"scope\":${std.json.encode(scope)}$selections"
+    if ticket {
+        let entry="{$prefix,\"username\":\"vulti\",\"origin\":\"$origin\",\"ticket_sha256\":\"${p.ticket_sha256}\",\"expires\":$expires}"
+        let output="davx5://setup?config=$origin/pair/$secret.json\n"
+        return .Some(DeviceGrant {entry:move entry,output:move output})
+    }
+    let plain=std.bytes.of_str("vulti:$secret")
+    let hash=digest("Basic ${std.enc.base64_str(plain.view_of(),.Standard)}")
+    let entry="{$prefix,\"authorization_sha256\":\"$hash\"}"
+    let output="Server $origin/\nUsername vulti\nPassword $secret\n"
+    .Some(DeviceGrant {entry:move entry,output:move output})
+}
+
+priv fn issue_device(dir:str,raw:str,cfg:Config,args:Vec<str>) -> u8 needs {std.os.Libc,std.sys.Random,std.sys.Clock} fails {std.os.Errno} {
+    // A detached invocation or redirected stdout must never receive a password.
+    let tty=std.os.open("/dev/tty",std.os.O_WRONLY | std.os.O_CLOEXEC,0)?
+    defer std.os.close(move tty)?
+    let bytes=std.sys.Random.bytes(32)?
+    let secret=std.enc.base64_str(bytes.view_of(),.Standard).replace("+","-").replace("/","_").replace("=","")
+    let now=std.time.wall_ns()/1000000000
+    if now<=0 {return 3}
+    let .Some(plan)=plan_device(cfg,args,secret,now+300) else {return 2}
+    let updated=edit_devices(raw,args[1],plan.entry)
+    if updated=="" || private_config(dir)?!=raw || !replace_record(dir,"config",updated)? {return 3}
+    std.os.write_all(tty,std.bytes.of_str(plan.output))?
+    0
+}
+
+fn manage_devices(dir:str,args:Vec<str>) -> u8 needs {std.os.Libc,std.sys.Stdio,std.sys.Random,std.sys.Clock} fails {std.os.Errno} {
+    let .Some(uid)=std.os.current_euid() else {return 2}
+    if uid==0 || args.is_empty() {return 2}
+    let op=args[0]
+    let enroll=op=="enroll"
+    let raw=if enroll {private_file(dir,"candidate.json",65536)?} else {private_config(dir)?}
+    let .Some(cfg)=parse_config(raw) else {return 3}
+    if args.len()==1 && op=="check" {
+        std.sys.Stdio.write_out("Valid configuration. Devices = ${cfg.devices.len()}.\n") ?? return 3
+        return 0
+    }
+    if args.len()==1 && op=="devices" {
+        for device in cfg.devices {
+            let label=if device.label=="" {"(unlabelled)"} else {device.label.clone()}
+            std.sys.Stdio.write_out("$label ${device.scope}\n") ?? return 3
+        }
+        return 0
+    }
+    let lock=std.os.open("$dir/devices.lock",std.os.O_CREAT | std.os.O_CLOEXEC | std.os.O_WRONLY | std.os.O_NONBLOCK | std.os.o_nofollow(),0o600)?
+    defer std.os.close(move lock)?
+    let st=lock.fstat()?
+    if std.sys.stat_uid(st)!=uid || std.sys.stat_mode(st)!=0o100600 || std.sys.stat_nlink(st)!=1 {return 3}
+    std.os.flock(lock,.ExclusiveNonBlocking)?
+    if enroll {
+        if args.len()!=1 || !cfg.devices.is_empty() || std.os.exists("$dir/config.json")? || !verify_enrollment(cfg) {return 3}
+        if private_file(dir,"candidate.json",65536)?!=raw || std.os.exists("$dir/config.json")? {return 3}
+        std.os.rename("$dir/candidate.json","$dir/config.json")?
+        std.os.sync_dir(dir)?
+        return 0
+    }
+    if op=="pair" && args.len()>=3 {return issue_device(dir,raw,cfg,args)?}
+    if op!="revoke" || args.len()!=2 {return 2}
+    let updated=edit_devices(raw,args[1],"")
+    if updated=="" || private_config(dir)?!=raw || !replace_record(dir,"config",updated)? {return 3}
+    0
+}
+
+priv fn verify_enrollment(cfg:Config) -> bool needs {std.os.Libc} {
+    let conn=Connection {path:cfg.socket.clone(),key:cfg.token.clone(),uid:cfg.uid,deadline:std.perf.now_ns()+10000000000}
+    let card=std.json.Doc.parse(call(conn,"check_contact_account","{\"address\":${std.json.encode(cfg.address)}}")) ?? return false
+    if card.is_empty() || field(card.root(),"account_identity")!=cfg.account_identity {return false}
+    let .Some(matches)=card.root().get("matches") else {return false}
+    if !(matches.as_bool() ?? false) {return false}
+    let cal=std.json.Doc.parse(call(conn,"list_calendars",r#"{"supports_pins":true}"#)) ?? return false
+    if cal.is_empty() || field(cal.root(),"account_identity")!=cfg.account_identity {return false}
+    let .Some(ids)=cal.root().get("identities") else {return false}
+    if field(ids,"default")!=cfg.calendar_identity {return false}
+    for mount in cfg.calendars {
+        if field(ids,mount.alias)!=mount.identity {return false}
+    }
+    true
+}
+
+@tag("generated")
+test "labelled device grants retain old credentials and revocation removes only the selected grant" (seed:u64) {
+    let token=digest("token")
+    let account=digest("account")
+    let pin1=digest("cal1")
+    let pin2=digest("cal2")
+    let raw="{\"uid\":42,\"socket\":\"/tmp/fixture\",\"token\":\"$token\",\"address\":\"a@invalid\",\"account_identity\":\"$account\",\"calendar_identity\":\"$pin1\",\"start\":\"20261224T000000Z\",\"end\":\"20261225T000000Z\",\"devices\":[{\"authorization_sha256\":\"$token\",\"scope\":\"contacts\"}],\"calendars\":[{\"alias\":\"calendar-2\",\"identity\":\"$pin2\",\"title\":\"Team\",\"color\":\"a000f1\"}]}"
+    let .Some(cfg)=parse_config(raw) else {assert false;return}
+    let label="phone-${seed%99999}"
+    let secret=std.text.repeat("z",43)
+    let origin="https://dav.example.invalid"
+    let args:Vec<str>=["pair",label.clone(),origin.clone(),"--calendar","calendar-2"]
+    let ticket=seed%2==1
+    if ticket {args.push("--qr")}
+    let .Some(plan)=plan_device(cfg,args,secret,1000) else {assert false;return}
+    assert plan.output.contains(secret) && !plan.entry.contains(secret)
+    let changed=edit_devices(raw,label,plan.entry)
+    let .Some(updated)=parse_config(changed) else {assert false;return}
+    assert updated.devices.len()==2 && updated.devices[0].authorization_sha256==token
+    let d=updated.devices[1]
+    assert d.label==label && d.scope=="all" && d.pairing.is_some()==ticket
+    assert d.calendar_identities.len()==1 && d.calendar_identities[0]==pin2
+    if !ticket {
+        let plain=std.bytes.of_str("vulti:$secret")
+        assert authorized(updated.devices,"Basic ${std.enc.base64_str(plain.view_of(),.Standard)}")=="all"
+    }
+    assert edit_devices(changed,label,plan.entry)==""
+    assert edit_devices(changed,"missing","")==""
+    let .Some(final)=parse_config(edit_devices(changed,label,"")) else {assert false;return}
+    assert final.devices.len()==1 && final.devices[0].authorization_sha256==token && binding(final)==binding(cfg)
+    assert plan_device(cfg,["pair",label.clone(),origin.clone(),"--contacts-only","--calendar","default"],secret,1000).is_none()
+}
+
+test "device names must be simple exact labels" {
+    for bad in ["","../phone","Phone","foo/bar","hi!","a\nb","1user",std.text.repeat("x",49)] {assert !device_label(bad)}
+    assert device_label("phone-1")
+}

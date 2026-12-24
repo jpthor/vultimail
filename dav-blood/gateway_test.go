@@ -86,6 +86,8 @@ func TestPinnedGateway(t *testing.T) {
 				}
 				resp := row{"account_identity": account}
 				switch frame[1] {
+				case "check_contact_account":
+					resp["matches"] = a["address"] == "mock@example.invalid"
 				case "contact_snapshot":
 					resp["cards"] = []string{card}
 					if conflict.Load() {
@@ -127,6 +129,29 @@ func TestPinnedGateway(t *testing.T) {
 		}
 	}()
 	var cmd *exec.Cmd
+	manage := func(success bool, args ...string) string {
+		t.Helper()
+		tool := exec.Command(bin, args...)
+		tool.Env = []string{"VULTIDAV_CONFIG_DIR=" + dir}
+		out, e := tool.CombinedOutput()
+		if success != (e == nil) || strings.Contains(string(out), key) || strings.Contains(string(out), account) || strings.Contains(string(out), digest(auth)) {
+			t.Fatal("unexpected management outcome", args)
+		}
+		return string(out)
+	}
+	candidate := filepath.Join(dir, "candidate.json")
+	configPath := filepath.Join(dir, "config.json")
+	config["devices"] = []row{}
+	save()
+	must(os.Rename(configPath, candidate))
+	manage(true, "enroll")
+	manage(false, "enroll")
+	manage(true, "check")
+	if calls.Swap(0) != 2 {
+		t.Fatal("unexpected owner operations during enrollment")
+	}
+	config["devices"] = []row{grant}
+	save()
 	stop := func() {
 		if cmd != nil {
 			cmd.Process.Kill()
@@ -137,7 +162,7 @@ func TestPinnedGateway(t *testing.T) {
 	defer stop()
 	origin := ""
 	launch := func() {
-		cmd = exec.Command(bin)
+		cmd = exec.Command(bin, "serve")
 		cmd.Env = []string{"VULTIDAV_CONFIG_DIR=" + dir}
 		out, e := cmd.StdoutPipe()
 		must(e)
@@ -261,6 +286,7 @@ func TestPinnedGateway(t *testing.T) {
 	}
 	delete(invite, "ticket")
 	invite["username"] = "phone"
+	invite["label"] = "phone"
 	invite["origin"] = "https://dav.example.invalid"
 	invite["scope"] = "contacts"
 	config["devices"] = []row{invite}
@@ -290,7 +316,11 @@ func TestPinnedGateway(t *testing.T) {
 	launch()
 	call("GET", url, "", 404)
 	call("PROPFIND", "/vulti/", "", 207)
-	config["devices"] = []row{}
-	save()
+	if manage(true, "devices") != "phone contacts\n" {
+		t.Fatal("device list")
+	}
+	manage(false, "revoke", "other")
+	manage(true, "revoke", "phone")
+	manage(false, "revoke", "phone")
 	call("PROPFIND", "/vulti/", "", 401)
 }

@@ -4,6 +4,13 @@ namespace davpilot
 // the configured owner. Both modes listen on IPv4 loopback only.
 pub fn main() -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Clock } {
     let setting = std.sys.Env.var("VULTIDAV_PORT")
+    let args=std.os.args()
+    if !args.is_empty() {
+        if std.sys.Env.var("VULTIDAV_ISSUE_TICKET").is_some() || std.sys.Env.var("VULTIDAV_SYNTHETIC").is_some() ||
+           std.sys.Env.var("VULTIDAV_OWNER_FIXTURE_DIR").is_some() {return 2}
+        let dir=std.sys.Env.var("VULTIDAV_CONFIG_DIR") ?? return 2
+        if args.len()!=1 || args[0]!="serve" {return manage_devices(dir,args) ?? 3}
+    }
     if std.sys.Env.var("VULTIDAV_ISSUE_TICKET") is .Some(mode) {
         if mode!="1" || setting.is_some() || std.sys.Env.var("VULTIDAV_CONFIG_DIR").is_some() ||
             std.sys.Env.var("VULTIDAV_SYNTHETIC").is_some() || std.sys.Env.var("VULTIDAV_OWNER_FIXTURE_DIR").is_some() {return 2}

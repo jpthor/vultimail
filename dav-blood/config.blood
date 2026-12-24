@@ -29,7 +29,7 @@ fn private_file(dir:str, name:str, limit:u64) -> str needs { std.os.Libc } fails
 }
 
 struct Device {
-    authorization_sha256: str, scope: str, calendar_identities:Vec<str> = [],
+    label:str = "", authorization_sha256: str, scope: str, calendar_identities:Vec<str> = [],
     pairing:Option<Pairing> = .None,
 }
 
@@ -93,10 +93,16 @@ fn parse_config(raw: str) -> Option<Config> {
     }
     let .Some(devices)=root.get("devices") else {return .None}
     if !devices.is_array() || devices.len()>128 {return .None}
+    let labels=Set.new<str>()
     let it=devices.elems()
     while it.next(devices) is .Some(entry) {
         let d=Device {authorization_sha256:field(entry,"authorization_sha256"),scope:field(entry,"scope")}
         let required=2u64
+        if entry.get("label").is_some() {
+            d.label=field(entry,"label")
+            if !device_label(d.label) || !labels.insert(d.label.clone()) {return .None}
+            required+=1
+        }
         if entry.get("ticket_sha256").is_some() {
             if entry.get("authorization_sha256").is_some() {return .None}
             let .Some(expires)=entry.get("expires") else {return .None}
@@ -104,7 +110,7 @@ fn parse_config(raw: str) -> Option<Config> {
                 origin:field(entry,"origin"),expires:std.json.decode<i64>(expires.encode()) ?? return .None }
             if !valid_pairing(p) {return .None}
             d.pairing=.Some(move p)
-            required=5
+            required+=3
         }
         if entry.get("calendar_identities") is .Some(list) {
             if !unique_keys(entry,required+1) || !list.is_array() || list.len()==0 || list.len()>33 || d.scope.starts_with("contacts") {return .None}
