@@ -7,10 +7,65 @@ fn binding(a: Account, calendar: bool) -> str {
 
 fn issue_handle(mut a: Account, kind: str, id: str) -> str {
     if !valid_handle(id) || a.seed.is_empty() { return "" }
-    let token = fixture_digest("${a.seed}:$kind:$id")
-    if a.handles.len() >= 16384 && (a.handles.get(token) ?? "").is_empty() { return "" }
-    a.handles.insert(token.clone(), "$kind:$id")
+    cache_handle(mut a,"$kind:$id",16384)
+}
+
+// The empty key links the oldest and newest entries. Reissuing an active
+// handle promotes it. A retired token must never become valid again.
+priv fn unlink_handle(mut a:Account,token:str) {
+    let before=a.older.get(token) ?? ""
+    let after=a.newer.get(token) ?? ""
+    a.newer.insert(before.clone(),after.clone())
+    a.older.insert(after.clone(),before.clone())
+    let _=a.older.remove(token)
+    let _=a.newer.remove(token)
+}
+
+fn forget_handle(mut a:Account,token:str) {
+    let pair=a.handles.get(token) ?? return
+    unlink_handle(mut a,token)
+    let _=a.handle_index.remove(fixture_digest("${a.seed}:$pair"))
+    let _=a.handles.remove(token)
+    let _=a.handles.remove("range:$token")
+    let _=a.handles.remove("rsvp:$token")
+}
+
+priv fn cache_handle(mut a:Account,pair:str,limit:u64) -> str {
+    let key=fixture_digest("${a.seed}:$pair")
+    let token=a.handle_index.get(key) ?? ""
+    if token!="" {
+        unlink_handle(mut a,token)
+    } else {
+        if a.handle_index.len()>=limit {
+            let oldest=a.newer.get("") ?? return ""
+            forget_handle(mut a,oldest)
+        }
+        a.serial+=1
+        token=fixture_digest("$key:${a.serial}")
+        a.handle_index.insert(move key,token.clone())
+        a.handles.insert(token.clone(),pair.clone())
+    }
+    let tail=a.older.get("") ?? ""
+    a.newer.insert(tail.clone(),token.clone())
+    a.older.insert(token.clone(),move tail)
+    a.newer.insert(token.clone(),"")
+    a.older.insert("",token.clone())
     token
+}
+
+test "handle eviction preserves the recent entry and retires all associated state" {
+    let a=Account {token:"",expected:"owner",calendar:"",address:"",contact_access:false,mail:true,blocked:[],seed:"test"}
+    let one=cache_handle(mut a,"contact:one",2)
+    let two=cache_handle(mut a,"event-default:two",2)
+    a.handles.insert("range:$two","time")
+    a.handles.insert("rsvp:$two","review")
+    assert cache_handle(mut a,"contact:one",2)==one
+    let three=cache_handle(mut a,"mail-0:three",2)
+    assert three!="" && a.handles.len()==2 && a.handles.lookup(two).is_none()
+    assert a.handles.lookup(one).is_some() && a.handles.lookup(three).is_some()
+    assert cache_handle(mut a,"event-default:two",2)!=two && a.handles.lookup(one).is_none()
+    forget_handle(mut a,three)
+    assert a.handles.len()==1 && a.handle_index.len()==1
 }
 
 fn dav_request(mut a: Account, op: str, args: std.json.DocNode) -> str needs { Vault, ProtonCurl, std.sys.Random } {

@@ -25,6 +25,7 @@ struct Account {
     calendar_ids: Vec<str> = [],
     calendar_names: Vec<str> = [],
     worker_calendar_admin: bool = false,
+    invitations: Vec<InviteApproval> = [],
     cal_review: RuleReview = RuleReview {},
     worker_rsvp: bool = false,
     address: str,
@@ -69,6 +70,10 @@ struct Account {
     bootstrap: str = "",
     contact_cache: ContactCache = ContactCache {},
     seed: str = "",
+    handle_index: Map<str,str> = Map.new<str,str>(),
+    older: Map<str,str> = Map.new<str,str>(),
+    newer: Map<str,str> = Map.new<str,str>(),
+    serial: u64 = 0,
     handles: Map<str,str> = Map.new<str,str>(),
     failed: bool = false,
 }
@@ -115,7 +120,6 @@ fn account_config(raw: str) -> Option<Account> {
     }
     if (grants.contains("send") || grants.contains("draft")) && senders.is_empty() { return .None }
     if grants.contains("schedule") && !grants.contains("send") { return .None }
-    if grants.contains("attachments") && !grants.contains("content") { return .None }
     let contacts:Vec<str>=[]
     if cfg.get("contact_grants") is .Some(values) {
         contacts=std.json.decode<Vec<str>>(values.encode()) ?? return .None

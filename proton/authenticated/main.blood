@@ -119,6 +119,12 @@ fn selected_request(mut a: Account,op:str,args:std.json.DocNode,worker:bool) -> 
         bound: !a.failed && !a.users.is_empty() && !a.addresses.is_empty() }
     if args.is_object() && policy.bound {
         if op == "write_event" && policy.calendar && !worker { return calwrite(mut a,args) }
+        if op=="calendar_invitation" {return calendar_invitation(mut a,args)}
+        if op=="bound_calendar" && provider_string(args,"action")=="calendar_invitation" {
+            if !owner_fields(args,["action","fields","identity"]) || !std.crypto.ct_eq(binding(a,true),provider_string(args,"identity")) {return "null"}
+            let fields=args.get("fields") ?? return "null"
+            return calendar_invitation(mut a,fields)
+        }
         if op=="rsvp_event" {return respond_event(mut a,args)}
         if caladmin_op(op) && a.worker_calendar_admin && a.worker_calendar && a.worker_event_edit {return caladmin(mut a,op,args)}
         if op=="get_event" || op=="read_event" || op=="search_events" || op=="check_availability" ||

@@ -139,7 +139,7 @@ fn mail_action(mut a: Account, op: str, args: std.json.DocNode) -> str needs { V
     } else if action != "read" && action != "unread" { return "null" }
     if mail_fetch(mut a,folder,id).is_empty() { return "null" }
     // No retries after the PUT. Invalidate a move's handle on ambiguous failure too.
-    if action == "move" { let _ = a.handles.remove(token) }
+    if action == "move" { forget_handle(mut a,token) }
     let reply = proton_organize(a.uid,a.access,id,command,label)
     if !mail_committed(reply,id) { return "null" }
     "{\"accepted\":true}"
