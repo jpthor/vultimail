@@ -16,7 +16,9 @@ fn roles(bot: str, owner: str, bot_id: str, owner_id: str) -> bool {
 }
 
 fn output(args: Vec<str>) -> Option<str> needs { std.sys.Process } {
-    let r = std.sys.Process.run(std.sys.argv_command(args)) ?? { return .None }
+    let command = std.sys.argv_command(args)
+    command.stdout = .Capture
+    let r = std.sys.Process.run(command) ?? { return .None }
     .Some(r.stdout.trim().clone())
 }
 
@@ -36,7 +38,8 @@ pub fn main() -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Env, std.os.
     let owner=args[2]
     let uid=output(["/usr/bin/id","-u",owner.clone()]) ?? { return 2 }
     let bid=output(["/usr/bin/id","-u",bot.clone()]) ?? { return 2 }
-    if !roles(bot,owner,bid,uid) { return 2 }
+    if !roles(bot,owner,bid,uid) { std.sys.Stdio.eprintln("Expected distinct non-root bot and owner UIDs, received [$bid] and [$uid]." )
+        return 2 }
     if deploy(bot,owner,uid) { 0 } else { 1 }
 }
 fn deploy(bot:str,owner:str,uid:str) -> bool needs { std.sys.Process, std.sys.Stdio, std.os.Libc } {
