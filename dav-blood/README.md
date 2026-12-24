@@ -11,6 +11,7 @@ With Blood 0.0.22 on PATH, from the repository root run
 
 ```sh
 (cd dav-blood && blood check && blood test --release && blood test --asan && blood test --seeds 2000 && blood build --release -o davpilot)
+VULTIDAV_BLOOD_BIN="$PWD/dav-blood/davpilot" go test -count=1 dav-blood/gateway_test.go
 VULTIDAV_SYNTHETIC=1 dav-blood/davpilot
 ```
 
@@ -50,6 +51,8 @@ The directory and file must be supplied by the owner. The gateway neither
 performs login nor opens account session files. It runs until stopped and
 announces its loopback port on stdout. A supervised TLS endpoint with
 authentication rate limits is needed before allowing outside clients.
+The gateway throttles all devices for the remainder of a minute-long
+window after 60 failed credential attempts. Empty challenges do not count.
 
 The configuration has nine required fields and an optional `calendars` array.
 
@@ -107,9 +110,21 @@ fixture owners use separate pin checks before and after the scan.
 The gateway bounds a complete scan to 30 seconds, 128
 records and 1 MiB of bodies per collection. Unsupported or incomplete scans
 fail with 503. Failed scans never serve old data. Device-visible names
-derive from UID hashes. Sync keeps hashed names and representation tags in
-memory with 32 recent changes per collection. Gateway bodies are request-local.
-Restarting requires a fresh sync.
+default to UID hashes. Gateway bodies are request-local.
+
+The configuration directory must be writable. Only one gateway can hold
+`sync.lock`. Private, atomically replaced `sync-*.json` files (up to 4 MiB
+each) keep resource paths, UID hashes, ETags and 32 recent collection
+revisions across restarts. Treat these files as sensitive. Client filenames
+may reveal personal data. An invalid checkpoint blocks its collection.
+Restore a trusted backup while the gateway is stopped. Removing a checkpoint
+resets the collection's sync history and client filename mappings.
+
+Clients may create up to 1,024 custom UID-to-filename mappings per collection.
+Use ASCII letters, digits, dots, underscores and hyphens, at most 255 bytes
+including the extension. A leading dot is forbidden. A 64-digit lowercase
+hexadecimal stem is reserved for the matching SHA-256 of the unfolded UID.
+Mappings survive deletion to prevent filename reuse by a different UID.
 
 The native owner fetches the contact list and each source record on every
 snapshot. To avoid repeat decryption, it keeps the previous complete set
@@ -128,8 +143,7 @@ or `contacts-delete` for those privileges plus DELETE. Neither includes
 calendar access. The owner independently requires `contacts` and the
 matching `contact_write` or `contact_delete` permission.
 
-The only accepted href is `/vulti/contacts/<digest>.vcf` where the digest
-is the lowercase hexadecimal SHA-256 of the unfolded UID value. Use
+Use `/vulti/contacts/<name>.vcf` with a UID digest or custom stem. Use
 `If-None-Match: *` to create, or the exact strong ETag from a fresh GET
 in `If-Match` to replace or delete. A replacement keeps the UID. The
 gateway rereads the collection and checks device access immediately
@@ -153,8 +167,8 @@ DELETE from a `calendar-delete` device. Each scope grants calendar reads
 and excludes contacts. The owner must separately allow `calendar_write`
 or `calendar_delete`. The example Caddy proxy continues to reject writes.
 
-Use `/vulti/default/<digest>.ics` with the lowercase SHA-256 digest of the
-unfolded UID value. Creation requires `If-None-Match: *` and disables
+Use `/vulti/<alias>/<name>.ics` with a UID digest or custom stem.
+Creation requires `If-None-Match: *` and disables
 overwrite. Replacements and deletions require a current strong ETag in
 `If-Match`. The owner verifies the calendar and account pins, the opaque
 event handle, both signatures and a fresh source digest before an edit.
@@ -295,7 +309,7 @@ and cross-collection hrefs fail. OPTIONS omits full calendar-access
 and addressbook capability claims.
 
 Production work remains for device provisioning, TLS, concurrency,
-throttling, durable sync indexes, full DAV semantics,
+full DAV semantics,
 time zones, complex recurrence, broader filtering and phone interoperability. Live
 account validation is outstanding. Keep the server on loopback and out of
 production packaging until these gaps are addressed.

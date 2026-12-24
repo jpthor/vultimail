@@ -1,0 +1,215 @@
+// Standalone offline integration. Run go test dav-blood/gateway_test.go with VULTIDAV_BLOOD_BIN set.
+package gateway
+
+import (
+	"bufio"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func TestPinnedGateway(t *testing.T) {
+	bin := os.Getenv("VULTIDAV_BLOOD_BIN")
+	if bin == "" {
+		t.Skip("set VULTIDAV_BLOOD_BIN")
+	}
+	if !filepath.IsAbs(bin) || os.Geteuid() == 0 {
+		t.Fatal("requires absolute binary and unprivileged account")
+	}
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	dir, err := os.MkdirTemp("/tmp", "dav-check-")
+	must(err)
+	defer os.RemoveAll(dir)
+	digest := func(s string) string { return fmt.Sprintf("%x", sha256.Sum256([]byte(s))) }
+	auth := "Basic " + base64.StdEncoding.EncodeToString([]byte("guest:"+rand.Text()+rand.Text()))
+	const alias = "calendar-2"
+	account, base, other := digest("owner"), digest("base"), digest("other")
+	key := digest("fixture")
+	path := filepath.Join(dir, "socket")
+	const card = "BEGIN:VCARD\r\nVERSION:4.0\r\nUID:person\r\nFN:Fixture Contact\r\nEND:VCARD\r\n"
+	const event = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:sample\r\nDTSTART:20261224T100000Z\r\nDTEND:20261224T110000Z\r\nSUMMARY:Meeting\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+	type row = map[string]any
+	grant := row{"authorization_sha256": digest(auth), "scope": "all", "calendar_identities": []string{other}}
+	config := row{"uid": os.Geteuid(), "socket": path, "address": "mock@example.invalid", "token": key, "account_identity": account, "calendar_identity": base,
+		"start": "20261224T000000Z", "end": "20261225T000000Z", "devices": []row{grant},
+		"calendars": []row{{"alias": alias, "identity": other, "title": "Work & travel", "color": "123456"}}}
+	save := func() {
+		b, e := json.Marshal(config)
+		must(e)
+		must(os.WriteFile(filepath.Join(dir, "config.json"), b, 0600))
+	}
+	save()
+	server, err := net.Listen("unix", path)
+	must(err)
+	var deleted atomic.Bool
+	var calls atomic.Int32
+	done := make(chan struct{})
+	defer func() { server.Close(); <-done }()
+	go func() {
+		defer close(done)
+		for {
+			conn, e := server.Accept()
+			if e != nil {
+				return
+			}
+			func() {
+				defer conn.Close()
+				conn.SetDeadline(time.Now().Add(2 * time.Second))
+				calls.Add(1)
+				var frame []any
+				if json.NewDecoder(conn).Decode(&frame) != nil || len(frame) != 3 || frame[0] != key {
+					t.Error("unexpected fixture request")
+					return
+				}
+				a, ok := frame[2].(row)
+				if !ok {
+					t.Error("missing parameters")
+					return
+				}
+				resp := row{"account_identity": account}
+				switch frame[1] {
+				case "contact_snapshot":
+					resp["cards"] = []string{card}
+					if deleted.Load() {
+						resp["cards"] = []string{}
+					}
+				case "list_calendars":
+					resp["identities"] = row{"default": base, alias: other}
+				case "bound_calendar":
+					if a["identity"] != other {
+						t.Error("unapproved calendar identity")
+						return
+					}
+					fields := a["fields"].(row)
+					switch a["action"] {
+					case "calendar":
+						if fields["calendar"] != alias {
+							t.Error("wrong alias")
+							return
+						}
+						resp["items"] = []row{{"event_id": "e"}}
+						resp["more"] = false
+					case "read_event":
+						resp["path"] = "e"
+						resp["content"] = event
+						resp["etag"] = digest(event)
+					default:
+						t.Error("unexpected action")
+						return
+					}
+				default:
+					t.Error("unexpected operation")
+					return
+				}
+				json.NewEncoder(conn).Encode(resp)
+			}()
+		}
+	}()
+	var cmd *exec.Cmd
+	stop := func() {
+		if cmd != nil {
+			cmd.Process.Kill()
+			cmd.Wait()
+			cmd = nil
+		}
+	}
+	defer stop()
+	origin := ""
+	launch := func() {
+		cmd = exec.Command(bin)
+		cmd.Env = []string{"VULTIDAV_CONFIG_DIR=" + dir}
+		out, e := cmd.StdoutPipe()
+		must(e)
+		must(cmd.Start())
+		line, e := bufio.NewReader(out).ReadString('\n')
+		must(e)
+		port, e := strconv.ParseUint(strings.TrimSpace(line), 10, 16)
+		must(e)
+		origin = fmt.Sprintf("http://127.0.0.1:%d", port)
+	}
+	launch()
+	client := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{Proxy: nil}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	call := func(method, path, body string, status int) string {
+		t.Helper()
+		req, e := http.NewRequest(method, origin+path, strings.NewReader(body))
+		must(e)
+		req.Header.Set("Authorization", auth)
+		req.Header.Set("Depth", "1")
+		resp, e := client.Do(req)
+		must(e)
+		defer resp.Body.Close()
+		got, e := io.ReadAll(resp.Body)
+		must(e)
+		if resp.StatusCode != status {
+			t.Fatalf("%s %s got %d want %d", method, path, resp.StatusCode, status)
+		}
+		return string(got)
+	}
+	meta := call("PROPFIND", "/vulti/", "", 207)
+	if strings.Contains(meta, "/vulti/default/") || !strings.Contains(meta, "Work &amp; travel") || !strings.Contains(meta, "#123456FF") {
+		t.Fatal("incorrect scoped discovery")
+	}
+	call("PROPFIND", "/vulti/default/", "", 403)
+	if calls.Load() != 0 {
+		t.Fatal("unauthorized collection reached owner")
+	}
+	if call("GET", "/vulti/calendar-2/"+digest("sample")+".ics", "", 200) != event {
+		t.Fatal("incorrect named calendar")
+	}
+	sync := func(collection, token string, want int) string {
+		return call("REPORT", "/vulti/"+collection+"/", `<sync-collection xmlns="DAV:"><sync-token>`+token+`</sync-token><sync-level>1</sync-level><prop><getetag/></prop></sync-collection>`, want)
+	}
+	body := sync("contacts", "", 207)
+	_, token, ok := strings.Cut(body, "<D:sync-token>")
+	if !ok {
+		t.Fatal("missing token")
+	}
+	token, _, _ = strings.Cut(token, "</D:sync-token>")
+	sync(alias, token, 403)
+	stop()
+	files, e := filepath.Glob(filepath.Join(dir, "sync-*.json"))
+	must(e)
+	if len(files) != 2 {
+		t.Fatal("expected two private checkpoints")
+	}
+	for _, file := range files {
+		data, e := os.ReadFile(file)
+		must(e)
+		for _, secret := range []string{key, auth, "Fixture Contact", "Meeting", "BEGIN:VCARD", "person"} {
+			if strings.Contains(string(data), secret) {
+				t.Fatal("private data leaked to index")
+			}
+		}
+	}
+	deleted.Store(true)
+	launch()
+	delta := sync("contacts", token, 207)
+	if !strings.Contains(delta, "404 Not Found") || !strings.Contains(delta, digest("person")) {
+		t.Fatal("missing tombstone after restart")
+	}
+	grant["calendar_identities"] = []string{base}
+	save()
+	before := calls.Load()
+	call("PROPFIND", "/vulti/calendar-2/", "", 403)
+	if calls.Load() != before {
+		t.Fatal("revoked grant reached owner")
+	}
+}

@@ -2,6 +2,7 @@ namespace davpilot
 
 // A separate revision stream per collection. Only href and the previous
 // representation tag are retained. Deleted resource bodies are never logged.
+@derive(std.Json)
 struct Change {
     href: str,
     prior: str,
@@ -15,6 +16,9 @@ struct Store {
     config_dir: str = "",
     binding_id: str = "",
     journal: Vec<Change> = [],
+    names:Vec<Reservation> = [],
+    failure_count:u64 = 0,
+    failure_start:u64 = 0,
 }
 
 fn permitted(access: str, path: str) -> bool {

@@ -16,7 +16,7 @@ pub fn main() -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Stdio } {
         let index = mounted_store(cfg,std.perf.now_ns())
         index.config_dir = move dir
         index.binding_id = binding(cfg)
-        return run(mut index, port) ?? 1
+        return serve_configured(mut index,port) ?? 1
     }
     if setting.is_some() || (std.sys.Env.var("VULTIDAV_SYNTHETIC") ?? "") != "1" { return 2 }
     let store = initial_store(std.perf.now_ns())
@@ -25,6 +25,16 @@ pub fn main() -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Stdio } {
         store.read_only = true
     }
     run(mut store, 0) ?? 1
+}
+
+priv fn serve_configured(mut index: Store, port:u16) -> u8 needs {std.os.Libc, std.sys.Stdio} fails {std.os.Errno, std.sys.IoError} {
+    let lock=std.os.open("${index.config_dir}/sync.lock",std.os.O_CREAT | std.os.O_CLOEXEC | std.os.O_WRONLY | std.os.O_NONBLOCK | std.os.o_nofollow(),0o600)?
+    defer std.os.close(move lock)?
+    let st=lock.fstat()?
+    let .Some(uid)=std.os.current_euid() else {return 3}
+    if std.sys.stat_uid(st)!=uid || std.sys.stat_mode(st)!=0o100600 || std.sys.stat_nlink(st)!=1 {return 3}
+    std.os.flock(lock,.ExclusiveNonBlocking)?
+    run(mut index,port)?
 }
 
 priv fn configured_port(text: str) -> Option<u16> {

@@ -1,0 +1,173 @@
+namespace davpilot
+
+// One private checkpoint per owner pin and collection. Persist only UID hashes,
+// client-selected basenames, content hashes and incremental deletion metadata.
+@derive(std.Json)
+struct Reservation { key:str, href:str }
+
+@derive(std.Json)
+struct Row { href:str, etag:str }
+
+@derive(std.Json)
+struct Ledger {
+    binding:str,
+    version:u64,
+    epoch:u64,
+    rows:Vec<Row>,
+    changes:Vec<Change>,
+    names:Vec<Reservation>,
+}
+
+fn checkpoint_key(cfg:Config,parent:str,card:bool) -> str {
+    let value:Vec<str>=[cfg.account_identity.clone(),parent.clone(),if card {""} else {cfg.calendar_identity.clone()}]
+    digest(std.json.encode(value))
+}
+
+priv fn valid_tag(tag:str) -> bool {
+    tag.len()==66 && tag.starts_with("\"") && tag.ends_with("\"") && pin(tag[1..65])
+}
+
+priv fn supported_href(parent:str, href:str) -> bool {
+    child_path(parent,href) && href.ends_with(if parent=="/vulti/contacts/" {".vcf"} else {".ics"})
+}
+
+// Reserve the canonical SHA256-shaped namespace for the matching UID.
+fn valid_reservation(parent:str,key:str,href:str) -> bool {
+    if !pin(key) || !supported_href(parent,href) {return false}
+    let stem=href[parent.len()..href.len()-4]
+    !pin(stem) || stem==key
+}
+
+fn load_ledger(mut store:Store, value:Ledger, parent:str, key:str) -> bool {
+    let ci=find_index(store.items,parent)
+    if ci==store.items.len() || value.binding!=key || value.version==0 ||
+        value.version>std.u64.MAX-2 || value.epoch==0 || value.rows.len()>128 ||
+        value.changes.len()>8192 || value.names.len()>1024 {return false}
+    let keys=Set.new<str>()
+    let files=Set.new<str>()
+    for m in value.names {
+        if !valid_reservation(parent,m.key,m.href) || !keys.insert(m.key.clone()) || !files.insert(m.href.clone()) {return false}
+    }
+    let seen=Set.new<str>()
+    for row in value.rows {
+        if !supported_href(parent,row.href) || !valid_tag(row.etag) || !seen.insert(row.href.clone()) {return false}
+    }
+    let last=0u64
+    for entry in value.changes {
+        if entry.revision<2 || entry.revision>value.version || entry.revision<last ||
+            value.version-entry.revision>=32 || !supported_href(parent,entry.href) ||
+            (entry.prior!="" && !valid_tag(entry.prior)) {return false}
+        last=entry.revision
+    }
+    store.epoch=value.epoch
+    store.items[ci].revision=value.version
+    for row in value.rows {
+        store.items.push(Item {href:row.href.clone(),parent:parent.clone(),kind:"index",title:"",etag:row.etag.clone()})
+    }
+    store.names=value.names.clone()
+    store.journal=value.changes.clone()
+    true
+}
+
+fn checkpoint(store:Store,parent:str,key:str) -> str {
+    let ci=find_index(store.items,parent)
+    if ci==store.items.len() {return ""}
+    let rows:Vec<Row>=[]
+    for item in store.items {
+        if item.parent==parent {rows.push(Row {href:item.href.clone(),etag:item.etag.clone()})}
+    }
+    let data=Ledger {binding:key.clone(),version:store.items[ci].revision,epoch:store.epoch,
+        rows:move rows,changes:store.journal.clone(),names:store.names.clone()}
+    std.json.encode(data)
+}
+
+fn restore(mut store:Store,dir:str,parent:str,key:str) -> bool needs {std.os.Libc} fails {std.os.Errno} {
+    let name="sync-$key.json"
+    let raw=private_file(dir,name,4194304)?
+    let data=std.json.decode<Ledger>(raw) ?? return false
+    load_ledger(mut store,data,parent,key)
+}
+
+fn save_checkpoint(store:Store,dir:str,parent:str,key:str) -> bool needs {std.os.Libc} fails {std.os.Errno} {
+    let raw=checkpoint(store,parent,key)
+    if raw=="" || raw.len()>4194304 {return false}
+    let temp="$dir/sync-$key.tmp"
+    // The gateway holds an exclusive lock on this directory for its lifetime.
+    std.os.unlink_quiet(temp)
+    let fd=std.os.open(temp,std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC,0o600)?
+    defer std.os.unlink_quiet(temp)
+    defer std.os.close(move fd)?
+    let bytes=std.bytes.of_str(raw)
+    std.os.write_all(fd,bytes)?
+    std.os.sync(fd)?
+    std.os.rename(temp,"$dir/sync-$key.json")?
+    std.os.sync_dir(dir)?
+    true
+}
+
+fn apply_names(mut snapshot:Store,index:Store,parent:str) -> bool {
+    let seen=Set.new<str>()
+    for item in mut snapshot.items {
+        if item.parent!=parent {continue}
+        let key=digest(item.uid)
+        for m in index.names {
+            if m.key==key {item.href=m.href.clone(); break}
+        }
+        if !seen.insert(item.href.clone()) {return false}
+    }
+    true
+}
+
+fn client_name(mut index: Store, snapshot: Store, parent:str, path:str, uid:str) -> bool {
+    let key=digest(uid)
+    if !valid_reservation(parent,key,path) {return false}
+    for item in snapshot.items {if item.parent==parent && item.uid==uid {return false}}
+    for m in index.names {
+        if m.key==key || m.href==path {return m.key==key && m.href==path}
+    }
+    if path[parent.len()..path.len()-4]==key {return true}
+    if index.names.len()>=1024 {return false}
+    index.names.push(Reservation {key:move key,href:path.clone()})
+    true
+}
+
+test "bulk scans advance a single revision and private metadata survives restart" {
+    let parent="/vulti/contacts/"
+    let index=empty_store(41)
+    let snap=empty_store(41)
+    for n in 0..60 {
+        let uid="contact-$n"
+        let key=digest(uid)
+        assert client_name(mut index,snap,parent,"${parent}chosen-$n.vcf",uid)
+        snap.items.push(Item {href:"$parent$key.vcf",parent:parent.clone(),title:"Private",kind:"card",body:"Secret",uid:uid.clone(),etag:"\"${digest(uid)}\""})
+    }
+    assert apply_names(mut snap,index,parent)
+    assert snap.items[4].href=="${parent}chosen-0.vcf"
+    commit_index(mut index,mut snap,parent)
+    assert snap.items[2].revision==2 && snap.journal.len()==60
+    let bytes=checkpoint(index,parent,"binding")
+    assert !bytes.contains("Private") && !bytes.contains("Secret") && !bytes.contains("contact-0")
+    let value=std.json.decode<Ledger>(bytes)?
+    let next=empty_store(52)
+    assert !load_ledger(mut next,value,parent,"different")
+    assert load_ledger(mut next,value,parent,"binding")
+    let deleted=empty_store(52)
+    commit_index(mut next,mut deleted,parent)
+    let .Some(since)=sync_since(deleted,deleted.items[2],snap.items[2].token) else {assert false;return}
+    assert removed(deleted,parent,since).len()==60
+    assert deleted.items[2].revision==3 && deleted.epoch==41
+}
+
+test "client hrefs cannot collide with another UID or a reserved canonical path" (seed:u64) {
+    let tape=std.tape.fresh(seed)
+    let parent="/vulti/default/"
+    let index=empty_store(19)
+    let snap=empty_store(19)
+    let id="item-${tape.pick(1000000)}"
+    let path="$parent$id.ics"
+    assert client_name(mut index,snap,parent,path,id)
+    assert !client_name(mut index,snap,parent,path,"other")
+    assert !client_name(mut index,snap,parent,"$parent${digest(id)}.ics","other")
+    assert !client_name(mut index,snap,parent,"$parent../$id.ics","other")
+    assert !client_name(mut index,snap,parent,"/vulti/contacts/$id.vcf","other")
+}

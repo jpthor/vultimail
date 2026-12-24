@@ -3,6 +3,10 @@ namespace davpilot
 // A trusted launcher points to a private directory. Open the final components
 // without following links and inspect the descriptors actually used to read.
 fn private_config(dir: str) -> str needs { std.os.Libc } fails { std.os.Errno } {
+    private_file(dir,"config.json",65536)?
+}
+
+fn private_file(dir:str, name:str, limit:u64) -> str needs { std.os.Libc } fails { std.os.Errno } {
     if !dir.starts_with("/") || dir.ends_with("/") { return "" }
     let .Some(uid) = std.os.current_euid() else { return "" }
     let flags = std.os.O_RDONLY | std.os.O_CLOEXEC | std.os.o_nofollow() | std.os.O_NONBLOCK
@@ -10,15 +14,15 @@ fn private_config(dir: str) -> str needs { std.os.Libc } fails { std.os.Errno } 
     defer std.os.close(move base)?
     let owner = base.fstat()?
     if std.sys.stat_uid(owner) != uid || std.sys.stat_mode(owner) != 0o040700 { return "" }
-    let fd = std.os.openat(base, "config.json", flags, 0)?
+    let fd = std.os.openat(base, name, flags, 0)?
     defer std.os.close(move fd)?
     let st = fd.fstat()?
     let mode = std.sys.stat_mode(st)
     if std.sys.stat_uid(st) != uid || (mode != 0o100600 && mode != 0o100400) ||
-        std.sys.stat_nlink(st) != 1 || std.sys.stat_size(st) <= 0 || std.sys.stat_size(st) > 65536 { return "" }
+        std.sys.stat_nlink(st) != 1 || std.sys.stat_size(st) <= 0 || std.sys.stat_size(st).to_u64() > limit { return "" }
     let buf = std.bytes.Bytes.new()
-    while buf.len() <= 65536 {
-        if buf.read_from_fd_upto(fd, 65537 - buf.len())? == 0 { break }
+    while buf.len() <= limit {
+        if buf.read_from_fd_upto(fd, limit + 1 - buf.len())? == 0 { break }
     }
     if buf.len() != std.sys.stat_size(st).to_u64() { return "" }
     buf.to_str() ?? ""

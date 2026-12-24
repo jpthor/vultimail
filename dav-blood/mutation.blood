@@ -66,7 +66,7 @@ fn submit_contact(conn: Connection, cfg: Config, snapshot: Store, req: Request,
             return error_reply("415 Unsupported Media Type")
         }
         let .Some(card) = mutable_card(body) else { return error_reply("400 Bad Request") }
-        if (!creating && uid != card.uid) || req.path != "/vulti/contacts/${digest(card.uid)}.vcf" {
+        if (!creating && uid != card.uid) || !valid_reservation("/vulti/contacts/",digest(card.uid),req.path) {
             return error_reply("409 Conflict")
         }
         uid = card.uid.clone()
@@ -122,7 +122,7 @@ fn submit_event(conn: Connection, cfg: Config, snapshot: Store, req: Request,
             return error_reply("415 Unsupported Media Type")
         }
         let .Some(event) = configured_resource(body,false,true) else { return error_reply("400 Bad Request") }
-        if (!creating && uid != event.uid) || req.path != "/vulti/${cfg.selected}/${digest(event.uid)}.ics" ||
+        if (!creating && uid != event.uid) || !valid_reservation("/vulti/${cfg.selected}/",digest(event.uid),req.path) ||
            event.window.all_day || event.window.end == "" ||
            !event_visible(event.window,cfg.start,cfg.end) { return error_reply("409 Conflict") }
         if !creating && !req.deletable {

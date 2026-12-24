@@ -116,15 +116,6 @@ priv fn inventory(conn: Connection, cfg: Config, card: bool, mut snapshot: Store
 // Retain only hashed names, representation hashes and a bounded delta log
 // between requests. A failed scan cannot replace the previously committed
 // index, and old bodies are never served on error.
-priv fn notice(mut index: Store, parent: str, collection: u64, href: str, prior: str) {
-    let version = index.items[collection].revision + 1
-    index.items[collection].revision = version
-    if version > 32 {
-        index.journal.retain(|delta| !delta.href.starts_with(parent) || delta.revision > version - 32)
-    }
-    index.journal.push(Change { href: href.clone(), prior: prior.clone(), revision: version })
-}
-
 fn commit_index(mut index: Store, mut snapshot: Store, parent: str) {
     let ci = find_index(index.items, parent)
     let si = find_index(snapshot.items, parent)
@@ -135,12 +126,22 @@ fn commit_index(mut index: Store, mut snapshot: Store, parent: str) {
             removed_items.push(Change { href: old.href.clone(), prior: old.etag.clone(), revision: 0 })
         }
     }
-    for old in removed_items { notice(mut index, parent, ci, old.href, old.prior) }
+    // A single successful scan creates at most one token, even for bulk changes.
     for item in snapshot.items {
         if item.parent != parent { continue }
         let existing = find_index(index.items, item.href)
         let prior = if existing == index.items.len() { "" } else { index.items[existing].etag.clone() }
-        if item.etag != prior { notice(mut index, parent, ci, item.href, prior) }
+        if item.etag != prior { removed_items.push(Change {href:item.href.clone(),prior:move prior,revision:0}) }
+    }
+    if !removed_items.is_empty() {
+        let next=index.items[ci].revision+1
+        index.items[ci].revision=next
+        if next>32 {
+            index.journal.retain(|entry| !entry.href.starts_with(parent) || entry.revision>next-32)
+        }
+        for row in removed_items {
+            index.journal.push(Change {href:row.href.clone(),prior:row.prior.clone(),revision:next})
+        }
     }
     index.items.retain(|item| item.parent != parent)
     for item in snapshot.items {
@@ -150,6 +151,7 @@ fn commit_index(mut index: Store, mut snapshot: Store, parent: str) {
         }
     }
     let version = index.items[ci].revision
+    snapshot.epoch=index.epoch
     snapshot.items[si].revision = version
     snapshot.items[si].token = sync_token(index.epoch, token_stream(index.items[ci]), version)
     snapshot.journal = index.journal.clone()
@@ -169,7 +171,14 @@ fn gateway(mut index: Store, request: Request, body: str) -> str needs { std.os.
     let raw = private_config(index.config_dir) ?? return unavailable
     let .Some(cfg) = parse_config(raw) else { return unavailable }
     let req = request
-    let .Some(device) = authorize_device(cfg.devices,req.authorization) else { return challenge() }
+    let now=std.perf.now_ns()
+    if !allow_auth(mut index,now) {
+        return response("429 Too Many Requests","Retry-After: 60\r\n","",false)
+    }
+    let .Some(device) = authorize_device(cfg.devices,req.authorization) else {
+        if !req.authorization.is_empty() { index.failure_count+=1 }
+        return challenge()
+    }
     let scope=device.scope
     let event_write = scope == "calendar-write" || scope == "calendar-delete"
     req.writable = event_write || scope == "contacts-write" || scope == "contacts-delete"
@@ -195,14 +204,54 @@ fn gateway(mut index: Store, request: Request, body: str) -> str needs { std.os.
         let current = private_config(index.config_dir) ?? return unavailable
         if current != raw { return error_reply("403 Forbidden") }
         let parent = if card { "/vulti/contacts/" } else { "/vulti/$alias/" }
-        commit_index(mut index, mut snapshot, parent)
+        let key=checkpoint_key(cfg,parent,card)
+        let history=mounted_store(cfg,index.epoch)
+        let saved=std.os.exists("${index.config_dir}/sync-$key.json") ?? return unavailable
+        if saved && !(restore(mut history,index.config_dir,parent,key) ?? false) { return unavailable }
+        if !apply_names(mut snapshot,history,parent) { return unavailable }
+        let ci=find_index(history.items,parent)
+        let version=history.items[ci].revision
+        commit_index(mut history,mut snapshot,parent)
+        if (!saved || history.items[ci].revision!=version) &&
+            !(save_checkpoint(history,index.config_dir,parent,key) ?? false) { return unavailable }
+        let checked=private_config(index.config_dir) ?? return unavailable
+        if checked!=raw {return error_reply("403 Forbidden")}
         if writing {
-            if event_write { return submit_event(conn,cfg,snapshot,req,body,index.config_dir,raw) }
-            return submit_contact(conn,cfg,snapshot,req,body,index.config_dir,raw)
+            let creating=req.method=="PUT" && find_index(snapshot.items,req.path)==snapshot.items.len()
+            if creating {
+                let .Some(meta)=configured_resource(body,card,true) else {return error_reply("400 Bad Request")}
+                if !client_name(mut history,snapshot,parent,req.path,meta.uid) {return error_reply("409 Conflict")}
+            }
+            let reply=if event_write {submit_event(conn,cfg,snapshot,req,body,index.config_dir,raw)}
+                else {submit_contact(conn,cfg,snapshot,req,body,index.config_dir,raw)}
+            if creating && reply.starts_with("HTTP/1.1 201 ") &&
+                !(save_checkpoint(history,index.config_dir,parent,key) ?? false) {
+                // Outcome uncertain. Never replay an accepted owner operation.
+                return error_reply("502 Bad Gateway")
+            }
+            return reply
         }
     } else {
         // Discovery must not assert a stale sync token for an unscanned collection.
         for item in mut snapshot.items { item.token = "" }
     }
     dispatch(mut snapshot, req, body)
+}
+
+fn allow_auth(mut index:Store, now:u64) -> bool {
+    if index.failure_start==0 || now<index.failure_start || now-index.failure_start>=60000000000 {
+        index.failure_start=now
+        index.failure_count=0
+    }
+    index.failure_count<60
+}
+
+test "credential failures throttle the whole gateway for a bounded window" {
+    let store=empty_store(1)
+    for offset in 1..61 {
+        assert allow_auth(mut store,offset)
+        store.failure_count+=1
+    }
+    assert !allow_auth(mut store,60000000000)
+    assert allow_auth(mut store,60000000001) && store.failure_count==0
 }
