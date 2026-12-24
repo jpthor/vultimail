@@ -66,7 +66,7 @@ fn mail_counts(mut a: Account) -> str needs { Vault, ProtonCurl, std.sys.Random 
     if !rows.is_array() || rows.len() > 8192 { return "null" }
     let folders: Vec<str> = []
     let all = a.folders.clone()
-    for name in a.names { all.push(name.clone()) }
+    if a.custom_folders { for name in a.names { all.push(name.clone()) } }
     for folder in all {
         let label = selected_label(a,folder)
         let counts = "{}"

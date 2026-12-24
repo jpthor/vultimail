@@ -1,0 +1,250 @@
+namespace proton
+
+// An inventory and its review live in the same serialized, account-bound
+// process. A confirmation attempt consumes the slot before any network I/O.
+struct RuleReview {
+    token: str = "",
+    snapshot: str = "",
+    until: u64 = 0,
+}
+struct RulePlan {
+    review: str,
+    target: str = "",
+    path: str = "",
+    method: str = "",
+    body: str = "",
+    check: str = "",
+    count: u64 = 0,
+}
+
+fn filter_op(op: str) -> bool {
+    op=="list_filters" || op=="save_filter" || op=="delete_filter" ||
+    op=="manage_filter" || op=="preview_filter_matches" || op=="backfill_filter"
+}
+
+fn rule_key(a: Account, handle: str) -> str {
+    let parts = (a.handles.get(handle) ?? "").split(":")
+    if parts.len()!=2 || parts[0]!="rule" || !rule_id(parts[1]) { return "" }
+    parts[1].clone()
+}
+
+fn describe_rule(mut a: Account, row: std.json.DocNode) -> str {
+    let key = provider_string(row,"ID")
+    if !rule_id(key) { return "" }
+    let handle = issue_handle(mut a,"rule",key)
+    if handle.is_empty() { return "" }
+    let enabled = unsigned_arg(row,"Status",2)
+    let .Some(priority) = row.get("Priority") else { return "" }
+    if priority.as_i64().is_none() || enabled>1 { return "" }
+    let result = "{\"filter_id\":\"$handle\",\"enabled\":${enabled==1},\"priority\":${priority.encode()}"
+    let name = provider_string(row,"Name")
+    result.push(",\"name\":${quoted(name)}")
+    let show_tree = provider_string(row,"Sieve")=="" && !provider_bool(row,"Simple")
+    for field in ["Sieve","Simple","Tree","Version"] {
+        let value = "null"
+        if row.get(field) is .Some(item) && (field!="Tree" || show_tree) { value=item.encode() }
+        result.push(",${quoted(std.text.ascii_lower_str(field))}:$value")
+    }
+    result.push("}")
+    result
+}
+
+fn rule_listing(mut a: Account, rows: std.json.DocNode, args: std.json.DocNode) -> str {
+    let offset = unsigned_arg(args,"offset",0)
+    let limit = unsigned_arg(args,"limit",20)
+    if !owner_fields(args,["offset","limit"]) || limit==0 || limit>50 || offset>100000 { return "null" }
+    for key in ["offset","limit"] {
+        if args.get(key) is .Some(n) && n.as_u64().is_none() { return "null" }
+    }
+    let out: Vec<str> = []
+    let it = rows.fields()
+    let i = 0u64
+    while it.next(rows) is .Some(entry) {
+        i += 1
+        if i<=offset || i>offset+limit { continue }
+        let value = describe_rule(mut a,entry.value)
+        if value.is_empty() { return "null" }
+        out.push(move value)
+    }
+    "{\"filters\":[${std.text.join(out,",")}],\"total\":${rows.len()},\"more\":${offset+limit<rows.len()}}"
+}
+
+fn rule_destination(mut a: Account, args: std.json.DocNode) -> str needs { Vault, ProtonCurl, std.sys.Random } {
+    // Filters may resolve an exact target even without browsing mail there.
+    let old = a.custom_folders
+    a.custom_folders = true
+    let loaded = refresh_labels(mut a)
+    a.custom_folders = old
+    if !loaded { return "" }
+    let labels = obj(std.json.encode(a.labels))
+    if labels.is_empty() { return "" }
+    let target = filter_destination(provider_string(args,"destination"),labels.root())
+    std.json.decode<str>(target) ?? ""
+}
+
+priv fn reorder_rules(mut a: Account, rows: std.json.DocNode, args: std.json.DocNode) -> Option<RulePlan> {
+    let .Some(order) = args.get("order") else { return .None }
+    if rows.len()<2 || !order.is_array() || order.len()!=rows.len() { return .None }
+    let ids: Vec<str> = []
+    let before: Vec<str> = []
+    let after: Vec<str> = []
+    let current: Vec<str> = []
+    let it = rows.fields()
+    while it.next(rows) is .Some(entry) {
+        current.push(entry.key_str())
+        let item = describe_rule(mut a,entry.value)
+        if item.is_empty() { return .None }
+        before.push(move item)
+    }
+    let seq = order.elems()
+    while seq.next(order) is .Some(item) {
+        let key=rule_key(a,item.as_str() ?? "")
+        if key=="" || ids.contains(key) { return .None }
+        let .Some(row)=rows.get(key) else { return .None }
+        after.push(describe_rule(mut a,row))
+        ids.push(move key)
+    }
+    if std.json.encode(ids)==std.json.encode(current) { return .None }
+    .Some(RulePlan { review:"\"action\":\"reorder\",\"before\":[${std.text.join(before,",")}],\"after\":[${std.text.join(after,",")}]",
+        method:"PUT",path:"/mail/v4/filters/order",body:"{\"FilterIDs\":${std.json.encode(ids)}}" })
+}
+
+priv fn rule_plan(mut a: Account, rows: std.json.DocNode, op: str, args: std.json.DocNode) -> Option<RulePlan>
+    needs { Vault, ProtonCurl, std.sys.Random } {
+    if op=="preview_filter_matches" || op=="backfill_filter" { return scan_rules(mut a,rows,op,args) }
+    let handle = provider_string(args,"filter_id")
+    if args.get("filter_id") is .Some(h) && !h.is_str() { return .None }
+    let key = rule_key(a,handle)
+    let before = "null"
+    let base = "/mail/v4/filters"
+    if handle!="" {
+        if key=="" { return .None }
+        let .Some(row)=rows.get(key) else { return .None }
+        before = describe_rule(mut a,row)
+        if before=="" { return .None }
+    }
+    if op=="manage_filter" {
+        if !owner_fields(args,["action","filter_id","order","confirmation"]) { return .None }
+        let action = provider_string(args,"action")
+        if action=="reorder" && handle=="" { return reorder_rules(mut a,rows,args) }
+        if key=="" || (action!="pause" && action!="resume") { return .None }
+        if args.get("order") is .Some(order) && !order.is_null() && (!order.is_array() || order.len()!=0) { return .None }
+        let enabled = action=="resume"
+        if enabled==provider_bool(obj(before).root(),"enabled") { return .None }
+        let suffix = if enabled { "enable" } else { "disable" }
+        return .Some(RulePlan { review:"\"action\":\"$action\",\"before\":$before,\"enabled\":$enabled",method:"PUT",path:"$base/$key/$suffix" })
+    }
+    if op=="delete_filter" && key!="" && owner_fields(args,["filter_id","confirmation"]) {
+        return .Some(RulePlan { review:"\"action\":\"delete\",\"before\":$before",method:"DELETE",path:"$base/$key" })
+    }
+    if op!="save_filter" || !owner_fields(args,["name","field","value","destination","filter_id","enabled","confirmation"]) { return .None }
+    let compiled = obj(filter_rule(args))
+    if compiled.is_empty() { return .None }
+    let .Some(payload) = compiled.root().get("payload") else { return .None }
+    let .Some(after) = compiled.root().get("after") else { return .None }
+    let name = filter_fold(provider_string(args,"name"))
+    let it = rows.fields()
+    while it.next(rows) is .Some(entry) {
+        if entry.key_str()!=key && filter_fold(provider_string(entry.value,"Name"))==name { return .None }
+    }
+    let target = rule_destination(mut a,args)
+    if target=="" { return .None }
+    let action = if key=="" { "create" } else { "replace" }
+    let path = if key=="" { base.clone() } else { "$base/$key" }
+    let script = provider_string(payload,"Sieve")
+    let body = payload.encode()
+    if key=="" { body = "{\"ID\":\"\",${body[1..body.len()]}" }
+    .Some(RulePlan { review:"\"action\":\"$action\",\"before\":$before,\"after\":${after.encode()}",
+        target:move target,method:if key=="" { "POST" } else { "PUT" },path:move path,body:move body,
+        check:"{\"Version\":2,\"Sieve\":${quoted(script)}}" })
+}
+
+fn filter_action(mut a: Account, op: str, args: std.json.DocNode) -> str needs { Vault, ProtonCurl, std.sys.Random } {
+    let mutating = op!="list_filters" && op!="preview_filter_matches"
+    let prior = RuleReview { token:a.review.token.clone(),snapshot:a.review.snapshot.clone(),until:a.review.until }
+    if mutating { a.review=RuleReview {} }
+    let token=provider_string(args,"confirmation")
+    if args.get("confirmation") is .Some(value) && !value.is_str() { return "null" }
+    if token!="" && (!mutating || std.perf.now_ns()>=prior.until || !std.crypto.ct_eq(token,prior.token)) { return "null" }
+    let doc=obj(fetch(mut a,"/mail/v4/filters"))
+    if doc.is_empty() { return "null" }
+    let .Some(filters)=doc.root().get("Filters") else { return "null" }
+    if !filters.is_array() || filters.len()>1024 { return "null" }
+    let inventory=filter_inventory(filters)
+    let rows=obj(inventory)
+    if rows.is_empty() { return "null" }
+    if op=="list_filters" { return rule_listing(mut a,rows.root(),args) }
+    let .Some(plan)=rule_plan(mut a,rows.root(),op,args) else { return "null" }
+    if !mutating { return "{${plan.review}}" }
+    if op=="backfill_filter" && plan.count==0 {
+        if token!="" { return "null" }
+        return "{${plan.review},\"requires_confirmation\":false}"
+    }
+    let binding_fields: Vec<str> = [a.expected.clone(),op.clone(),inventory,plan.target.clone(),plan.review.clone(),plan.path.clone(),plan.body.clone()]
+    let state = fixture_digest(std.json.encode(binding_fields))
+    if token=="" {
+        let nonce=owner_nonce() ?? { return "null" }
+        a.review=RuleReview { token:nonce.clone(),snapshot:move state,until:std.perf.now_ns()+300000000000 }
+        return "{${plan.review},\"requires_confirmation\":true,\"confirmation\":\"$nonce\",\"expires_in\":300}"
+    }
+    if !review_valid(prior,std.perf.now_ns(),token,state) { return "null" }
+    if op=="backfill_filter" { return file_matches(mut a,plan,prior.until) }
+    if plan.check!="" {
+        let reply=http_write(a.uid,a.access,"PUT","/mail/v4/filters/check",plan.check)
+        if !successful(reply) { return "null" }
+        let check=obj(reply.body)
+        if check.root().get("Issues") is .Some(issues) && (!issues.is_array() || issues.len()!=0) { return "null" }
+    }
+    if std.perf.now_ns()>=prior.until { return "null" }
+    let reply=http_write(a.uid,a.access,plan.method,plan.path,plan.body)
+    if !successful(reply) { return "null" }
+    if op=="delete_filter" { return r#"{"deleted":true}"# }
+    if op=="manage_filter" { return r#"{"updated":true}"# }
+    let result=obj(reply.body)
+    let .Some(saved)=result.root().get("Filter") else { return "null" }
+    if plan.method=="PUT" && provider_string(saved,"ID")!=rule_key(a,provider_string(args,"filter_id")) { return "null" }
+    let value=describe_rule(mut a,saved)
+    if value=="" { return "null" }
+    "{\"saved\":true,\"filter\":$value}"
+}
+
+fn review_valid(previous: RuleReview, now: u64, supplied: str, snapshot: str) -> bool {
+    previous.token.len()==64 && previous.snapshot.len()==64 && now<previous.until &&
+    std.crypto.ct_eq(previous.token,supplied) && std.crypto.ct_eq(previous.snapshot,snapshot)
+}
+
+@derive(Copy, Eq, Hash)
+struct RuleState { pending: bool = false, stale: bool = false, expired: bool = false, invalid: bool = false }
+@derive(Copy)
+enum RuleEvent { Preview, Changed, Expire, Confirm, Mismatch }
+struct RuleModel {}
+impl verify.Model<RuleState, RuleEvent> for RuleModel {
+    fn init(_m: Self, mut out: Vec<RuleState>) { out.push(RuleState {}) }
+    fn actions(_m: Self, _s: RuleState, mut out: Vec<RuleEvent>) {
+        out.push(.Preview)
+        out.push(.Changed)
+        out.push(.Expire)
+        out.push(.Confirm)
+        out.push(.Mismatch)
+    }
+    fn step(_m: Self, state: RuleState, action: RuleEvent) -> Option<RuleState> {
+        let next = state
+        if action is .Preview { return .Some(RuleState { pending:true }) }
+        if action is .Changed { next.stale=true; return .Some(next) }
+        if action is .Expire { next.expired=true; return .Some(next) }
+        let token=std.text.repeat("a",64)
+        let snapshot=std.text.repeat("b",64)
+        let previous=if state.pending { RuleReview { token:token.clone(),snapshot:snapshot.clone(),until:2 } } else { RuleReview {} }
+        let matched=action is .Confirm
+        let allowed=review_valid(previous,if state.expired {2} else {1},
+            if matched {token.clone()} else {snapshot.clone()}, if state.stale {token.clone()} else {snapshot.clone()})
+        .Some(RuleState { invalid:allowed!=(state.pending && matched && !state.stale && !state.expired) })
+    }
+    fn check(_m: Self, state: RuleState, mut broken: Vec<verify.FailureId>) {
+        if state.invalid { broken.push(verify.FailureId.invariant("review",.Custom("filter approval escaped its snapshot"))) }
+    }
+}
+test "filter approval binds a single live rule and destination snapshot" {
+    let graph=verify.spec<RuleModel,RuleState,RuleEvent>(RuleModel {}).explore(verify.ExploreOptions {})
+    assert graph.is_exhausted() && graph.states_len()==8 && graph.generated_edges()==40
+}

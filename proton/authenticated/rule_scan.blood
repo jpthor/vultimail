@@ -1,0 +1,92 @@
+namespace proton
+
+fn rule_people(row: std.json.DocNode, key: str) -> Vec<str> {
+    let addresses: Vec<str> = []
+    let .Some(values)=row.get(key) else { return addresses }
+    if !values.is_array() || values.len()>2048 { return addresses }
+    let it = values.elems()
+    while it.next(values) is .Some(person) {
+        let address=provider_string(person,"Address")
+        if address_allowed(address) { addresses.push(move address) }
+    }
+    addresses
+}
+
+fn scan_rules(mut a: Account, rules: std.json.DocNode, op: str, args: std.json.DocNode) -> Option<RulePlan>
+    needs { Vault, ProtonCurl, std.sys.Random } {
+    let backfill=op=="backfill_filter"
+    if !a.content || !a.custom_folders || (backfill && !a.organize) ||
+       !owner_fields(args,["field","value","destination","folder","page","limit","confirmation"]) { return .None }
+    let field=provider_string(args,"field")
+    let value=provider_string(args,"value")
+    let test_text=filter_condition(field,value)
+    let destination=provider_string(args,"destination")
+    let folder=provider_string(args,"folder")
+    let page=unsigned_arg(args,"page",10001)
+    let limit=unsigned_arg(args,"limit",0)
+    if test_text=="" || page>10000 || limit==0 || limit>100 || (backfill && limit>25) ||
+       folder==destination || folder=="Drafts" || folder=="Sent" || folder=="Spam" || folder=="Trash" { return .None }
+    let target=rule_destination(mut a,args)
+    let label=selected_label(a,folder)
+    if target=="" || label=="" || target==label { return .None }
+    let warnings: Vec<str> = []
+    let fs=rules.fields()
+    while fs.next(rules) is .Some(entry) {
+        let row=entry.value
+        if unsigned_arg(row,"Status",0)==0 { continue }
+        let token=issue_handle(mut a,"rule",entry.key_str())
+        if token=="" { return .None }
+        let overlap=filter_overlap(test_text,provider_string(row,"Sieve"))
+        let .Some(priority)=row.get("Priority") else { return .None }
+        warnings.push("{\"filter_id\":\"$token\",\"name\":${quoted(provider_string(row,"Name"))},\"priority\":${priority.encode()},${overlap[1..overlap.len()]}")
+    }
+    let doc=obj(fetch(mut a,"/mail/v4/messages?LabelID=$label&Page=$page&PageSize=$limit&Sort=Time&Desc=1"))
+    if doc.is_empty() { return .None }
+    let .Some(rows)=doc.root().get("Messages") else { return .None }
+    if !rows.is_array() || rows.len()>limit { return .None }
+    let items: Vec<str> = []
+    let ids: Vec<str> = []
+    let it=rows.elems()
+    while it.next(rows) is .Some(row) {
+        let sender=mail_allowed_sender(a,row,label)
+        let labels=strings(row,"LabelIDs")
+        if sender=="" || labels.contains(target) || labels.contains("3") || labels.contains("4") ||
+           labels.contains("7") || labels.contains("8") { continue }
+        let subject=provider_string(row,"Subject")
+        let to=rule_people(row,"ToList")
+        let cc=rule_people(row,"CCList")
+        let people=to.clone()
+        for addr in cc { people.push(addr.clone()) }
+        for addr in rule_people(row,"BCCList") { people.push(addr.clone()) }
+        let check=obj("{\"sender\":${quoted(sender)},\"subject\":${quoted(subject)},\"recipients\":${std.json.encode(people)},\"field\":${quoted(field)},\"value\":${quoted(value)}}")
+        if check.is_empty() || filter_matches(check.root())!="true" { continue }
+        let id=provider_string(row,"ID")
+        if !valid_message_id(id) || ids.contains(id) { return .None }
+        let handle=issue_handle(mut a,"mail-$label",id)
+        if handle=="" { return .None }
+        ids.push(move id)
+        items.push("{\"folder\":${quoted(folder)},\"message_id\":\"$handle\",\"sender\":${quoted(sender)},\"subject\":${quoted(clean_text(subject,400))},\"to\":${std.json.encode(to)},\"cc\":${std.json.encode(cc)},\"time\":${unsigned_arg(row,"Time",0)},\"unread\":${unsigned_arg(row,"Unread",0)==1},\"attachments\":${unsigned_arg(row,"NumAttachments",0)}}")
+    }
+    let review="\"field\":${quoted(field)},\"value\":${quoted(value)},\"destination\":${quoted(destination)},\"folder\":${quoted(folder)},\"page\":$page,\"limit\":$limit,\"count_on_page\":${ids.len()},\"more\":${rows.len()==limit},\"messages\":[${std.text.join(items,",")}],\"enabled_rules_in_order\":[${std.text.join(warnings,",")}],\"scope\":\"Visible headers on this page only. Other rules and spam tests are not simulated.\""
+    .Some(RulePlan { review:move review,target:"$label:$target",count:ids.len(),body:"{\"LabelID\":${quoted(target)},\"IDs\":${std.json.encode(ids)}}" })
+}
+
+fn file_matches(mut a: Account, plan: RulePlan, until: u64) -> str needs { ProtonCurl } {
+    if plan.count<1 || plan.count>25 || std.perf.now_ns()>=until { return "null" }
+    let reply=http_write(a.uid,a.access,"PUT","/mail/v4/messages/label",plan.body)
+    if reply.status<200 || reply.status>=300 { return "null" }
+    let doc=obj(reply.body)
+    if doc.is_empty() { return "null" }
+    let code=unsigned_arg(doc.root(),"Code",0)
+    if code!=1000 && code!=1001 { return "null" }
+    let count=0u64
+    if doc.root().get("Responses") is .Some(rows) {
+        if !rows.is_array() || rows.len()!=plan.count { return "null" }
+        let it=rows.elems()
+        while it.next(rows) is .Some(row) {
+            let .Some(response)=row.get("Response") else { return "null" }
+            if unsigned_arg(response,"Code",0)==1000 { count+=1 }
+        }
+    } else if code==1000 { count=plan.count } else { return "null" }
+    "{\"requested\":${plan.count},\"applied\":$count,\"verify_folder\":true,\"complete\":${plan.count==count}}"
+}

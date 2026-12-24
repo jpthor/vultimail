@@ -239,7 +239,7 @@ priv fn filter_domain(domain: str) -> bool {
     true
 }
 
-priv fn filter_condition(field: str, value: str) -> str {
+fn filter_condition(field: str, value: str) -> str {
     let quoted = filter_literal(value, 254)
     if quoted == "" { return "" }
     if field == "subject" { return "header :contains \"Subject\" $quoted" }
@@ -270,7 +270,7 @@ priv fn filter_leaf(destination: str) -> str {
     parts[1].clone()
 }
 
-priv fn filter_destination(destination: str, labels: std.json.DocNode) -> str {
+fn filter_destination(destination: str, labels: std.json.DocNode) -> str {
     let leaf = filter_leaf(destination)
     if leaf == "" || !labels.is_object() { return "" }
     let expected = filter_fold(leaf)
@@ -295,7 +295,7 @@ priv fn filter_str(obj: std.json.DocNode, key: str) -> str {
 
 priv struct FilterRow { key: str, priority: i64, raw: str }
 
-priv fn filter_inventory(rows: std.json.DocNode) -> str {
+fn filter_inventory(rows: std.json.DocNode) -> str {
     if !rows.is_array() { return "" }
     let entries: Vec<FilterRow> = []
     let keys = Set.new<str>()
@@ -346,13 +346,13 @@ priv fn filter_stop(script: str) -> bool {
     false
 }
 
-priv fn filter_overlap(test_text: str, script: str) -> str {
+fn filter_overlap(test_text: str, script: str) -> str {
     let same = filter_fold(script).contains(filter_fold(test_text))
     let overlap = if same { "possible" } else { "unknown" }
     "{\"same_condition_possible\":$same,\"may_stop\":${filter_stop(script)},\"overlap\":\"$overlap\"}"
 }
 
-priv fn filter_matches(args: std.json.DocNode) -> str {
+fn filter_matches(args: std.json.DocNode) -> str {
     let field = filter_str(args, "field")
     let sender = filter_fold(filter_str(args, "sender"))
     let value = filter_fold(filter_str(args, "value"))
@@ -377,7 +377,7 @@ priv fn filter_matches(args: std.json.DocNode) -> str {
     "false"
 }
 
-priv fn filter_rule(args: std.json.DocNode) -> str {
+fn filter_rule(args: std.json.DocNode) -> str {
     let name = filter_str(args, "name")
     let field = filter_str(args, "field")
     let value = filter_str(args, "value")
