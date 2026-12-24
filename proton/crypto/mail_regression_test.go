@@ -1,0 +1,227 @@
+//go:build vmfixture
+
+package main
+
+import (
+	"encoding/json"
+	"maps"
+	"os"
+	"reflect"
+	"strconv"
+	"strings"
+	"testing"
+)
+
+func mailRecord(t *testing.T, dir, name string) record {
+	t.Helper()
+	raw := fixture[[]byte](t)(os.ReadFile(dir + "/" + name))
+	var row record
+	if err := json.Unmarshal(raw, &row); err != nil {
+		t.Fatalf("invalid fixture %s: %v", name, err)
+	}
+	return row
+}
+
+func noMailMutation(t *testing.T, dir string, operations ...string) {
+	t.Helper()
+	for _, op := range operations {
+		if _, err := os.Stat(dir + "/" + op + ".request"); !os.IsNotExist(err) {
+			t.Fatalf("unexpected %s request", op)
+		}
+	}
+}
+
+func TestFilterLifecycle(t *testing.T) {
+	for _, tc := range []string{"replace-delete", "reorder", "failed-check", "unapproved"} {
+		t.Run(tc, func(t *testing.T) {
+			grants := []string{"filters"}
+			if tc == "unapproved" {
+				grants = []string{"content"}
+			}
+			dir, write, call := startDriveFixture(t, record{"grants": grants})
+			first := record{"ID": "rule-one", "Name": "Original", "Priority": 1, "Status": 1, "Version": 2, "Sieve": "stop;"}
+			second := record{"ID": "rule-two", "Name": "Other", "Priority": 2, "Status": 0, "Version": 2, "Sieve": "stop;"}
+			write("filters.json", record{"Code": 1000, "Filters": []record{second, first}})
+			write("folders.json", record{"Code": 1000, "Labels": []record{{"Name": "Filed", "ID": "folder-id", "Type": 3}}})
+			write("labels.json", record{"Code": 1000, "Labels": []record{}})
+			write("filter_check.json", record{"Code": 1000, "Issues": []string{}})
+			for _, path := range []string{"delete", "disable", "enable", "order"} {
+				write("filter_"+path+".json", record{"Code": 1000})
+			}
+			save := record{"name": "Route", "field": "sender", "value": "fixture@example.invalid", "destination": "Folders/Filed", "enabled": true}
+			confirm := func(op string, args record) record {
+				t.Helper()
+				preview := call(op, args)
+				if preview["requires_confirmation"] != true || preview["confirmation"] == nil {
+					t.Fatal("no review", op)
+				}
+				approved := maps.Clone(args)
+				approved["confirmation"] = preview["confirmation"]
+				result := call(op, approved)
+				if call(op, approved) != nil {
+					t.Fatal("approval replay", op)
+				}
+				return result
+			}
+			list := call("list_filters", record{})
+			if tc == "unapproved" {
+				if list != nil || call("save_filter", save) != nil {
+					t.Fatal("filters without grant")
+				}
+				return
+			}
+			rules := list["filters"].([]any)
+			a, b := rules[0].(record)["filter_id"], rules[1].(record)["filter_id"]
+			switch tc {
+			case "replace-delete":
+				save["filter_id"] = a
+				replacement := maps.Clone(first)
+				replacement["Name"] = "Route"
+				write("filter_update.json", record{"Code": 1000, "Filter": replacement})
+				if confirm("save_filter", save)["saved"] != true {
+					t.Fatal("replacement rejected")
+				}
+				changed := mailRecord(t, dir, "filter_update.request")
+				if changed["Name"] != "Route" || changed["Sieve"] != mailRecord(t, dir, "filter_check.request")["Sieve"] {
+					t.Fatal("replacement diverged from checked Sieve")
+				}
+				replacement["Sieve"] = changed["Sieve"]
+				write("filters.json", record{"Code": 1000, "Filters": []record{second, replacement}})
+				if confirm("delete_filter", record{"filter_id": a})["deleted"] != true {
+					t.Fatal("deletion rejected")
+				}
+				if _, err := os.Stat(dir + "/filter_delete.request"); err != nil {
+					t.Fatal(err)
+				}
+			case "failed-check":
+				save["confirmation"] = call("save_filter", save)["confirmation"]
+				write("filters.json", record{"Code": 1000, "Filters": []record{second}})
+				if call("save_filter", save) != nil {
+					t.Fatal("stale approval accepted")
+				}
+				noMailMutation(t, dir, "filter_check", "filter_create")
+				delete(save, "confirmation")
+				write("filter_check.json", record{"Code": 1000, "Issues": []string{"invalid"}})
+				if confirm("save_filter", save) != nil {
+					t.Fatal("invalid script accepted")
+				}
+				if _, err := os.Stat(dir + "/filter_check.request"); err != nil {
+					t.Fatal(err)
+				}
+				noMailMutation(t, dir, "filter_create")
+			case "reorder":
+				for _, step := range []struct {
+					action, file string
+					id           any
+				}{{"pause", "disable", a}, {"resume", "enable", b}} {
+					if confirm("manage_filter", record{"action": step.action, "filter_id": step.id, "order": nil})["updated"] != true {
+						t.Fatal(step.action)
+					}
+					if _, err := os.Stat(dir + "/filter_" + step.file + ".request"); err != nil {
+						t.Fatal(err)
+					}
+				}
+				for _, bad := range [][]any{{a, a}, {a}, {a, b}, {b, "raw"}} {
+					if call("manage_filter", record{"action": "reorder", "order": bad}) != nil {
+						t.Fatal("invalid permutation accepted")
+					}
+				}
+				noMailMutation(t, dir, "filter_order")
+				if confirm("manage_filter", record{"action": "reorder", "order": []any{b, a}})["updated"] != true {
+					t.Fatal("reorder rejected")
+				}
+				if !reflect.DeepEqual(mailRecord(t, dir, "filter_order.request"), record{"FilterIDs": []any{"rule-two", "rule-one"}}) {
+					t.Fatal("wrong filter order")
+				}
+			}
+		})
+	}
+}
+
+func syntheticMessage(n int) record {
+	return record{"ID": "m" + strconv.Itoa(n), "Sender": record{"Address": "actor@example.invalid"}, "Time": 1735689600 + n, "Subject": "Subject " + strconv.Itoa(n), "Unread": 1, "LabelIDs": []string{"0"}}
+}
+
+func TestMailArrivalContinuation(t *testing.T) {
+	_, write, call := startDriveFixture(t, record{"grants": []string{"content"}, "folders": []string{"INBOX", "Archive"}, "blocked_senders": []string{"blocked@example.invalid"}})
+	page := func(fields record) record {
+		args := record{"folder": "INBOX", "limit": 10, "unread": false}
+		maps.Copy(args, fields)
+		return call("mail", args)
+	}
+	write("messages.json", record{"Code": 1000, "Messages": []record{}})
+	empty := page(nil)["cursor"]
+	if empty == nil {
+		t.Fatal("empty inbox lacks anchor")
+	}
+	rows := []record{syntheticMessage(3), syntheticMessage(2), syntheticMessage(1), syntheticMessage(0)}
+	rows[0]["Sender"] = record{"Address": "blocked@example.invalid"}
+	write("messages.json", record{"Code": 1000, "Messages": rows})
+	first := page(record{"after_id": empty, "limit": 2})
+	items := first["messages"].([]any)
+	if len(items) != 2 || items[0].(record)["Subject"] != "Subject 0" || items[1].(record)["Subject"] != "Subject 1" || first["more_new"] != true {
+		t.Fatal("arrival order or continuation incorrect")
+	}
+	last := page(record{"after_id": first["cursor"]})
+	items = last["messages"].([]any)
+	if len(items) != 1 || items[0].(record)["Subject"] != "Subject 2" || strings.Contains(string(driveJSON(last)), "blocked@") {
+		t.Fatal("unexpected final page")
+	}
+	if got := page(record{"after_id": last["cursor"]}); len(got["messages"].([]any)) != 0 {
+		t.Fatal("replayed arrivals")
+	}
+	if call("read_email", record{"folder": "INBOX", "message_id": last["cursor"]}) != nil {
+		t.Fatal("cursor used as read handle")
+	}
+	for _, args := range []record{{"after_id": "raw"}, {"after_id": last["cursor"], "folder": "Archive"}, {"page": 1001}, {"offset": 100}, {"full_text": true, "query": ""}} {
+		if page(args) != nil {
+			t.Fatal("invalid arrival request")
+		}
+	}
+	write("messages.json", record{"Code": 1000, "Messages": rows[1:]})
+	if page(record{"after_id": last["cursor"]}) != nil {
+		t.Fatal("missing anchor accepted")
+	}
+	if page(record{"limit": 1})["next_offset"] != float64(1) || page(record{"offset": 1})["messages"].([]any)[0].(record)["Subject"] != "Subject 1" {
+		t.Fatal("page offsets")
+	}
+	rows = nil
+	for i := 100; i > 0; i-- {
+		rows = append(rows, syntheticMessage(i))
+	}
+	write("messages.json", record{"Code": 1000, "Messages": rows})
+	if page(record{"after_id": empty}) != nil || page(nil)["more_pages"] != true {
+		t.Fatal("lost full-page boundary")
+	}
+}
+
+func TestMailMutationRechecksSource(t *testing.T) {
+	_, write, call := startDriveFixture(t, record{"grants": []string{"organize"}, "blocked_senders": []string{"blocked@example.invalid"}})
+	row := syntheticMessage(1)
+	write("messages.json", record{"Code": 1000, "Messages": []record{row}})
+	token := call("mail", record{"folder": "INBOX", "limit": 1, "unread": false})["messages"].([]any)[0].(record)["message_id"]
+	args := record{"folder": "INBOX", "message_id": token, "action": "read"}
+	write("read.json", record{"Code": 1000})
+	for _, change := range []record{{"ID": "other"}, {"Sender": record{"Address": "blocked@example.invalid"}}, {"LabelIDs": []string{"4"}}} {
+		changed := maps.Clone(row)
+		maps.Copy(changed, change)
+		write("message.json", record{"Code": 1000, "Message": changed})
+		if call("organize_email", args) != nil {
+			t.Fatal("stale message accepted")
+		}
+	}
+	write("message.json", record{"Code": 1000, "Message": row})
+	for _, responses := range [][]record{{}, {{"ID": "m1", "Response": record{"Code": 4000}}}, {{"ID": "other", "Response": record{"Code": 1000}}}} {
+		write("read.json", record{"Code": 1001, "Responses": responses})
+		if call("organize_email", args) != nil {
+			t.Fatal("wrong per-item acknowledgement accepted")
+		}
+	}
+	for _, action := range []string{"read", "unread", "flag", "unflag"} {
+		args["action"] = action
+		write(action+".json", record{"Code": 1001, "Responses": []record{{"ID": "m1", "Response": record{"Code": 1000}}}})
+		if call("organize_email", args)["accepted"] != true {
+			t.Fatal("valid action rejected", action)
+		}
+	}
+}
