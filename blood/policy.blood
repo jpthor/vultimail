@@ -1,13 +1,13 @@
 namespace vultimail
 
-/// Keep in sync with providers.GRANTS. An unknown grant invalidates the enrollment.
+/// An unknown grant invalidates the enrollment.
 fn grant_service(grant: str) -> str {
     match grant {
         "schedule" | "filters" | "empty_trash" | "empty_spam" | "folders" | "content" |
         "attachments" | "organize" | "draft" | "send" => "mail",
         "calendar_admin" | "rsvp" | "event_create" | "event_edit" => "calendar",
         "groups" | "contact_details" | "contact_create" | "contact_edit" => "contacts",
-        "tree_write" | "shares" | "tree" | "download" | "file_edit" | "upload" => "drive",
+        "acl" | "tree_write" | "shares" | "tree" | "download" | "file_edit" | "upload" => "drive",
         _ => "",
     }
 }
@@ -16,7 +16,8 @@ priv fn enabled(scope: Scope, name: str) -> bool {
     let grant = tool_grant(name)
     if grant == "" || !scope.grants.contains(grant) { return false }
     if grant == "calendar_admin" && !scope.grants.contains("event_edit") { return false }
-    if grant == "tree_write" || grant == "shares" {
+    if grant == "acl" && !scope.grants.contains("shares") { return false }
+    if grant == "tree_write" || grant == "shares" || grant == "acl" {
         for prerequisite in ["tree", "file_edit", "upload", "download"] {
             if !scope.grants.contains(prerequisite) { return false }
         }
@@ -192,4 +193,18 @@ test "compound drive and contact permissions require every prerequisite" {
     assert visible(full, "copy_file") && !visible(full, "save_attachment")
     assert visible(full, "list_contact_records") && visible(full, "create_contacts")
     assert visible(full, "merge_contact_batch") && visible(full, "undo_contact_batch")
+}
+
+test "Drive membership needs independent consent and all sharing prerequisites" {
+    let grants:Vec<str> = ["acl","shares","tree","file_edit","download","upload"]
+    for omitted in 0..7 {
+        let selected:Vec<str> = []
+        for i in 0..grants.len() { if i != omitted { selected.push(grants[i].clone()) } }
+        let scope = Scope {ok:true,grants:move selected,services:["drive"]}
+        let ops=allowed_operations(scope)
+        scope.operations=move ops
+        assert visible(scope,"manage_drive_acl") == (omitted==6)
+        assert visible(scope,"list_drive_acl") == (omitted==6)
+    }
+    assert tool_read_only("list_drive_acl") && !tool_read_only("manage_drive_acl")
 }

@@ -113,3 +113,20 @@ test "strict argument validation rejects malformed or ambiguous inputs" {
         assert normalize("merge_contact_batch", args.root()) == ""
     }
 }
+
+test "membership requests support only explicit ACL fields" {
+    let input = std.json.Doc.parse(r#"{"destination":"Team","email":"member@example.invalid","action":"revoke"}"#)?
+    assert normalize("manage_drive_acl",input.root()) == r#"{"destination":"Team","email":"member@example.invalid","action":"revoke","role":"","confirmation":""}"#
+    let invalid = std.json.Doc.parse(r#"{"destination":"Team","url":"outside"}"#)?
+    assert normalize("list_drive_acl",invalid.root())==""
+}
+
+test "all declared MCP names have unique consistent schemas" {
+    let seen=Set.new<str>()
+    for name in tool_names() {
+        assert seen.insert(name.clone())
+        let doc=std.json.Doc.parse(definition_json(name))?
+        assert string_field(doc.root(),"name")==name
+        assert doc.root().get("inputSchema").is_some()
+    }
+}

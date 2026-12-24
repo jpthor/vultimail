@@ -38,6 +38,7 @@ struct Account {
     calendar_write: bool = false,
     calendar_delete: bool = false,
     grants: Vec<str> = [],
+    drive_review: RuleReview = RuleReview {},
     mail_review: RuleReview = RuleReview {},
     review: RuleReview = RuleReview {},
     senders: Vec<str> = [],
@@ -99,7 +100,7 @@ fn account_config(raw: str) -> Option<Account> {
         drive = std.json.decode<Vec<str>>(values.encode()) ?? { return .None }
         if root == "" { return .None }
         for grant in drive {
-            if grant != "tree" && grant != "download" && grant != "upload" && grant != "file_edit" && grant != "tree_write" && grant != "shares" { return .None }
+            if grant != "tree" && grant != "download" && grant != "upload" && grant != "file_edit" && grant != "tree_write" && grant != "shares" && grant != "acl" { return .None }
         }
     }
     let drive_shares = drive_share_policy(cfg,root,drive) ?? { return .None }
