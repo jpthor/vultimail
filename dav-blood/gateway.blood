@@ -24,11 +24,13 @@ priv fn read_record(conn: Connection, cfg: Config, card: bool, handle: str) -> O
     if doc.is_empty() || field(doc.root(), "path") != handle || !pin(field(doc.root(), "etag")) {
         return .None
     }
-    record_item(field(doc.root(), "content"), card)
+    let .Some(item) = record_item(field(doc.root(), "content"), card) else { return .None }
+    item.owner_handle = handle.clone()
+    .Some(move item)
 }
 
 priv fn record_item(body: str, card: bool) -> Option<Item> {
-    let .Some(meta) = resource(body, card) else { return .None }
+    let .Some(meta) = configured_resource(body, card, true) else { return .None }
     let parent = if card { "/vulti/contacts/" } else { "/vulti/default/" }
     let suffix = if card { "vcf" } else { "ics" }
     let href = "$parent${digest(meta.uid)}.$suffix"
@@ -164,12 +166,13 @@ fn gateway(mut index: Store, request: Request, body: str) -> str needs { std.os.
     let .Some(cfg) = parse_config(raw) else { return unavailable }
     let req = request
     let scope = authorized(cfg.devices, req.authorization)
-    req.writable = scope == "contacts-write" || scope == "contacts-delete"
-    req.deletable = scope == "contacts-delete"
-    req.access = if req.writable { "contacts" } else { scope.clone() }
+    let event_write = scope == "calendar-write" || scope == "calendar-delete"
+    req.writable = event_write || scope == "contacts-write" || scope == "contacts-delete"
+    req.deletable = scope == "contacts-delete" || scope == "calendar-delete"
+    req.access = if event_write { "calendar" } else if req.writable { "contacts" } else { scope.clone() }
     if req.access == "" { return challenge() }
     let same = binding(cfg) == index.binding_id
-    let writing = can_send_contact(scope,req.path,req.method,same)
+    let writing = can_send_contact(scope,req.path,req.method,same) || can_send_event(scope,req.path,req.method,same)
     if !writing && !can_read(req.access, req.path, req.method, same) {
         return error_reply("403 Forbidden")
     }
@@ -186,6 +189,7 @@ fn gateway(mut index: Store, request: Request, body: str) -> str needs { std.os.
         let parent = if card { "/vulti/contacts/" } else { "/vulti/default/" }
         commit_index(mut index, mut snapshot, parent)
         if writing {
+            if event_write { return submit_event(conn,cfg,snapshot,req,body,index.config_dir,raw) }
             return submit_contact(conn,cfg,snapshot,req,body,index.config_dir,raw)
         }
     } else {

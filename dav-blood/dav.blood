@@ -9,6 +9,7 @@ struct Item {
     etag: str = "",
     body: str = "",
     uid: str = "",
+    owner_handle: str = "",
     token: str = "",
     revision: u64 = 0,
     window: Window = Window {},

@@ -1,0 +1,361 @@
+namespace proton
+
+priv const CAL_INVALID: str = r#"{"error":"invalid"}"#
+priv const CAL_STALE: str = r#"{"error":"conflict"}"#
+priv const CAL_LOST: str = r#"{"error":"unavailable"}"#
+
+struct CalParts {
+    timing: str,
+    details: str,
+    sequence: u64,
+}
+
+priv fn cal_parts(text: str, uid: str, address: str, previous: bool, sequence: u64) -> Option<CalParts> {
+    if text.len()>65536 || uid.is_empty() || uid.len()>512 || !address_allowed(address) { return .None }
+    let flat = text.replace("\r\n","\n").replace("\n ","").replace("\n\t","")
+    if flat.contains("\r") || flat.contains("\x00") { return .None }
+    let fields = Map.new<str,str>()
+    let seen = Set.new<str>()
+    let lines = flat.split("\n")
+    let phase = 0u64
+    for line in lines {
+        if phase==0 && line=="BEGIN:VCALENDAR" { phase=1; continue }
+        if phase==1 && line=="VERSION:2.0" { phase=2; continue }
+        if phase==2 && line.starts_with("PRODID:") { continue }
+        if phase==2 && line=="BEGIN:VEVENT" { phase=3; continue }
+        if phase==3 && line=="END:VEVENT" { phase=4; continue }
+        if phase==4 && line=="END:VCALENDAR" { phase=5; continue }
+        if phase==5 && line=="" { continue }
+        if phase!=3 { return .None }
+        let pair = std.text.splitn(line,":",2)
+        if pair.len()!=2 || !seen.insert(pair[0].clone()) || clean_text(pair[1],16384)!=pair[1] { return .None }
+        match pair[0] {
+            "UID" | "DTSTAMP" | "DTSTART" | "DTEND" | "SEQUENCE" | "ORGANIZER" |
+            "SUMMARY" | "DESCRIPTION" | "LOCATION" => fields.insert(pair[0].clone(),pair[1].clone()),
+            _ => { return .None },
+        }
+    }
+    if phase!=5 || (fields.get("UID") ?? "")!=uid { return .None }
+    let stamp = fields.get("DTSTAMP") ?? ""
+    let start = fields.get("DTSTART") ?? ""
+    let end = fields.get("DTEND") ?? ""
+    let organizer = fields.get("ORGANIZER") ?? ""
+    let title = fields.get("SUMMARY") ?? ""
+    if title.trim()=="" || owner_epoch(stamp).is_none() || owner_epoch(start).is_none() ||
+        owner_epoch(end).is_none() || start>=end || (organizer!="" && filter_fold(organizer)!=filter_fold("mailto:$address")) ||
+        (previous && organizer=="") { return .None }
+    let prior = fields.get("SEQUENCE") ?? "0"
+    if prior.len()>9 || prior.is_empty() { return .None }
+    let count = 0u64
+    for byte in std.bytes.of_str(prior) {
+        if !std.text.is_ascii_digit(byte) { return .None }
+        count = count*10+(byte-'0').to_u64()
+    }
+    if count>=999999999 || (!previous && count>sequence) { return .None }
+    let next = if previous { count } else { sequence }
+    let begin = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\n${sdk_fold("UID:$uid")}\r\n"
+    let finish = "END:VEVENT\r\nEND:VCALENDAR\r\n"
+    let org = sdk_fold("ORGANIZER:mailto:$address")
+    let timing = "${begin}DTSTAMP:$stamp\r\nDTSTART:$start\r\nDTEND:$end\r\nSEQUENCE:$next\r\n$org\r\n$finish"
+    let details = begin.clone()
+    for key in ["SUMMARY","LOCATION","DESCRIPTION"] {
+        if seen.contains(key) { let v = fields.get(key) ?? ""; details.push(sdk_fold("$key:$v")); details.push("\r\n") }
+    }
+    details.push(finish)
+    .Some(CalParts { timing: move timing, details: move details, sequence: count })
+}
+
+priv fn cal_keys(a: Account, bootstrap: std.json.DocNode) -> Option<(str,str)> needs { Vault } {
+    if provider_string(bootstrap,"CalendarID")!=a.calendar { return .None }
+    let .Some(members) = bootstrap.get("Members") else { return .None }
+    let .Some(keys) = bootstrap.get("Keys") else { return .None }
+    let addresses = obj(a.addresses)
+    if addresses.is_empty() || !addresses.root().is_array() || !members.is_array() || !keys.is_array() ||
+       members.len()>512 || keys.len()>64 { return .None }
+    let cal_key = ""
+    let it = keys.elems()
+    while it.next(keys) is .Some(key) {
+        if unsigned_arg(key,"Active",1)!=1 || (keys.len()>1 && unsigned_arg(key,"Primary",0)!=1) { continue }
+        if cal_key!="" || (key.get("CalendarID").is_some() && provider_string(key,"CalendarID")!=a.calendar) { return .None }
+        cal_key = provider_string(key,"PrivateKey")
+    }
+    let secret = calendar_secret(a,bootstrap)
+    if cal_key=="" || secret=="" { return .None }
+    let member = ""
+    let auth = ""
+    let ai = addresses.root().elems()
+    while ai.next(addresses.root()) is .Some(addr) {
+        if filter_fold(provider_string(addr,"Email"))!=filter_fold(a.address) || unsigned_arg(addr,"Status",1)!=1 { continue }
+        let address_id = provider_string(addr,"ID")
+        if !valid_handle(address_id) || member!="" { return .None }
+        let mi = members.elems()
+        while mi.next(members) is .Some(m) {
+            if provider_string(m,"AddressID")!=address_id { continue }
+            if member!="" || !valid_handle(provider_string(m,"ID")) { return .None }
+            member = provider_string(m,"ID")
+        }
+        let .Some(address_keys) = addr.get("Keys") else { return .None }
+        if !address_keys.is_array() || address_keys.len()>64 { return .None }
+        let ki = address_keys.elems()
+        while ki.next(address_keys) is .Some(key) {
+            if unsigned_arg(key,"Active",1)!=1 || unsigned_arg(key,"Primary",0)!=1 { continue }
+            let private = provider_string(key,"PrivateKey")
+            if auth!="" || private=="" { return .None }
+            let token = provider_string(key,"Token")
+            let pass = if token=="" { a.pass.clone() } else { with_user(a,token,provider_string(key,"Signature"),true) }
+            if pass=="" { return .None }
+            let field = if token=="" { "AddressPass" } else { "AddressPass64" }
+            auth = "\"AddressKey\":${quoted(private)},\"$field\":${quoted(pass)},\"CalendarKey\":${quoted(cal_key)},\"CalendarPass\":${quoted(secret)}"
+        }
+    }
+    if member=="" || auth=="" { return .None }
+    .Some((move member,move auth))
+}
+
+priv fn solo_event(event: std.json.DocNode, cal: str, id: str) -> bool {
+    if provider_string(event,"ID")!=id || provider_string(event,"CalendarID")!=cal ||
+       unsigned_arg(event,"IsOrganizer",0)!=1 || provider_string(event,"SharedKeyPacket")=="" { return false }
+    for key in ["AttendeesEvents","Attendees","Exdates","Notifications","RRule","RecurrenceID","MoreAttendees","AttendeesInfo","ParentID"] {
+        if event.get(key) is .Some(v) && !v.is_null() && v.encode()!="[]" && v.encode()!="{}" &&
+            v.encode()!="0" && v.encode()!="false" && v.encode()!="\"\"" { return false }
+    }
+    true
+}
+
+priv fn cal_accepted(reply: HttpReply, id: str) -> bool {
+    if reply.status<200 || reply.status>=300 { return false }
+    let doc = obj(reply.body)
+    if doc.is_empty() { return false }
+    let code = unsigned_arg(doc.root(),"Code",0)
+    if code!=1000 && code!=1001 { return false }
+    let .Some(rows) = doc.root().get("Responses") else { return false }
+    if !rows.is_array() || rows.len()!=1 { return false }
+    let .Some(row) = rows.at(0) else { return false }
+    if row.get("ID").is_some() && id!="" && provider_string(row,"ID")!=id { return false }
+    let .Some(result) = row.get("Response") else { return false }
+    if unsigned_arg(result,"Code",0)!=1000 || result.get("Error").is_some() { return false }
+    if result.get("Event") is .Some(event) {
+        let actual = provider_string(event,"ID")
+        return valid_handle(actual) && (id=="" || id==actual)
+    }
+    id!=""
+}
+
+fn calwrite(mut a: Account, args: std.json.DocNode) -> str needs { Vault, ProtonCurl, std.sys.Random } {
+    calendar_commit(mut a,args,false)
+}
+
+priv fn calendar_commit(mut a: Account, args: std.json.DocNode, worker: bool) -> str needs { Vault, ProtonCurl, std.sys.Random } {
+    if args.len()!=6 || !owner_fields(args,["account_identity","calendar_identity","uid","path","expected","content"]) ||
+       !std.crypto.ct_eq(binding(a,false),provider_string(args,"account_identity")) ||
+       !std.crypto.ct_eq(binding(a,true),provider_string(args,"calendar_identity")) { return CAL_INVALID }
+    let it = args.fields()
+    while it.next(args) is .Some(field) { if !field.value.is_str() { return CAL_INVALID } }
+    let uid = provider_string(args,"uid")
+    let path = provider_string(args,"path")
+    let content = provider_string(args,"content")
+    let expected = provider_string(args,"expected")
+    let deleting = content==""
+    let create = path==""
+    let write = if worker { a.worker_event_edit && (!create || a.worker_event_create) } else { a.calendar_write }
+    let remove = if worker { a.worker_event_edit && a.worker_event_delete } else { a.calendar_delete }
+    if !calendar_permission(write,remove,deleting,create) ||
+       (create && expected!="") || (!create && expected.len()!=64) { return CAL_INVALID }
+    let cal = a.calendar.clone()
+    let bootstrap = fetch(mut a,"/calendar/v1/$cal/bootstrap")
+    let doc = obj(bootstrap)
+    if doc.is_empty() { return CAL_LOST }
+    let .Some((member,auth)) = cal_keys(a,doc.root()) else { return CAL_LOST }
+    a.bootstrap = bootstrap.clone()
+    let generation = fixture_digest(a.access)
+    let id = ""
+    let previous = ""
+    let color = "null"
+    let sequence = 0u64
+    let prior = ""
+    if !create {
+        let parts = (a.handles.get(path) ?? "").split(":")
+        if parts.len()!=2 || parts[0]!="event" || !valid_handle(parts[1]) { return CAL_STALE }
+        id = parts[1].clone()
+        let raw = fetch(mut a,"/calendar/v1/$cal/events/$id")
+        let record = obj(raw)
+        if record.is_empty() { return CAL_LOST }
+        let .Some(event) = record.root().get("Event") else { return CAL_LOST }
+        if !solo_event(event,cal,id) { return CAL_INVALID }
+        let body = opened_resource(mut a,raw,id,true)
+        if body=="" || fixture_digest(body)!=expected { return CAL_STALE }
+        let .Some(old) = cal_parts(body,uid,a.address,true,0) else { return CAL_INVALID }
+        let .Some(cards) = event.get("SharedEvents") else { return CAL_INVALID }
+        if !cards.is_array() || cards.len()!=2 { return CAL_INVALID }
+        let .Some(first) = cards.at(0) else { return CAL_INVALID }
+        if provider_string(first,"Data")!=old.timing { return CAL_INVALID }
+        sequence = old.sequence+1
+        if event.get("Color") is .Some(c) && !c.is_null() {
+            if !c.is_str() || c.encode().len()>80 { return CAL_INVALID }
+            color = c.encode()
+        }
+        let packet = provider_string(event,"SharedKeyPacket")
+        previous = ",\"Previous\":${cards.encode()},\"Packet\":${quoted(packet)}"
+        prior = fixture_digest(raw)
+    }
+    let fields = ""
+    if !deleting {
+        let .Some(parts) = cal_parts(content,uid,a.address,false,sequence) else { return CAL_INVALID }
+        fields = ",\"Clear\":${quoted(parts.timing)},\"Private\":${quoted(parts.details)}"
+    }
+    let data = "{$auth,\"Delete\":$deleting$previous$fields}"
+    let sealed = vault_call("{\"op\":\"calwrite\",\"Data\":${quoted(data)}}",1048576)
+    let change = ""
+    if deleting {
+        if sealed!="verified" { return CAL_INVALID }
+        change = "{\"ID\":${quoted(id)},\"DeletionReason\":0}"
+    } else {
+        if !sealed.starts_with("{") || !sealed.ends_with("}") { return CAL_INVALID }
+        let props = sealed[1..sealed.len()-1]
+        change = if create {
+            "{\"Overwrite\":0,\"Event\":{$props,\"Permissions\":3,\"IsOrganizer\":1,\"Color\":null,\"Notifications\":null}}"
+        } else {
+            "{\"ID\":${quoted(id)},\"Event\":{$props,\"Permissions\":1,\"Color\":$color}}"
+        }
+    }
+    if !create && fixture_digest(fetch(mut a,"/calendar/v1/$cal/events/$id"))!=prior { return CAL_STALE }
+    if a.failed || fixture_digest(a.access)!=generation { return CAL_LOST }
+    let body = "{\"MemberID\":${quoted(member)},\"Events\":[$change]}"
+    let reply = http_write(a.uid,a.access,"PUT","/calendar/v1/$cal/events/sync",body)
+    if !cal_accepted(reply,id) { return CAL_LOST }
+    if !worker { return r#"{"accepted":true}"# }
+    if deleting { return r#"{"deleted":true}"# }
+    if !create { return "{\"path\":${quoted(path)}}" }
+    let result = obj(reply.body)
+    let .Some(rows) = result.root().get("Responses") else { return CAL_LOST }
+    let .Some(row) = rows.at(0) else { return CAL_LOST }
+    let .Some(res) = row.get("Response") else { return CAL_LOST }
+    let .Some(event) = res.get("Event") else { return CAL_LOST }
+    let handle = issue_handle(mut a,"event",provider_string(event,"ID"))
+    if handle=="" { return CAL_LOST }
+    "{\"path\":${quoted(handle)}}"
+}
+
+test "calendar edits isolate private properties and exclude scheduling" {
+    let card = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:a\r\nDTSTAMP:20261224T100000Z\r\nDTSTART:20261224T100000Z\r\nDTEND:20261224T110000Z\r\nSUMMARY:Private\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+    let .Some(parts) = cal_parts(card,"a","a@example.invalid",false,0) else { assert false; return }
+    assert !parts.timing.contains("Private") && parts.details.contains("SUMMARY:Private")
+    assert parts.timing.contains("ORGANIZER:mailto:a@example.invalid")
+    assert cal_parts(card,"b","a@example.invalid",false,0).is_none()
+    for bad in ["ATTENDEE","METHOD","ORGANIZER","RRULE","DURATION","DTSTAMP","VALARM","ATTACH","RELATED-TO"] {
+        assert cal_parts(card.replace("SUMMARY:", "$bad:x\r\nSUMMARY:"),"a","a@example.invalid",false,0).is_none()
+    }
+}
+
+priv fn calendar_permission(write: bool, remove: bool, deleting: bool, create: bool) -> bool {
+    if deleting { return remove && !create }
+    write
+}
+
+@derive(Copy, Eq, Hash)
+struct CalendarWriteState {
+    write: bool = false, remove: bool = false, existing: bool = false, empty: bool = false,
+}
+@derive(Copy)
+enum CalendarPermissionAction { Edit, Delete, Target, Body }
+struct CalendarPermissionModel {}
+
+impl verify.Model<CalendarWriteState, CalendarPermissionAction> for CalendarPermissionModel {
+    fn init(_m: Self, mut out: Vec<CalendarWriteState>) { out.push(CalendarWriteState {}) }
+    fn actions(_m: Self, _s: CalendarWriteState, mut out: Vec<CalendarPermissionAction>) {
+        out.push(.Edit)
+        out.push(.Delete)
+        out.push(.Target)
+        out.push(.Body)
+    }
+    fn step(_m: Self, s: CalendarWriteState, action: CalendarPermissionAction) -> Option<CalendarWriteState> {
+        let next = s
+        match action {
+            .Edit => { next.write = !s.write },
+            .Delete => { next.remove = !s.remove },
+            .Target => { next.existing = !s.existing },
+            .Body => { next.empty = !s.empty },
+        }
+        .Some(next)
+    }
+    fn check(_m: Self, s: CalendarWriteState, mut broken: Vec<verify.FailureId>) {
+        let intended = (s.existing && s.empty && s.remove) || (!s.empty && s.write)
+        if calendar_permission(s.write,s.remove,s.empty,!s.existing)!=intended {
+            broken.push(verify.FailureId.invariant("calendar", .Custom("calendar edit and removal approval crossed")))
+        }
+    }
+}
+
+test "calendar update and removal remain independent under changes of input or policy" {
+    let graph = verify.spec<CalendarPermissionModel,CalendarWriteState,CalendarPermissionAction>(CalendarPermissionModel {}).explore(verify.ExploreOptions {})
+    assert graph.is_exhausted() && graph.states_len()==16 && graph.generated_edges()==64
+}
+
+// MCP always requires the owner-pinned identity. The worker cannot invoke
+// the separate same-UID DAV mutation or submit arbitrary event-sync JSON.
+fn calendar_mcp_op(args: std.json.DocNode, worker: bool) -> bool {
+    let action = provider_string(args,"action")
+    action=="save_event" || action=="delete_event" || (worker && action=="read_event")
+}
+
+priv fn submitted_uid(ics: str) -> str {
+    let flat = ics.replace("\r\n","\n").replace("\n ","").replace("\n\t","")
+    let uid = ""
+    for line in flat.split("\n") {
+        if line.starts_with("UID:") {
+            if uid!="" { return "" }
+            uid = line[4..line.len()].clone()
+        }
+    }
+    uid
+}
+
+fn calendar_mcp(mut a: Account, args: std.json.DocNode) -> str needs { Vault, ProtonCurl, std.sys.Random } {
+    if !a.worker_calendar || !a.worker_event_edit || a.calendar=="" ||
+       !owner_fields(args,["action","identity","fields"]) ||
+       !std.crypto.ct_eq(binding(a,true),provider_string(args,"identity")) { return "null" }
+    let .Some(fields) = args.get("fields") else { return "null" }
+    let op = provider_string(args,"action")
+    if op=="read_event" { return read_resource(mut a,fields,true) }
+    let path = ""
+    let expected = ""
+    let content = ""
+    let uid = ""
+    if op=="save_event" && owner_fields(fields,["calendar","path","etag","icalendar"]) {
+        if provider_string(fields,"calendar")!="default" { return "null" }
+        let entries = fields.fields()
+        while entries.next(fields) is .Some(field) { if !field.value.is_str() { return "null" } }
+        content = provider_string(fields,"icalendar")
+        path = provider_string(fields,"path")
+        expected = provider_string(fields,"etag")
+        if content.is_empty() || (path=="" && !a.worker_event_create) { return "null" }
+        uid = submitted_uid(content)
+    } else if op=="delete_event" && owner_fields(fields,["event_id","snapshot"]) && a.worker_event_delete {
+        path = provider_string(fields,"event_id")
+        expected = provider_string(fields,"snapshot")
+        if path=="" || expected.len()!=64 { return "null" }
+        let query = obj("{\"path\":${quoted(path)}}")
+        let previous = obj(read_resource(mut a,query.root(),true))
+        if previous.is_empty() || provider_string(previous.root(),"etag")!=expected { return "null" }
+        uid = submitted_uid(provider_string(previous.root(),"content"))
+    } else { return "null" }
+    if uid=="" { return "null" }
+    let account = binding(a,false)
+    let pin = binding(a,true)
+    let change = obj("{\"account_identity\":\"$account\",\"calendar_identity\":\"$pin\",\"uid\":${quoted(uid)},\"path\":${quoted(path)},\"expected\":${quoted(expected)},\"content\":${quoted(content)}}")
+    if change.is_empty() { return "null" }
+    let result = calendar_commit(mut a,change.root(),true)
+    if result==CAL_INVALID || result==CAL_LOST || result==CAL_STALE { return "null" }
+    result
+}
+
+test "MCP event mutations reject unscheduled and ambiguous operations" {
+    let read = obj(r#"{"action":"read_event"}"#)
+    assert calendar_mcp_op(read.root(),true) && !calendar_mcp_op(read.root(),false)
+    for op in ["read_contact","calendar_invitation","write_event","calendar"] {
+        let req = obj("{\"action\":${quoted(op)}}")
+        assert !calendar_mcp_op(req.root(),true)
+    }
+    assert submitted_uid("UID:first\r\nUID:second")==""
+    assert submitted_uid("UID:fi\r\n rst\r\n")=="first"
+}

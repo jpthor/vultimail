@@ -69,8 +69,8 @@ Each device entry holds the lowercase hexadecimal SHA-256 of the exact
 HTTP Authorization value, including the `Basic ` prefix. Use a unique
 high-entropy device secret (32 random bytes encoded as base64url or longer).
 No public fixture credentials are accepted in this mode. The scopes
-`contacts`, `calendar` and `all` are read-only. Two additional scopes
-allow contact mutations as described below. Atomically replace the file to update or
+`contacts`, `calendar` and `all` are read-only. Four additional scopes
+allow contact or calendar mutations as described below. Atomically replace the file to update or
 revoke devices. An empty list disables all access. Changing owner or window
 settings requires a restart. See the synthetic configuration in
 [the HTTP tests](../tests/test_dav_blood.py) for a complete example.
@@ -86,7 +86,7 @@ records and 1 MiB of bodies per collection. Unsupported or incomplete scans
 fail with 503. Failed scans never serve old data. Device-visible names
 derive from UID hashes. Sync keeps hashed names and representation tags in
 memory with 32 recent changes per collection. Gateway bodies are request-local.
-Restarting requires a fresh sync. The calendar remains read-only.
+Restarting requires a fresh sync.
 
 The native owner fetches the contact list and each source record on every
 snapshot. To avoid repeat decryption, it keeps the previous complete set
@@ -122,6 +122,41 @@ or delete returns 204. Read back the resource to obtain its new ETag.
 The gateway sends one mutation and does not retry. On a lost response
 or service error, inspect the resource before issuing another write.
 Only synthetic peers have exercised this workflow.
+
+### Opt-in calendar mutations
+
+The gateway accepts PUT from a `calendar-write` device and both PUT and
+DELETE from a `calendar-delete` device. Each scope grants calendar reads
+and excludes contacts. The owner must separately allow `calendar_write`
+or `calendar_delete`. The example Caddy proxy continues to reject writes.
+
+Use `/vulti/default/<digest>.ics` with the lowercase SHA-256 digest of the
+unfolded UID value. Creation requires `If-None-Match: *` and disables
+overwrite. Replacements and deletions require a current strong ETag in
+`If-Match`. The owner verifies the calendar and account pins, the opaque
+event handle, both signatures and a fresh source digest before an edit.
+A provider-side change between the final comparison and submission is
+still possible. The gateway never retries a failed write. Read the current
+record after a successful or ambiguous submission.
+
+Use a single timed VEVENT inside VCALENDAR with VERSION 2.0, UID, DTSTAMP,
+DTSTART, DTEND and SUMMARY. Use UTC values inside the configured window.
+LOCATION and DESCRIPTION are optional. The owner adds the organizer from
+the approved address and increments the sequence on replacement. The
+signed clear section carries the timing and organizer. The signed encrypted
+section carries the title, location and description. Edits retain the
+original shared key packet. Only events matching this canonical signed
+layout are editable. Unsupported inputs include attendees, invitations,
+alarms, recurring changes, all-day writes, alternate time zones and
+additional VEVENT properties.
+
+The MCP worker uses separate owner permissions. Pinned `read_event` and
+`save_event` require `worker_calendar` and `worker_event_edit`. Creation
+also requires `worker_event_create`. Pinned `delete_event` requires
+`worker_event_delete` in addition to the edit permissions. Use the
+`read_event` ETag as the reviewed snapshot. The
+[calendar tests](../tests/test_authenticated_calendar.py) exercise these
+paths with generated keys and mock HTTP responses only.
 
 ## Optional Linux staging templates
 
@@ -183,7 +218,7 @@ multiget path isolation and stale deletes after resource recreation.
 | Read | Proton-backed records | GET, HEAD and conditional GET via authenticated owner or synthetic store |
 | Reports | Calendar and address book reports | Scoped queries, UTC event ranges and multiget for both collections |
 | Sync | Snapshot history | Per-collection tokens and a journal of the last 32 revisions |
-| Writes | Reviewed remote updates and optional deletion | Opt-in configured contact mutations and isolated in-memory fixture writes |
+| Writes | Reviewed remote updates and optional deletion | Opt-in contact and solo event mutations and isolated in-memory fixture writes |
 
 In the writable synthetic store only, create a new href with `If-None-Match: *`. Replace or delete using the exact
 strong `If-Match` tag. Changing a UID, duplicating a UID within a collection
@@ -213,7 +248,7 @@ and cross-collection hrefs fail. OPTIONS omits full calendar-access
 and addressbook capability claims.
 
 Production work remains for device provisioning, TLS, concurrency,
-throttling, durable sync indexes, remote calendar writes, full DAV semantics,
+throttling, durable sync indexes, full DAV semantics,
 time zones, complex recurrence, broader filtering and phone interoperability. Live
 account validation is outstanding. Keep the server on loopback and out of
 production packaging until these gaps are addressed.

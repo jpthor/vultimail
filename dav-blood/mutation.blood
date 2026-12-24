@@ -85,3 +85,56 @@ fn submit_contact(conn: Connection, cfg: Config, snapshot: Store, req: Request,
     if current != raw { return error_reply("403 Forbidden") }
     submission_reply(call(conn,"write_contact",args),creating)
 }
+
+fn can_send_event(scope: str, path: str, method: str, same_binding: bool) -> bool {
+    same_binding && (scope == "calendar-write" || scope == "calendar-delete") &&
+        (method == "PUT" || (method == "DELETE" && scope == "calendar-delete")) &&
+        child_path("/vulti/default/",path) && path.ends_with(".ics")
+}
+
+// A fresh inventory supplies the opaque event handle. Never accept it
+// from an HTTP client or retain it in the sync journal.
+fn submit_event(conn: Connection, cfg: Config, snapshot: Store, req: Request,
+        body: str, dir: str, raw: str) -> str needs { std.os.Libc } {
+    let index = find_index(snapshot.items,req.path)
+    let creating = index == snapshot.items.len()
+    let deleting = req.method == "DELETE"
+    let prior = if creating { "" } else { snapshot.items[index].etag.clone() }
+    let guard = Intent { writable: req.writable && (!deleting || req.deletable), deleting }
+    let denied = precondition(guard,prior,req.matching,req.etag)
+    if denied != "" { return error_reply(denied) }
+    let expected = ""
+    let uid = ""
+    let handle = ""
+    if !creating {
+        let old = snapshot.items[index]
+        if old.kind != "event" || old.owner_handle == "" || old.window.step != 0 || old.window.all_day {
+            return error_reply("409 Conflict")
+        }
+        uid = old.uid.clone()
+        expected = digest(old.body)
+        handle = old.owner_handle.clone()
+    }
+    if deleting {
+        if !body.is_empty() { return error_reply("400 Bad Request") }
+    } else {
+        if req.content_type != "" && req.content_type != "text/calendar" {
+            return error_reply("415 Unsupported Media Type")
+        }
+        let .Some(event) = configured_resource(body,false,true) else { return error_reply("400 Bad Request") }
+        if (!creating && uid != event.uid) || req.path != "/vulti/default/${digest(event.uid)}.ics" ||
+           event.window.step != 0 || event.window.all_day || event.window.end == "" ||
+           event.window.start < cfg.start || event.window.end > cfg.end { return error_reply("409 Conflict") }
+        uid = event.uid.clone()
+        let total = body.len()
+        let count = 1u64
+        for item in snapshot.items {
+            if item.kind == "event" && item.href != req.path { count += 1; total += item.body.len() }
+        }
+        if count > 128 || total > 1048576 { return error_reply("507 Insufficient Storage") }
+    }
+    let args = "{\"account_identity\":\"${cfg.account_identity}\",\"calendar_identity\":\"${cfg.calendar_identity}\",\"uid\":${std.json.encode(uid)},\"path\":${std.json.encode(handle)},\"expected\":\"$expected\",\"content\":${std.json.encode(body)}}"
+    let current = private_config(dir) ?? return error_reply("503 Service Unavailable")
+    if current != raw { return error_reply("403 Forbidden") }
+    submission_reply(call(conn,"write_event",args),creating)
+}

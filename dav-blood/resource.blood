@@ -9,6 +9,10 @@ struct Metadata {
 // Inspect only the envelope and identity. Keep the original octets for
 // GET and ETag comparisons, including all TEL values, folding and escapes.
 fn resource(body: str, card: bool) -> Option<Metadata> {
+    configured_resource(body,card,false)
+}
+
+fn configured_resource(body: str, card: bool, own_event: bool) -> Option<Metadata> {
     if body.is_empty() || body.len() > 65536 { return .None }
     for c in body.chars() {
         if (c < 32 && c != 9 && c != 10 && c != 13) || c == 65534 || c == 65535 { return .None }
@@ -92,7 +96,7 @@ fn resource(body: str, card: bool) -> Option<Metadata> {
             rule = std.text.upper(value)
         } else if event && (key == "RDATE" || key == "DURATION" || key == "RECURRENCE-ID" || key == "EXRULE") {
             return .None
-        } else if !card && (key == "METHOD" || key == "ATTENDEE" || key == "ORGANIZER") {
+        } else if !card && (key == "METHOD" || key == "ATTENDEE" || (key == "ORGANIZER" && !own_event)) {
             // Scheduling is not implemented by this isolated store.
             return .None
         }

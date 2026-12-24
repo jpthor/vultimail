@@ -77,7 +77,8 @@ fn parse_config(raw: str) -> Option<Config> {
     for d in cfg.devices {
         if !pin(d.authorization_sha256) || !names.insert(d.authorization_sha256.clone()) ||
             (d.scope != "contacts" && d.scope != "calendar" && d.scope != "all" &&
-             d.scope != "contacts-write" && d.scope != "contacts-delete") { return .None }
+             d.scope != "contacts-write" && d.scope != "contacts-delete" &&
+             d.scope != "calendar-write" && d.scope != "calendar-delete") { return .None }
     }
     .Some(move cfg)
 }

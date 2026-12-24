@@ -230,3 +230,17 @@ test "unsupported contact data never enters a remote mutation" {
         assert mutable_card(basic.replace("TEL:", "$field:")).is_none()
     }
 }
+
+test "configured calendar mutation grants cannot cross collection or device scopes" {
+    let target = "/vulti/default/fixture.ics"
+    for scope in ["all","calendar","calendar-write","calendar-delete","contacts-write","contacts-delete",""] {
+        for bound in [true,false] {
+            assert can_send_event(scope,target,"PUT",bound) == (bound && (scope == "calendar-write" || scope == "calendar-delete"))
+            assert can_send_event(scope,target,"DELETE",bound) == (bound && scope == "calendar-delete")
+            for denied in ["/vulti/contacts/x.ics","/vulti/default/","/vulti/default/x.vcf","/vulti/default/f/n.ics"] {
+                assert !can_send_event(scope,denied,"PUT",bound)
+                assert !can_send_event(scope,denied,"DELETE",bound)
+            }
+        }
+    }
+}

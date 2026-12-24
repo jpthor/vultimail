@@ -45,7 +45,8 @@ fn suite_call(mut a: Account, op: str, args: std.json.DocNode) -> str needs { Va
         let (title,all_day) = summary
         let start = unsigned_arg(row,"start_epoch",0)
         let end = unsigned_arg(row,"end_epoch",0)
-        items.push("{\"title\":${quoted(title)},\"start_epoch\":$start,\"end_epoch\":$end,\"all_day\":$all_day}")
+        let id = if a.worker_event_edit { ",\"event_id\":${quoted(handle)}" } else { "" }
+        items.push("{\"title\":${quoted(title)},\"start_epoch\":$start,\"end_epoch\":$end,\"all_day\":${all_day}$id}")
     }
     let more = provider_bool(doc.root(),"more")
     "{\"items\":[${std.text.join(items,",")}],\"more\":$more}"

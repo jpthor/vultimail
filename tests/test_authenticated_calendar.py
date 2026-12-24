@@ -1,0 +1,238 @@
+"""Only synthetic calendar records, the mock-linked owner and loopback DAV."""
+
+import json
+import os
+import subprocess
+import unittest
+from pathlib import Path
+
+import test_authenticated_dav as dav
+
+EVENT = (
+    b"BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:e1\r\n"
+    b"DTSTAMP:20261224T090000Z\r\nDTSTART:20261224T100000Z\r\n"
+    b"DTEND:20261224T110000Z\r\nSUMMARY:Private meeting\r\n"
+    b"LOCATION:My place\r\nDESCRIPTION:Notes\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+)
+
+
+@unittest.skipUnless(dav.MOCK and dav.DAV, "requires Blood DAV and mock-linked owner")
+class CalendarWrites(unittest.TestCase):
+    setUp = dav.AuthenticatedDAV.setUp
+    request = dav.AuthenticatedDAV.request
+    start_dav = dav.AuthenticatedDAV.start_dav
+    start_owner = dav.AuthenticatedDAV.start_owner
+    encrypted_records = dav.AuthenticatedDAV.encrypted_records
+
+    def save(self, name, data):
+        path = self.root / (name + ".json")
+        path.write_text(json.dumps(data))
+        path.chmod(0o600)
+
+    def start(self, scope="calendar-delete", write=True, delete=True, mcp=False):
+        self.encrypted_records()
+        cfg = json.loads((self.root / "policy.json").read_bytes())
+        if mcp:
+            cfg.update(
+                worker_calendar=True,
+                worker_event_create=True,
+                worker_event_edit=True,
+                worker_event_delete=True,
+            )
+        self.save("policy", dict(cfg, calendar_write=write, calendar_delete=delete))
+        self.save("events", {"Code": 1000, "Events": [], "More": 0})
+        self.save(
+            "event_sync",
+            {
+                "Code": 1001,
+                "Responses": [{"Response": {"Code": 1000, "Event": {"ID": "e1"}}}],
+            },
+        )
+        self.env["VM_EVENT_CAPTURE"] = "1"
+        self.capture = self.root / "event_sync.request"
+        self.start_owner()
+        if not mcp:
+            self.start_dav(scope=scope)
+
+    def create(self, body=EVENT):
+        return self.request(
+            dav.EVENT,
+            "PUT",
+            body,
+            **{"If-None-Match": "*", "Content-Type": "text/calendar"},
+        )[0]
+
+    def captured(self):
+        payload = json.loads(self.capture.read_bytes())
+        self.assertEqual(payload["MemberID"], "fixture-member")
+        (change,) = payload["Events"]
+        self.capture.unlink()
+        return change
+
+    def publish(self, change, packet=None):
+        event = change["Event"]
+        cards = event["SharedEventContent"]
+        self.assertEqual([c["Type"] for c in cards], [2, 3])
+        for tag in ("Private meeting", "My place", "Notes", "ATTENDEE"):
+            self.assertNotIn(tag, json.dumps(change))
+        self.assertTrue(all("BEGIN PGP SIGNATURE" in c["Signature"] for c in cards))
+        record = {
+            "ID": "e1",
+            "CalendarID": "fixture-calendar",
+            "IsOrganizer": 1,
+            "SharedEvents": cards,
+            "SharedKeyPacket": packet or event["SharedKeyPacket"],
+        }
+        self.save("event", {"Code": 1000, "Event": record})
+        self.save(
+            "events",
+            {
+                "Code": 1000,
+                "Events": [
+                    {"ID": "e1", "StartTime": 1798106400, "EndTime": 1798110000}
+                ],
+                "More": 0,
+            },
+        )
+        return record
+
+    def test_encrypted_roundtrip_and_replay_guards(self):
+        self.start()
+        self.assertEqual(self.create(), 201)
+        change = self.captured()
+        self.assertEqual(change["Overwrite"], 0)
+        record = self.publish(change)
+        status, headers, body = self.request(dav.EVENT)
+        self.assertEqual(status, 200)
+        self.assertIn(b"SUMMARY:Private meeting", body)
+        guard = {"If-Match": headers["ETag"]}
+        self.assertEqual(self.create(), 412)
+        edited = body.replace(b"Private meeting", b"Edited title")
+        cards = record["SharedEvents"]
+        damaged = [dict(cards[0], Signature=cards[1]["Signature"]), cards[1]]
+        self.save("event", {"Code": 1000, "Event": dict(record, SharedEvents=damaged)})
+        self.assertEqual(self.request(dav.EVENT, "PUT", edited, **guard)[0], 400)
+        self.save(
+            "event",
+            {
+                "Code": 1000,
+                "Event": dict(record, Attendees=[{"Email": "other@example.invalid"}]),
+            },
+        )
+        self.assertEqual(self.request(dav.EVENT, "DELETE", **guard)[0], 400)
+        self.assertFalse(self.capture.exists())
+        self.save("event", {"Code": 1000, "Event": record})
+        self.assertEqual(self.request(dav.EVENT, "PUT", edited, **guard)[0], 204)
+        update = self.captured()
+        self.assertEqual(update["ID"], "e1")
+        self.assertNotIn("SharedKeyPacket", update["Event"])
+        self.publish(update, record["SharedKeyPacket"])
+        self.assertEqual(self.request(dav.EVENT, "DELETE", **guard)[0], 412)
+        status, headers, body = self.request(dav.EVENT)
+        self.assertEqual(status, 200)
+        self.assertIn(b"SUMMARY:Edited title", body)
+        self.assertIn(b"SEQUENCE:1", body)
+        self.assertEqual(
+            self.request(dav.EVENT, "DELETE", **{"If-Match": headers["ETag"]})[0], 204
+        )
+        self.assertEqual(self.captured(), {"ID": "e1", "DeletionReason": 0})
+
+    def test_private_owner_approval_required(self):
+        self.start(write=False)
+        self.assertEqual(self.create(), 400)
+        self.assertFalse(self.capture.exists())
+
+    def test_device_approval_and_event_bounds(self):
+        self.start(scope="calendar-write")
+        self.assertEqual(self.request(dav.EVENT, "DELETE", **{"If-Match": "*"})[0], 403)
+        self.assertEqual(
+            self.create(
+                EVENT.replace(
+                    b"SUMMARY:", b"ATTENDEE:mailto:x@example.invalid\r\nSUMMARY:"
+                )
+            ),
+            400,
+        )
+        self.assertEqual(self.create(EVENT.replace(b"20261224", b"20261226")), 409)
+        self.assertEqual(self.create(EVENT.replace(b"UID:e1", b"UID:e2")), 409)
+        self.assertFalse(self.capture.exists())
+
+    def mcp(self, name, **args):
+        scope = {
+            "uid": os.getuid(),
+            "token": dav.TOKEN,
+            "services": ["calendar"],
+            "grants": ["event_edit", "event_create"],
+            "folders": ["INBOX"],
+        }
+        self.save("config", {"backend": "protonlite", "protonlite": scope})
+        calls = [
+            {
+                "id": 1,
+                "method": "initialize",
+                "params": {"protocolVersion": "2025-06-18"},
+            },
+            {"method": "notifications/initialized"},
+            {
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": name, "arguments": args},
+            },
+        ]
+        frames = "".join(
+            json.dumps({"jsonrpc": "2.0", **record}) + "\n" for record in calls
+        )
+        reply = subprocess.run(
+            [str(Path(os.environ["VULTIMAIL_BLOOD_BIN"]).resolve(strict=True))],
+            cwd=self.root,
+            env={
+                "PATH": "",
+                "CREDENTIALS_DIRECTORY": str(self.root),
+                "VULTIMAIL_TEST_SOCKET": str(self.socket),
+            },
+            input=frames,
+            text=True,
+            capture_output=True,
+            timeout=10,
+            check=True,
+        )
+        return json.loads(reply.stdout.splitlines()[-1])["result"]
+
+    @unittest.skipUnless(os.environ.get("VULTIMAIL_BLOOD_BIN"), "requires Blood worker")
+    def test_pinned_worker_create_replace_delete(self):
+        self.start(write=False, delete=False, mcp=True)
+        ident = {"calendar_identity": dav.CALENDAR}
+        self.assertTrue(
+            self.mcp(
+                "save_event", icalendar=EVENT.decode(), calendar_identity="0" * 64
+            )["isError"]
+        )
+        self.assertTrue(self.mcp("save_event", icalendar=EVENT.decode())["isError"])
+        self.assertFalse(self.capture.exists())
+        created = self.mcp("save_event", icalendar=EVENT.decode(), **ident)
+        handle = created["structuredContent"]["path"]
+        self.assertEqual(len(handle), 64)
+        record = self.publish(self.captured())
+        listing = self.mcp(
+            "list_events", start="20261224T000000Z", end="20261225T000000Z"
+        )
+        self.assertEqual(listing["structuredContent"]["items"][0]["event_id"], handle)
+        saved = self.mcp("read_event", path=handle, **ident)["structuredContent"]
+        updated = saved["content"].replace("Private meeting", "Changed")
+        edited = self.mcp(
+            "save_event", icalendar=updated, path=handle, etag=saved["etag"], **ident
+        )
+        self.assertEqual(edited["structuredContent"]["path"], handle)
+        self.publish(self.captured(), record["SharedKeyPacket"])
+        self.assertTrue(
+            self.mcp("delete_event", event_id=handle, snapshot=saved["etag"], **ident)[
+                "isError"
+            ]
+        )
+        current = self.mcp("read_event", path=handle, **ident)["structuredContent"]
+        self.assertIn("SUMMARY:Changed", current["content"])
+        removed = self.mcp(
+            "delete_event", event_id=handle, snapshot=current["etag"], **ident
+        )
+        self.assertTrue(removed["structuredContent"]["deleted"])
+        self.assertEqual(self.captured(), {"ID": "e1", "DeletionReason": 0})

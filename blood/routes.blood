@@ -87,6 +87,7 @@ fn route(scope: Scope, name: str, args: std.json.DocNode) -> Route {
 
     let events: Vec<str> = ["create_event", "update_event", "save_event", "delete_event"]
     let event = events.contains(name)
+    if name == "save_event" && string_field(args, "path") == "" && !operation_allowed(scope, "create_event") { return denied_route() }
     let invitation = event && (present(args, "attendees") || present(args, "remove_attendees")
         || sender != "" || string_field(args, "confirmation") != "")
     if invitation && (!operation_allowed(scope, "send_email") || !scope.senders.contains(sender) ||
