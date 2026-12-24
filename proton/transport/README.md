@@ -9,7 +9,7 @@ Python interpreter is needed to build or run either owner variant.
 ## Build variants
 
 From the repository root, use Blood 0.0.22, Go 1.25 or later with cgo,
-a C compiler and libcurl development files. The first build fetches the
+a C compiler and libcurl and SQLite development files. The first build fetches the
 pinned test package and Go modules.
 
 ```sh

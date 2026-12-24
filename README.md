@@ -31,8 +31,9 @@ host containing real accounts.
 
 The [legacy reference](https://github.com/jpthor/vultimail/tree/1952659)
 preserves the previous Python application and comparison harness. This
-branch no longer ships the old installers, standalone supervisor, separate
-VultiDAV web application, or Python maintenance and import tools.
+branch includes a [native DAV gateway](dav-blood/README.md) with standalone
+TOML configuration, browser approval and device pairing. The old installers,
+Python maintenance tools and separate web application remain in the reference.
 Historical benchmarks describe the builds named in those reports.
 
 ## Optional custom domain

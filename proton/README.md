@@ -8,6 +8,8 @@ The owner uses GnuPG to protect its local session.
 - [Private enrollment and migration](ENROLLMENT.md)
 - [Owner permissions and verification](AUTHENTICATED.md)
 - [Drafts and delivery](transport/OUTGOING.md)
+- [Calendar writes and invitations](transport/CALENDAR.md)
+- [DAV family invitations](transport/FAMILY.md)
 - [Drive and folder membership](transport/DRIVE.md)
 - [SimpleLogin](aliases/README.md)
 

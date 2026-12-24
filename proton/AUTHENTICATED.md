@@ -8,7 +8,7 @@ See [private enrollment and migration](ENROLLMENT.md).
 
 ## Offline validation
 
-With Blood 0.0.22, Go 1.25 or newer, cgo, a C compiler and libcurl development
+With Blood 0.0.22, Go 1.25 or newer, cgo, a C compiler and both SQLite and libcurl development
 headers installed, run these commands from the repository root.
 
 ```sh
@@ -47,17 +47,17 @@ account or automatically retries a failed login. The owner needs a working
 | drive_grants | Subset of `tree`, `download`, `upload`, `file_edit`, `tree_write`, `shares`. Each of the last two requires all four base grants. Direct membership also requires `acl` and `shares` |
 | drive_shares | Approved alias to dedicated folder map. See [Drive sharing and snapshots](transport/DRIVE.md) |
 | calendar_write, calendar_delete | Independent DAV write and delete switches for the pinned calendar. Device authorization is also required |
-| worker_event_create, worker_event_edit, worker_event_delete | Independent MCP event permissions for the pinned calendar |
+| worker_event_create, worker_event_edit, worker_event_delete | Create and edit are independent. Delete also requires edit. The worker handoff sets `event_delete: false` for edit-only policies |
 | blocked_senders | Array of blocked sender addresses or domains |
 | contacts | Permit contact reads |
 | calendar_id | Pinned default calendar ID, empty to disable |
 | calendars | Up to 31 extra named pins mapping aliases such as `calendar-1` to distinct calendar IDs |
-| worker_rsvp | Availability and invitation responses for approved addresses. Requires calendar access. Use event details to review a snapshot |
+| worker_rsvp | Availability requires calendar access and approved senders. Responses also require event editing. Review the attendee and fresh `get_event` snapshot before `rsvp_event` |
 | worker_calendar_admin | Reviewed calendar preferences and membership changes. Requires calendar access and event editing |
 | contact_grants | Optional array of `contact_details`, `contact_create`, `contact_edit` and `groups` with both contact read switches enabled |
 | worker_uid | Optional nonzero numeric UID for the separate worker |
 | worker_contacts | Allow MCP email index queries when contacts are enabled |
-| worker_calendar | Allow MCP summaries of the pinned calendar |
+| worker_calendar | Allow MCP summaries of the selected calendars |
 | contact_write | Allow the DAV owner to create and replace supported signed contacts |
 | contact_delete | Independently allow permanent DAV contact deletion |
 
@@ -77,8 +77,8 @@ discovery configuration to match the owner's authorized subset. This option conf
 installed owner using that path. Do not point it at a running installation.
 
 The [CardDAV write path](../dav-blood/README.md#opt-in-contact-mutations)
-requires separate device and owner opt-ins. Only a small canonical
-vCard layout can be modified. The owner checks signatures before editing
+requires separate device and owner opt-ins. The editor accepts supported signed
+layouts, including phone-only contacts. The owner checks signatures before editing
 or deleting and makes a final source comparison before submitting. Updates
 are not atomic with that check. Contact deletion is permanent. The example
 Caddy configuration permits only reads. The [SimpleLogin service](aliases/README.md)
@@ -93,7 +93,9 @@ operation remain unvalidated. Use the private CLI for enrollment.
 Unsupported challenges stop enrollment. Calendar key signatures are checked.
 Record rendering does not establish authenticity of every record signature.
 
-The [coverage matrix](../native/COVERAGE.md) lists outstanding workflows.
+The [coverage matrix](../native/COVERAGE.md) records test scope and limits.
+For a raw solo `save_event`, supply the reviewed `calendar_identity` from
+`list_calendars`. The owner rejects an unpinned raw write.
 MCP supports reviewed meeting invitations. CalDAV writes remain separate
 from email scheduling. Calendar identity pins and approved senders are
 checked again when processing a confirmation. See [recurrence limits](../dav-blood/README.md). Migration requires owner confirmation of the private policy.
