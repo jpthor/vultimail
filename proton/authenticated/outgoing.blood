@@ -81,14 +81,17 @@ priv fn mail_parent(mut a: Account, args: std.json.DocNode, mut body: str) -> Op
     }
     if reply=="" && forward=="" { return .Some("") }
     let folder = provider_string(args,"folder")
-    let token = if reply!="" { reply.clone() } else { forward.clone() }
-    let doc = obj(outgoing_source(mut a,folder,token))
-    if doc.is_empty() { return .None }
-    let row = doc.root()
+    // Plain replies need only the current parent ID. Revalidate folder
+    // membership without opening the body or any attachment.
     if reply!="" {
-        let id = provider_string(row,"ID")
+        if !a.folders.contains(folder) && !refresh_labels(mut a) { return .None }
+        let id = mail_id(a,folder,reply,false)
+        if id.is_empty() || mail_fetch(mut a,folder,id).is_empty() { return .None }
         return .Some(",\"ParentID\":${quoted(id)},\"Action\":0")
     }
+    let doc = obj(outgoing_source(mut a,folder,forward))
+    if doc.is_empty() { return .None }
+    let row = doc.root()
     let .Some(text) = mail_text(a,row) else { return .None }
     if std.text.char_count(text)>12000 { return .None }
     let from = mail_allowed_sender(a,row,selected_label(a,folder))
