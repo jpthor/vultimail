@@ -60,7 +60,8 @@ func TestPinnedGateway(t *testing.T) {
 	save()
 	server, err := net.Listen("unix", path)
 	must(err)
-	var deleted, conflict, bulk atomic.Bool
+	var deleted, conflict, bulk, block atomic.Bool
+	entered, release := make(chan struct{}), make(chan struct{})
 	var calls atomic.Int32
 	done := make(chan struct{})
 	defer func() { server.Close(); <-done }()
@@ -71,7 +72,7 @@ func TestPinnedGateway(t *testing.T) {
 			if e != nil {
 				return
 			}
-			func() {
+			go func(conn net.Conn) {
 				defer conn.Close()
 				conn.SetDeadline(time.Now().Add(2 * time.Second))
 				calls.Add(1)
@@ -114,6 +115,15 @@ func TestPinnedGateway(t *testing.T) {
 					fields := a["fields"].(row)
 					switch a["action"] {
 					case "calendar":
+						if block.CompareAndSwap(true, false) {
+							close(entered)
+							select {
+							case <-release:
+							case <-time.After(3 * time.Second):
+								t.Error("slow calendar blocked unrelated requests")
+								return
+							}
+						}
 						if fields["calendar"] != alias {
 							t.Error("wrong alias")
 							return
@@ -133,7 +143,7 @@ func TestPinnedGateway(t *testing.T) {
 					return
 				}
 				json.NewEncoder(conn).Encode(resp)
-			}()
+			}(conn)
 		}
 	}()
 	var cmd *exec.Cmd
@@ -213,7 +223,32 @@ func TestPinnedGateway(t *testing.T) {
 	sync := func(collection, token string, want int) string {
 		return call("REPORT", "/vulti/"+collection+"/", `<sync-collection xmlns="DAV:"><sync-token>`+token+`</sync-token><sync-level>1</sync-level><prop><getetag/></prop></sync-collection>`, want)
 	}
+	block.Store(true)
+	slow, err := http.NewRequest("GET", origin+"/vulti/calendar-2/"+digest("sample")+".ics", nil)
+	must(err)
+	slow.Header.Set("Authorization", auth)
+	finished := make(chan int, 1)
+	go func() {
+		result, err := client.Do(slow)
+		if err != nil {
+			finished <- 0
+			return
+		}
+		result.Body.Close()
+		finished <- result.StatusCode
+	}()
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("calendar scan did not start")
+	}
+	call("PROPFIND", "/vulti/", "", 207)
+	call("GET", "/vulti/calendar-2/"+digest("sample")+".ics", "", 503)
 	body := sync("contacts", "", 207)
+	close(release)
+	if <-finished != 200 {
+		t.Fatal("calendar scan did not recover")
+	}
 	_, token, ok := strings.Cut(body, "<D:sync-token>")
 	if !ok {
 		t.Fatal("missing token")

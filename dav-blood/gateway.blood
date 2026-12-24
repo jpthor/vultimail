@@ -212,11 +212,11 @@ priv fn challenge() -> str {
     response("401 Unauthorized", "WWW-Authenticate: Basic realm=\"VultiMail\"\r\n", "", false)
 }
 
-fn gateway_request(mut index: Store, request: Request, body: str) -> str needs {std.sys.Random, std.sys.Clock, std.os.Libc } {
+fn gateway_request(mut pending:Pending,mut index: Store, request: Request, body: str) -> str needs {std.sys.Random, std.sys.Clock, std.os.Libc } {
     let unavailable = error_reply("503 Service Unavailable")
     let raw = private_config(index.config_dir) ?? return unavailable
     let .Some(cfg) = parse_config(raw) else { return unavailable }
-    let req = request
+    let req = request.clone()
     let now=std.perf.now_ns()
     if !allow_auth(mut index,now) {
         return response("429 Too Many Requests","Retry-After: 60\r\n","",false)
@@ -254,48 +254,14 @@ fn gateway_request(mut index: Store, request: Request, body: str) -> str needs {
         let known=false
         for h in index.health {if h.name==index.tracked {known=true}}
         if !known {index.health.push(CollectionHealth {name:index.tracked.clone()})}
-        let deadline = std.perf.now_ns() + 30000000000
-        let conn = Connection { path: cfg.socket.clone(), uid: cfg.uid, key: cfg.token.clone(), deadline }
-        if !inventory(conn, cfg, card, mut snapshot) { return unavailable }
-        // Fail closed if the owner revoked the device or replaced the
-        // configuration during a multi-call inventory.
-        let current = private_config(index.config_dir) ?? return unavailable
-        if current != raw { return error_reply("403 Forbidden") }
-        let parent = if card { "/vulti/contacts/" } else { "/vulti/$alias/" }
-        let key=checkpoint_key(cfg,parent,card)
-        let history=mounted_store(cfg,index.epoch)
-        let saved=std.os.exists("${index.config_dir}/sync-$key.json") ?? return unavailable
-        if saved && !(restore(mut history,index.config_dir,parent,key) ?? false) { return unavailable }
-        if !apply_names(mut snapshot,history,parent) { return unavailable }
-        prefer_committed(mut snapshot,history,parent)
-        for h in mut index.health {
-            if h.name==index.tracked {scanned(mut h,snapshot,parent,std.time.wall_ns()/1000000000)}
-        }
-        let target=find_index(snapshot.items,req.path)
-        if writing && target<snapshot.items.len() && snapshot.items[target].quarantined {return error_reply("409 Conflict")}
-        let ci=find_index(history.items,parent)
-        let version=history.items[ci].revision
-        commit_index(mut history,mut snapshot,parent)
-        if (!saved || history.items[ci].revision!=version) &&
-            !(save_checkpoint(history,index.config_dir,parent,key) ?? false) { return unavailable }
-        let checked=private_config(index.config_dir) ?? return unavailable
-        if checked!=raw {return error_reply("403 Forbidden")}
-        if writing {
-            let creating=req.method=="PUT" && find_index(snapshot.items,req.path)==snapshot.items.len()
-            if creating {
-                let parsed=if card {configured_resource(body,true,true)} else {configured_event(body,false)}
-                let .Some(meta)=parsed else {return error_reply("400 Bad Request")}
-                if !client_name(mut history,snapshot,parent,req.path,meta.uid) {return error_reply("409 Conflict")}
+        for h in index.health {
+            if h.name==index.tracked {
+                pending.job=.Some(ScanWork {cfg:move cfg,req:move req,snapshot:move snapshot,health:h.clone(),
+                    raw:move raw,dir:index.config_dir.clone(),epoch:index.epoch,card,alias:move alias,writing,event_write})
+                return ""
             }
-            let reply=if event_write {submit_event(conn,cfg,snapshot,req,body,index.config_dir,raw)}
-                else {submit_contact(conn,cfg,snapshot,req,body,index.config_dir,raw)}
-            if creating && reply.starts_with("HTTP/1.1 201 ") &&
-                !(save_checkpoint(history,index.config_dir,parent,key) ?? false) {
-                // Outcome uncertain. Never replay an accepted owner operation.
-                return error_reply("502 Bad Gateway")
-            }
-            return reply
         }
+        return unavailable
     } else {
         // Discovery must not assert a stale sync token for an unscanned collection.
         for item in mut snapshot.items { item.token = "" }
@@ -319,4 +285,63 @@ test "credential failures throttle the whole gateway for a bounded window" {
     }
     assert !allow_auth(mut store,60000000000)
     assert allow_auth(mut store,60000000001) && store.failure_count==0
+}
+
+struct ScanWork {
+    cfg:Config,req:Request,snapshot:Store,health:CollectionHealth,
+    raw:str,dir:str,epoch:u64,card:bool,alias:str,writing:bool,event_write:bool,
+}
+struct Pending { tenant:u64=0, job:Option<ScanWork> = .None }
+
+fn scan_request(mut work:ScanWork,body:str) -> str needs {std.sys.Clock,std.os.Libc} {
+    let unavailable=response("503 Service Unavailable","Retry-After: 30\r\n","",false)
+    let cfg=work.cfg
+    let req=work.req
+    let snapshot=work.snapshot.clone()
+    let alias=work.alias
+    let raw=work.raw
+    let card=work.card
+    let writing=work.writing
+    let event_write=work.event_write
+    let deadline = std.perf.now_ns() + 30000000000
+    let conn = Connection { path: cfg.socket.clone(), uid: cfg.uid, key: cfg.token.clone(), deadline }
+    if !inventory(conn, cfg, card, mut snapshot) { return unavailable }
+    // Fail closed if the owner revoked the device or replaced the
+    // configuration during a multi-call inventory.
+    let current = private_config(work.dir) ?? return unavailable
+    if current != raw { return error_reply("403 Forbidden") }
+    let parent = if card { "/vulti/contacts/" } else { "/vulti/$alias/" }
+    let key=checkpoint_key(cfg,parent,card)
+    let history=mounted_store(cfg,work.epoch)
+    let saved=std.os.exists("${work.dir}/sync-$key.json") ?? return unavailable
+    if saved && !(restore(mut history,work.dir,parent,key) ?? false) { return unavailable }
+    if !apply_names(mut snapshot,history,parent) { return unavailable }
+    prefer_committed(mut snapshot,history,parent)
+    scanned(mut work.health,snapshot,parent,std.time.wall_ns()/1000000000)
+    let target=find_index(snapshot.items,req.path)
+    if writing && target<snapshot.items.len() && snapshot.items[target].quarantined {return error_reply("409 Conflict")}
+    let ci=find_index(history.items,parent)
+    let version=history.items[ci].revision
+    commit_index(mut history,mut snapshot,parent)
+    if (!saved || history.items[ci].revision!=version) &&
+        !(save_checkpoint(history,work.dir,parent,key) ?? false) { return unavailable }
+    let checked=private_config(work.dir) ?? return unavailable
+    if checked!=raw {return error_reply("403 Forbidden")}
+    if writing {
+        let creating=req.method=="PUT" && find_index(snapshot.items,req.path)==snapshot.items.len()
+        if creating {
+            let parsed=if card {configured_resource(body,true,true)} else {configured_event(body,false)}
+            let .Some(meta)=parsed else {return error_reply("400 Bad Request")}
+            if !client_name(mut history,snapshot,parent,req.path,meta.uid) {return error_reply("409 Conflict")}
+        }
+        let reply=if event_write {submit_event(conn,cfg,snapshot,req,body,work.dir,raw)}
+            else {submit_contact(conn,cfg,snapshot,req,body,work.dir,raw)}
+        if creating && reply.starts_with("HTTP/1.1 201 ") &&
+            !(save_checkpoint(history,work.dir,parent,key) ?? false) {
+            // Outcome uncertain. Never replay an accepted owner operation.
+            return error_reply("502 Bad Gateway")
+        }
+        return reply
+    }
+    dispatch(mut snapshot,req,body)
 }

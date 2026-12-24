@@ -3,6 +3,10 @@ namespace davpilot
 // Two disjoint launch modes. Public fixture credentials must never access
 // the configured owner. Both modes listen on IPv4 loopback only.
 pub fn main() -> u8 needs {std.sys.Process, std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Clock } {
+    provide { std.tasks.PoolTasks } {launch()}
+}
+
+fn launch()->u8 needs {std.tasks.Tasks,std.sys.Process,std.os.Libc,std.sys.Env,std.sys.Stdio,std.sys.Random,std.sys.Clock} {
     let setting = std.sys.Env.var("VULTIDAV_PORT")
     let args=std.os.args()
     if !args.is_empty() {
@@ -47,7 +51,7 @@ pub fn main() -> u8 needs {std.sys.Process, std.os.Libc, std.sys.Env, std.sys.St
     run(mut store, 0,mut family) ?? 1
 }
 
-priv fn serve_configured(mut index: Store, port:u16) -> u8 needs {std.sys.Process,std.sys.Random, std.sys.Clock,std.os.Libc, std.sys.Stdio} fails {std.os.Errno, std.sys.IoError} {
+priv fn serve_configured(mut index: Store, port:u16) -> u8 needs {std.tasks.Tasks,std.sys.Process,std.sys.Random, std.sys.Clock,std.os.Libc, std.sys.Stdio} fails {std.os.Errno, std.sys.IoError} {
     let lock=std.os.open("${index.config_dir}/sync.lock",std.os.O_CREAT | std.os.O_CLOEXEC | std.os.O_WRONLY | std.os.O_NONBLOCK | std.os.o_nofollow(),0o600)?
     defer std.os.close(move lock)?
     let st=lock.fstat()?
@@ -76,18 +80,85 @@ test "configured port must be canonical nonzero decimal in the TCP range" {
     assert configured_port("65535") == .Some(65535)
 }
 
-fn run(mut store: Store, selected: u16,mut family:FamilyState) -> u8 needs {std.sys.Process,std.sys.Random, std.sys.Clock, std.os.Libc, std.sys.Stdio } fails { std.os.Errno, std.sys.IoError } {
+fn run(mut store: Store, selected: u16,mut family:FamilyState) -> u8 needs {std.tasks.Tasks,std.sys.Process,std.sys.Random, std.sys.Clock, std.os.Libc, std.sys.Stdio } fails { std.os.Errno, std.sys.IoError } {
     let server = std.os.tcp_listen(0x7f000001, selected, 16)?
     defer std.os.close(move server)?
     let port = std.os.port_of(server)?
     std.sys.Stdio.write_out("$port\n")?
-    let count = 0u64
-    while !family.gateways.is_empty() || store.config_dir != "" || count < 1024 {
-        count += 1
-        let client = std.os.accept(server)?
-        let _ = serve(move client, mut store,mut family) ?? false
+    let configured=store.config_dir!="" || !family.gateways.is_empty()
+    let gate=std.sync.Mutex.new(ServerState {store:store.clone(),family:family.clone()})
+    if configured {
+        scope {
+            let a=fork {listener(server,gate)}
+            let b=fork {listener(server,gate)}
+            let c=fork {listener(server,gate)}
+            listener(server,gate)
+            std.tasks.Task.join_ok(move a)
+            std.tasks.Task.join_ok(move b)
+            std.tasks.Task.join_ok(move c)
+        }
+    } else {
+        for _i in 0u64..1024 {
+            let client=std.os.accept(server) ?? break
+            let _=serve(move client,gate) ?? false
+        }
     }
+    let _=std.sync.Mutex.into_inner(move gate)
     0
+}
+
+struct ServerState {
+    store:Store, family:FamilyState,
+    active:Set<str> = Set.new<str>(),
+}
+
+fn listener(server:std.os.Fd,gate:std.sync.Mutex<ServerState>) needs {std.sys.Process,std.sys.Random,std.sys.Clock,std.os.Libc} {
+    loop {
+        let client=std.os.accept(server) ?? break
+        let _=serve(move client,gate) ?? false
+    }
+}
+
+fn prepare_request(mut state:ServerState,mut job:Pending,request:Request,body:str) -> str needs {std.sys.Process,std.sys.Random,std.sys.Clock,std.os.Libc} {
+    let req=request
+    if !state.family.gateways.is_empty() {return site_route(mut job,mut state.family,mut state.store,req,body)}
+    if state.store.config_dir!="" {
+        if browser_route(state.store.config_dir,req,body) is .Some(reply) {return move reply}
+        return gateway(mut job,mut state.store,req,body)
+    }
+    if state.store.read_only {req.writable=false}
+    dispatch(mut state.store,req,body)
+}
+
+fn begin_scan(mut s:ServerState,req:Request,body:str) -> (str,Pending) needs {std.sys.Process,std.sys.Random,std.sys.Clock,std.os.Libc} {
+    let p=Pending {}
+    let result=prepare_request(mut s,mut p,req,body)
+    if p.job is .Some(job) {
+        let key="${p.tenant}:${job.health.name}"
+        let limit=if s.family.gateways.is_empty() {3u64} else {std.num.min(3,s.family.site.parallel)}
+        if s.active.len()>=limit || !s.active.insert(key.clone()) {
+            return (response("503 Service Unavailable","Retry-After: 1\r\n","",false),Pending {})
+        }
+    }
+    (move result,move p)
+}
+
+// Serialize authorization, pair redemption and checkpoint reservations only.
+// A slow owner can hold at most one slot for its collection.
+fn handle_request(gate:std.sync.Mutex<ServerState>,req:Request,body:str) -> str needs {std.sys.Process,std.sys.Random,std.sys.Clock,std.os.Libc} {
+    let (result,p)=gate.with {mut s=>begin_scan(mut s,req,body)}
+    let .Some(work)=p.job else {return result}
+    let reply=scan_request(mut work,body)
+    let status=std.num.parse_u64(reply[9..12]) ?? 500
+    if status==503 {work.health.phase="retrying"}
+    activity(mut work.health,req.method,req.path,status,std.time.wall_ns()/1000000000)
+    let key="${p.tenant}:${work.health.name}"
+    gate.with {mut s=>
+        let _=s.active.remove(key)
+        if s.family.gateways.is_empty() {publish_health(mut s.store,work.health)}
+        else {publish_health(mut s.family.gateways[p.tenant],work.health)}
+    }
+    reply
 }
 
 fn ready(client: std.os.Fd, events: i16, deadline: u64) -> bool needs { std.os.Libc } {
@@ -97,11 +168,11 @@ fn ready(client: std.os.Fd, events: i16, deadline: u64) -> bool needs { std.os.L
     std.os.term_poll(client.borrow().raw_fd(), events, ms.to_i32()) > 0
 }
 
-priv fn serve(move client: std.os.Fd, mut store: Store,mut family:FamilyState) -> bool needs {std.sys.Process,std.sys.Random, std.sys.Clock, std.os.Libc } fails { std.os.Errno } {
+priv fn serve(move client: std.os.Fd, gate:std.sync.Mutex<ServerState>) -> bool needs {std.sys.Process,std.sys.Random, std.sys.Clock, std.os.Libc } fails { std.os.Errno } {
     defer std.os.close(move client)?
     std.os.set_nonblocking(client)?
     let deadline = std.perf.now_ns() + 5000000000
-    let reply = read_request(client, deadline, mut store,mut family)?
+    let reply = read_request(client,deadline,gate)?
     let output_deadline = std.perf.now_ns() + 5000000000
     let bytes = std.bytes.of_str(reply)
     let pos = 0u64
@@ -114,7 +185,7 @@ priv fn serve(move client: std.os.Fd, mut store: Store,mut family:FamilyState) -
     true
 }
 
-priv fn read_request(client: std.os.Fd, deadline: u64, mut store: Store,mut family:FamilyState) -> str needs {std.sys.Process,std.sys.Random, std.sys.Clock, std.os.Libc } fails { std.os.Errno } {
+priv fn read_request(client: std.os.Fd, deadline: u64, gate:std.sync.Mutex<ServerState>) -> str needs {std.sys.Process,std.sys.Random, std.sys.Clock, std.os.Libc } fails { std.os.Errno } {
     let data = std.bytes.Bytes.new()
     let sep = std.bytes.of_str("\r\n\r\n")
     let start = 0u64
@@ -137,13 +208,7 @@ priv fn read_request(client: std.os.Fd, deadline: u64, mut store: Store,mut fami
             }
             let body = data.to_str_range(end + 4, total) ?? "\x00"
             if body.contains("\x00") { return error_reply("400 Bad Request") }
-            if !family.gateways.is_empty() {return site_route(mut family,mut store,req,body)}
-            if store.config_dir != "" {
-                if browser_route(store.config_dir,req,body) is .Some(reply) {return move reply}
-                return gateway(mut store, req, body)
-            }
-            if store.read_only { req.writable = false }
-            return dispatch(mut store, req, body)
+            return handle_request(gate,req,body)
         }
         if data.len() > 16387 { return error_reply("431 Request Header Fields Too Large") }
         if data.len() > 3 { start = data.len() - 3 }

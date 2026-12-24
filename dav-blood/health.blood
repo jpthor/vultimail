@@ -69,25 +69,20 @@ fn health_record(data:Vec<CollectionHealth>,marker:str) -> str {
 }
 
 // A diagnostic failure cannot undo or trigger replay of a provider write.
-fn gateway(mut index:Store,request:Request,body:str) -> str needs {std.sys.Random,std.sys.Clock,std.os.Libc} {
-    index.tracked=""
-    let method=request.method.clone()
-    let path=request.path.clone()
-    let reply=gateway_request(mut index,request,body)
+fn gateway(mut pending:Pending,mut index:Store,request:Request,body:str) -> str needs {std.sys.Random,std.sys.Clock,std.os.Libc} {
+    let reply=gateway_request(mut pending,mut index,request,body)
     let marker=digest("dav:${index.epoch}")
-    if index.tracked!="" {
-        let code=std.num.parse_u64(reply[9..12]) ?? 500
-        let now=std.time.wall_ns()/1000000000
-        for h in mut index.health {
-            if h.name==index.tracked {
-                if code==503 {h.phase="retrying"}
-                activity(mut h,method,path,code,now)
-            }
-        }
-        let _=replace_record(index.config_dir,"health",health_record(index.health,marker)) ?? false
-    }
-    if reply.starts_with("HTTP/1.1 401 ") {return "HTTP/1.1 401 Unauthorized\r\nX-VultiMail-DAV: $marker\r\n${reply[27..reply.len()]}"}
+    let header="HTTP/1.1 401 Unauthorized\r\n"
+    if reply.starts_with(header) {return "${header}X-VultiMail-DAV: $marker\r\n${reply[header.len()..reply.len()]}"}
     reply
+}
+
+fn publish_health(mut index:Store,health:CollectionHealth) needs {std.os.Libc} {
+    for i in 0..index.health.len() {
+        if index.health[i].name==health.name {index.health[i]=health.clone();break}
+    }
+    let marker=digest("dav:${index.epoch}")
+    let _=replace_record(index.config_dir,"health",health_record(index.health,marker)) ?? false
 }
 
 test "health records deduplicate failed writes and never store resource paths" {

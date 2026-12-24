@@ -40,7 +40,7 @@ priv fn family_browser(dir:str,site:Site) -> bool needs {std.os.Libc} {
 
 // Acquire every private tenant lock before accepting a connection. Each
 // recursive frame owns one descriptor. The parser limits this depth to 16.
-priv fn site_locks(mut state:FamilyState,i:u64) -> u8 needs {std.sys.Process,std.sys.Random,std.sys.Clock,std.os.Libc,std.sys.Stdio} fails {std.os.Errno,std.sys.IoError} {
+priv fn site_locks(mut state:FamilyState,i:u64) -> u8 needs {std.tasks.Tasks,std.sys.Process,std.sys.Random,std.sys.Clock,std.os.Libc,std.sys.Stdio} fails {std.os.Errno,std.sys.IoError} {
     if i==state.gateways.len() {
         let outer=empty_store(std.perf.now_ns())
         let port=state.site.port
@@ -56,7 +56,7 @@ priv fn site_locks(mut state:FamilyState,i:u64) -> u8 needs {std.sys.Process,std
     site_locks(mut state,i+1)?
 }
 
-fn serve_site(args:Vec<str>) -> u8 needs {std.sys.Process,std.sys.Random,std.sys.Clock,std.os.Libc,std.sys.Stdio} fails {std.os.Errno,std.sys.IoError} {
+fn serve_site(args:Vec<str>) -> u8 needs {std.tasks.Tasks,std.sys.Process,std.sys.Random,std.sys.Clock,std.os.Libc,std.sys.Stdio} fails {std.os.Errno,std.sys.IoError} {
     if args.len()<3 {return 2}
     let .Some(site)=parse_site(site_file(args[1])?) else {return 3}
     let has_root=args[2]=="--state"
@@ -72,6 +72,11 @@ fn serve_site(args:Vec<str>) -> u8 needs {std.sys.Process,std.sys.Random,std.sys
     let .Some(uid)=std.os.current_euid() else {return 2}
     let st=std.os.lstat(root)?
     if uid==0 || std.sys.stat_uid(st)!=uid || std.sys.stat_mode(st)!=0o040700 {return 3}
+    if op=="export-invitations" && args.len()==pos+2 {
+        let port=configured_port(args[pos+1]) ?? return 2
+        if port<1024 || port==site.port {return 2}
+        return export_invitation_policy(root,site,port)?
+    }
     let serve=op=="serve"
     if serve && args.len()!=pos+1 || !serve && args.len()<pos+2 {return 2}
     let family=FamilyState {site:site.clone()}
@@ -106,6 +111,7 @@ fn serve_site(args:Vec<str>) -> u8 needs {std.sys.Process,std.sys.Random,std.sys
         } else if op=="revoke" && args.len()==pos+3 {commands.push(args[pos+2].clone())}
         else if args.len()!=pos+2 || (op!="approve" && op!="enroll" && op!="devices") {return 2}
         if op=="approve" && (site.auth=="" || !family_browser(dir,site)) {return 3}
+        if op=="enroll" && user.calendars.is_empty() {commands.push("--contacts-only")}
         return manage_devices(dir,commands)?
     }
     if !serve || family.gateways.is_empty() {return 3}
@@ -133,7 +139,7 @@ priv fn tenant_owns(dir:str,cfg:Config,request:Request) -> bool needs {std.os.Li
     false
 }
 
-fn site_route(mut family:FamilyState,mut outer:Store,request:Request,body:str) -> str needs {std.sys.Process,std.sys.Random,std.sys.Clock,std.os.Libc} {
+fn site_route(mut pending:Pending,mut family:FamilyState,mut outer:Store,request:Request,body:str) -> str needs {std.sys.Process,std.sys.Random,std.sys.Clock,std.os.Libc} {
     let unknown=error_reply("404 Not Found")
     let browser=family.site.auth!="" && request.host==family.site.auth[8..family.site.auth.len()]
     if !browser && request.host!=std.text.ascii_lower_str(family.site.origin[8..family.site.origin.len()].clone()) {return unknown}
@@ -178,5 +184,6 @@ fn site_route(mut family:FamilyState,mut outer:Store,request:Request,body:str) -
         if req.path.starts_with("/pair/") {return unknown}
         return response("401 Unauthorized","WWW-Authenticate: Basic realm=\"VultiMail\"\r\n","",false)
     }
-    gateway(mut family.gateways[match_index],req,body)
+    pending.tenant=match_index
+    gateway(mut pending,mut family.gateways[match_index],req,body)
 }
