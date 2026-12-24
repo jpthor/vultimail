@@ -27,20 +27,34 @@ func TestContactRevisionRecovery(t *testing.T) {
 	list()
 	write("bulk0.json", record{"Code": 1000, "Contacts": rows[:50]})
 	write("bulk1.json", record{"Code": 1000, "Contacts": rows[50:]})
+	var lease string
 	check := func(want string) {
 		t.Helper()
 		r := call("contact_snapshot", args)
+		next, ok := r["report_lease"].(string)
+		if !ok || len(next) != 64 || next == lease || r["unchanged"] != nil {
+			t.Fatal("snapshot did not issue a fresh lease")
+		}
+		lease = next
 		items, ok := r["cards"].([]any)
 		if !ok || len(items) != 100 || !strings.Contains(items[0].(string), "FN:"+want+"\r\n") {
 			t.Fatal("wrong snapshot", want)
 		}
 	}
 	check("Initial")
+	first := lease
+	args["report_lease"] = first
+	if r := call("contact_snapshot", args); r["unchanged"] != true || r["report_lease"] != first || r["cards"] != nil || r["account_identity"] != args["account_identity"] {
+		t.Fatal("current lease was not confirmed")
+	}
+	delete(args, "report_lease")
 	// A single changed revision or absent revision must fetch the exact ID.
 	index[0]["ModifyTime"] = 101
 	list()
 	write("contact.json", record{"Code": 1000, "Contact": card("entry0", "Changed")})
 	check("Changed")
+	// The first lease must no longer skip the provider index.
+	args["report_lease"] = first
 	delete(index[0], "ModifyTime")
 	list()
 	for _, name := range []string{"First", "Second"} {
@@ -55,6 +69,7 @@ func TestContactRevisionRecovery(t *testing.T) {
 	if err := os.WriteFile(status, []byte("429 53"), 0600); err != nil {
 		t.Fatal(err)
 	}
+	delete(args, "report_lease")
 	if r := call("contact_snapshot", args); r["http"] != float64(429) || r["retry_after"] != float64(53) || r["cards"] != nil {
 		t.Fatal("throttle lost or stale body")
 	}
@@ -64,7 +79,9 @@ func TestContactRevisionRecovery(t *testing.T) {
 	// Identical revisions cannot resurrect pre-failure bodies.
 	rows[0] = card("entry0", "Recovered")
 	write("bulk0.json", record{"Code": 1000, "Contacts": rows[:50]})
+	args["report_lease"] = lease
 	check("Recovered")
+	delete(args, "report_lease")
 	index[1]["ID"] = index[0]["ID"]
 	list()
 	if call("contact_snapshot", args)["cards"] != nil {

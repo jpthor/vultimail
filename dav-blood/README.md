@@ -101,7 +101,7 @@ revoke devices. An empty list disables all access. Changing owner or window
 settings requires a restart. See the synthetic configuration in
 [the HTTP tests](https://github.com/jpthor/vultimail/blob/a8c6253/proton/crypto/calendar_override_test.go) for a complete example.
 
-Each authorized collection request refreshes only its own collection.
+Each authorized collection request checks only its own collection.
 The gateway checks the peer UID before sending a token and checks the
 device configuration again before returning records. The authenticated
 owner accepts an expected account pin and address and returns the contact
@@ -115,7 +115,18 @@ and individual reads recover omitted records such as phone-only contacts.
 A duplicate UID is read-only until resolved. The gateway prefers the
 previous representation when it remains present in the current scan. Unsupported or incomplete scans
 fail with 503. Failed scans never serve old data. Device-visible names
-default to UID hashes. Gateway bodies are request-local.
+default to UID hashes.
+
+For repeated CardDAV `addressbook-query` reports, the gateway keeps one
+successful response of at most 4 MiB in memory per account. Reuse requires
+the same device, permissions, configuration, depth, query bytes and sync
+checkpoint. The gateway checks the owner over the private socket on every
+request. The owner can confirm the previous inventory for at most five
+seconds from the start of the scan. Hits never extend that deadline.
+An external contact edit may take that long to appear in a repeated query.
+Local contact mutations, a new scan, account changes and failed scans
+invalidate reuse. The gateway never writes response bodies to disk.
+An expired response can remain allocated while the gateway is idle.
 
 The configuration directory must be writable. Only one gateway can hold
 `sync.lock`. Private, atomically replaced `sync-*.json` files (up to 4 MiB
@@ -292,14 +303,13 @@ files alongside the configuration to prevent replay across restarts.
 An interruption after redemption may require revoking the grant and
 repeating pairing. Only exercise this flow on a trusted test setup.
 
-The native owner fetches the contact list and each source record on every
-snapshot. To avoid repeat decryption, it keeps the previous complete set
-of rendered vCards in memory, keyed by ID and the hash of the full wire
-response. Reuse ends after five seconds even under continuous requests.
-The next successful snapshot replaces the set. Rebinding the account
-clears it. Data can remain allocated during idle periods. Missing,
-invalid or changed source records cannot fall back to an old vCard.
-This saves decryption and IPC work while preserving remote HTTP reads.
+On a full snapshot the native owner reads the contact index. It can
+reuse rendered vCards for up to five seconds when the indexed revision
+or complete source response matches. A confirmed repeat query within
+that window skips remote reads. The next successful snapshot replaces
+the set. Rebinding the account clears it. Data can remain allocated
+during idle periods. Missing, invalid or changed records encountered
+during a scan cannot fall back to an old vCard.
 
 ### Opt-in contact mutations
 
