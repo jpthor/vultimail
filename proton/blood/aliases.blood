@@ -112,12 +112,13 @@ priv fn alias_mailboxes(op: str, input: std.json.DocNode, replies: std.json.DocN
     let .Some(rows) = inventory.get("mailboxes") else { return "" }
     if !rows.is_array() { return "" }
     let valid = Set.new<i64>()
+    let seen = Set.new<i64>()
     let it = rows.elems()
     while it.next(rows) is .Some(row) {
+        let id = alias_int(row, "id")
+        if id < 1 || !seen.insert(id) { return "" }
         if row.get("verified") is .Some(v) {
             if v.as_bool() ?? false {
-                let id = alias_int(row, "id")
-                if id < 1 { return "" }
                 let _ = valid.insert(id)
             }
         }
@@ -131,6 +132,9 @@ priv fn alias_mailboxes(op: str, input: std.json.DocNode, replies: std.json.DocN
             return alias_send("PUT", "mailboxes/$mailbox", r#"{"default":true}"#, -1)
         }
         if replies.len() != 2 { return "" }
+        let .Some(saved) = replies.at(1) else { return "" }
+        if saved.get("id").is_some() && alias_int(saved, "id") != mailbox { return "" }
+        if saved.get("default") is .Some(flag) && !(flag.as_bool() ?? false) { return "" }
         return alias_done("{\"id\":$mailbox,\"default\":true}")
     }
     if op == "alias.create_custom_alias" {
@@ -153,6 +157,7 @@ priv fn alias_mailboxes(op: str, input: std.json.DocNode, replies: std.json.DocN
     if replies.len() == 2 { return alias_send("GET", "aliases/$alias", "null", -1) }
     if replies.len() != 3 { return "" }
     let .Some(obj) = replies.at(2) else { return "" }
+    if obj.get("id").is_some() && alias_int(obj, "id") != alias { return "" }
     alias_done(alias_fields(obj, "aliases"))
 }
 
@@ -161,6 +166,9 @@ priv fn alias_change(op: str, input: std.json.DocNode, replies: std.json.DocNode
     if id < 1 || replies.len() > 2 { return "" }
     if replies.len() == 0 { return alias_send("GET", "aliases/$id", "null", -1) }
     let .Some(first) = replies.at(0) else { return "" }
+    // Some responses omit the ID. Never act on a contradictory one.
+    if first.get("id").is_some() && alias_int(first, "id") != id { return "" }
+    if replies.at(1) is .Some(reply) && reply.get("id").is_some() && alias_int(reply, "id") != id { return "" }
     if op == "alias.delete_alias" {
         let .Some(confirm) = input.get("confirm_email") else { return "" }
         let address = confirm.as_str() ?? ""
@@ -253,8 +261,22 @@ test "SimpleLogin requires exact deletion confirmation and refuses a repeat togg
 }
 
 test "SimpleLogin changes only target unique verified mailbox IDs" {
+    let conflict = std.json.Doc.parse(r#"{"params":{"mailbox_ids":[3],"alias_id":1},"history":[{"mailboxes":[{"id":3,"verified":true},{"id":3,"verified":false}]}]}"#)?
+    assert aliases_call("alias.set_alias_mailboxes", conflict.root()) == ""
     let bad = std.json.Doc.parse(r#"{"params":{"mailbox_ids":[3],"alias_id":1},"history":[{"mailboxes":[{"id":3,"verified":false}]}]}"#)?
     assert aliases_call("alias.set_alias_mailboxes", bad.root()) == ""
     let repeated = std.json.Doc.parse(r#"{"params":{"mailbox_ids":[3,3],"alias_id":1},"history":[]}"#)?
     assert aliases_call("alias.set_alias_mailboxes", repeated.root()) == ""
+}
+
+test "SimpleLogin refuses conflicting mutation targets and default mailbox state" {
+    let wrong = std.json.Doc.parse(r#"{"params":{"alias_id":1,"confirm_email":"a@x","enabled":true},"history":[{"id":2,"email":"a@x","enabled":false}]}"#)?
+    assert aliases_call("alias.delete_alias", wrong.root()) == ""
+    assert aliases_call("alias.set_alias_enabled", wrong.root()) == ""
+    let saved = std.json.Doc.parse(r#"{"params":{"alias_id":1,"enabled":true},"history":[{"id":1,"enabled":false},{"id":2,"enabled":true}]}"#)?
+    assert aliases_call("alias.set_alias_enabled", saved.root()) == ""
+    let readback = std.json.Doc.parse(r#"{"params":{"mailbox_ids":[3],"alias_id":1},"history":[{"mailboxes":[{"id":3,"verified":true}]},{},{"id":2}]}"#)?
+    assert aliases_call("alias.set_alias_mailboxes", readback.root()) == ""
+    let rejected = std.json.Doc.parse(r#"{"params":{"mailbox_id":3},"history":[{"mailboxes":[{"id":3,"verified":true}]},{"default":false}]}"#)?
+    assert aliases_call("alias.set_default_forwarding_mailbox", rejected.root()) == ""
 }
