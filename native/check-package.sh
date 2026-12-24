@@ -5,7 +5,7 @@ export LC_ALL=C
 cd "${1:?extracted release root}"
 root=$(pwd -P)
 fail() { echo "Release check failed for $1" >&2; exit 1; }
-for path in install stage.sh vultimail-mcp libexec/vultimail-{blood,auth,dav-blood,aliases,tools,container}; do
+for path in install stage.sh offline.sh vultimail-mcp libexec/vultimail-{blood,auth,dav-blood,aliases,tools,container}; do
     [[ -x $path && -f $path ]] || fail "$path"
 done
 for path in README.md ENROLLMENT.md CONNECTOR.md mcp.example.json Caddyfile \

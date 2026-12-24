@@ -6,6 +6,15 @@ identity. The installer saves the original relay and leaves the old services
 in place until the administrator schedules the switch. A new installation,
 a systemd migration and a native upgrade use different procedures.
 
+## Optional offline verification
+
+After verifying the archive digest, a regular user with jq can run
+`./offline.sh` from the extracted package. This checks the manifest,
+launches only the packaged worker with a synthetic policy and redirects
+both adapters to absent sockets in a private temporary directory. It
+checks initialization, 94 tool schemas, 23 grants and unavailable service
+reporting. This cannot validate the installed relay or real account.
+
 ## Before installation
 
 The administrator needs a persistent, trusted filesystem, a private root shell,
@@ -84,11 +93,30 @@ permissions in the profile. Omit anything missing from the approved scope.
 | Calendar | Same `calendar_id` and any extra pins, `worker_calendar` true, original `worker_rsvp`, `worker_event_create`, `worker_event_edit`, `worker_calendar_admin` and `worker_event_delete` flags |
 | Drive | Same `drive_root` and `drive_grants`. Retain only previously approved destinations when sharing is authorized |
 
+Keep the exact default `calendar_id` and the existing `calendars` map.
+For example, a primary and a shared secondary can use
+`"calendars":{"calendar-2":"REPLACE_WITH_EXISTING_SHARED_ID"}`.
+Preserve alias numbers and any `calendar_high_water`. Omit excluded
+calendars. A worker export cannot reconstruct this private selection.
 Verify blocked senders and every private service pin independently. Stop
 if a restriction cannot be represented. Run `--migrate`, then `--login`
 in the owner's private terminal and `--check-access` with the new service
 stopped. Leave credentials, GPG and authentication challenges to the owner.
 Hand off only the protected new `worker.json` to the administrator.
+
+On headless hosts the owner still needs a private controlling terminal.
+Use a working GPG agent and terminal pinentry for that login. Set
+`export GPG_TTY="$(tty)"` in the private interactive shell when needed.
+The native service uses batch GPG. Check that the key works without an
+interactive service prompt. Never pass a passphrase to a launcher or
+enable unattended credential capture. Enter a requested TOTP only in the
+private login prompt. Stop on CAPTCHA, a hardware-key challenge or an
+unavailable private terminal. Keep Python serving.
+
+MCP invitation actions derive from the send permission, approved senders
+and permitted calendar operations. The native worker does not import
+`dav-invitations.json`. Keep any existing DAV invitation policy with its
+gateway. Matching MCP actions alone does not validate DAV invitations.
 
 For an existing SimpleLogin attachment, prepare a separate owner-only
 `~/.config/vultimail-aliases/simplelogin.json` in a 0700 directory with
@@ -121,7 +149,12 @@ Leave Python serving on any mismatch. The relay remains unchanged.
 
 ## 4. Switch during maintenance
 
-1. Pause bot traffic, automatic restarts and conflicting DAV clients.
+1. Disconnect the MCP client and pause automatic restarts and DAV traffic.
+   The existing managed DAV bridge also uses the MCP relay. Schedule
+   downtime and pause its process through its existing process manager.
+   **Do not run `vultimail-dav --stop`** because it removes the managed
+   configuration. Keep the route, devices, profiles and state unchanged.
+   If you cannot pause and restore it safely, defer the switch.
    Drain requests. As administrator run `/usr/local/bin/vultimail-ctl stop`.
    The owner stops only the original ProtonLite and SimpleLogin processes
    using their existing process manager. On the legacy tmux deployment
@@ -155,10 +188,55 @@ policy descriptor. The alias listener accepts the owner and dedicated
 worker. Both supervisors refuse existing sockets. Drain clients before
 SIGTERM. Restart the worker listener after approved policy changes.
 
+### Standalone tmux example
+
+For a supervised maintenance trial, use a separate tmux server name.
+Start with no existing sessions under this name. Run the following from
+the login owner's shell after private enrollment and the relay switch.
+Verify the first socket before launching the second job.
+
+```bash
+umask 077
+ulimit -c 0
+tmux -L vultimail-native new-session -d -s auth \
+  'exec env VULTIMAIL_AUTH_DIR="$HOME/.local/share/vultimail-auth" /opt/vultimail-native/libexec/vultimail-auth'
+tmux -L vultimail-native has-session -t =auth
+test -S /var/lib/vultimail-protonlite/adapter.sock
+# Only with a SimpleLogin attachment
+tmux -L vultimail-native new-session -d -s aliases \
+  'exec /opt/vultimail-native/libexec/vultimail-container --aliases'
+tmux -L vultimail-native has-session -t =aliases
+test -S /var/lib/vultimail-simplelogin/adapter.sock
+```
+
+In a separate trusted root shell run
+
+```bash
+umask 077
+ulimit -c 0
+tmux -L vultimail-native new-session -d -s worker \
+  'exec /opt/vultimail-native/libexec/vultimail-container --worker'
+tmux -L vultimail-native has-session -t =worker
+stat -c '%U:%G %a' /run/vultimail.sock
+```
+
+Allow each listener to initialize. Recheck both the session and listener
+before continuing. To stop a job after draining, identify the exact pane
+with `tmux -L vultimail-native display-message -p -t =worker '#{pane_pid}'`,
+verify the executable and account and send SIGTERM to that PID. Use the
+owner's server for `=aliases` and `=auth`. Do not kill unrelated sessions.
+Tmux survives logout only. Before production, register the three foreground
+commands in the host startup mechanism with their separate identities,
+bounded restarts and readiness checks. Use one launcher per job. Disable
+the old startup hooks during the switch. If the container is ephemeral
+and cannot persist these jobs and their private state, keep the old setup.
+
 ## 5. Phase 1 and rollback
 
 Verify the listener is root:vultimail-clients 0660 and the expected
-foreground jobs are healthy. Use a fresh authorized bot session for
+foreground jobs are healthy. Relaunch the MCP client in a fresh authorized
+bot session so it drops the old socat process. Check active groups in the
+new session and confirm the executable path against the release. Follow
 [the connector check](../CONNECTOR.md#check-and-connect-the-bot).
 Require successful initialization, every tools/list page, unique names,
 object schemas and `capabilities` with `{"check_services":true}`.
@@ -175,6 +253,10 @@ This restores the saved Python relay even if the new policy is unusable.
 Compare the restored relay to the saved original under
 `/opt/vultimail-native/relays/legacy`. The owner resumes the original
 adapters and the administrator runs `/usr/local/bin/vultimail-ctl start`.
-Restore original startup settings, verify the connector and only then
-resume clients. Leave native state inactive and protected. This process
+Restore original startup settings and reconnect the MCP client to drop
+any old native session. On either successful cutover or rollback, verify
+the connector first, then resume and check the previously active managed
+DAV gateway and its existing collections before resuming device traffic.
+Do not start a second gateway on the same endpoint. After rollback leave
+native state inactive and protected. This process
 does not undo remote account changes.

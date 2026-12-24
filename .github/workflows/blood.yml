@@ -33,7 +33,7 @@ jobs:
       - name: Install pinned Blood and build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y openssl sqlite3 time libssl-dev clang-18 libclang-rt-18-dev gnupg tzdata build-essential
+          sudo apt-get install -y openssl sqlite3 time jq libssl-dev clang-18 libclang-rt-18-dev gnupg tzdata build-essential
           mkdir "$RUNNER_TEMP/blood"
           curl -fsSL https://github.com/anomalyco/blood/releases/download/v0.0.22/blood-0.0.22-linux-${{ matrix.arch }}.tar.gz -o "$RUNNER_TEMP/blood.tar.gz"
           echo "${{ matrix.sha }}  $RUNNER_TEMP/blood.tar.gz" | sha256sum --check
@@ -46,12 +46,13 @@ jobs:
           tar -xzf dist/vultimail-native-source.tar.gz -C "$RUNNER_TEMP"
           cd "$RUNNER_TEMP/vultimail-source"
           ./install.sh --build
+          tar -xzf dist/vultimail-native-linux-${{ matrix.arch }}.tar.gz
+          ./vultimail-native/offline.sh
       - name: Verify installation on a disposable runner
         run: |
           cd "$RUNNER_TEMP/vultimail-source"
           sudo bash tests/native_install_linux.sh --disposable-guest
           sudo bash tests/native_access_linux.sh --disposable-guest
-          tar -xzf dist/vultimail-native-linux-${{ matrix.arch }}.tar.gz
           sudo bash tests/native_upgrade_linux.sh --disposable-guest "$PWD/vultimail-native"
       - name: Exercise the package under tini with networking disabled
         run: |

@@ -99,7 +99,8 @@ jq -n --argjson worker "$(id -u vultimail-native-worker)" '{
     grants:["content","organize","folders","draft","send","schedule","attachments",
             "filters","empty_spam","empty_trash"],
     contacts:true,worker_contacts:true,contact_grants:["contact_details","contact_create","contact_edit","groups"],
-    calendar_id:"fixture-calendar",worker_calendar:true,worker_calendar_admin:true,worker_rsvp:true,
+    calendar_id:"fixture-calendar",calendars:{"calendar-2":"fixture-shared"},
+    worker_calendar:true,worker_calendar_admin:true,worker_rsvp:true,
     worker_event_create:true,worker_event_edit:true,worker_event_delete:true,
     drive_root:"Fixture",drive_grants:["tree","download","upload","file_edit","tree_write"]
 }' >"$d/profile"
@@ -107,6 +108,10 @@ install -m600 -o fixtureowner "$d/profile" "$home/profile"
 install -m600 -o fixtureowner "$d/export" "$home/export"
 runuser -u fixtureowner -- env VULTIMAIL_AUTH_DIR="$home/auth" "$bin/vultimail-auth" --migrate "$home/profile" "$home/export"
 worker=$home/auth/worker.json
+jq -e '.calendar_id=="fixture-calendar" and .calendars=={"calendar-2":"fixture-shared"}
+       and .blocked_senders==["@blocked.invalid"] and .drive_root=="Fixture"
+       and .worker_event_delete==true' "$home/auth/policy.json" >/dev/null
+jq -e '.protonlite | (has("calendar_id") or has("calendars") or has("blocked_senders")) | not' "$worker" >/dev/null
 for edit in '.protonlite.token=("a"*64)' 'del(.protonlite.grants[0])' '.protonlite.grants[0]=.protonlite.grants[1]' \
             '.protonlite.grants[0]="shares"' '.protonlite.senders[0]="extra@example.invalid"' \
             '.protonlite.event_delete=false' '.protonlite.folders=["INBOX"]'; do
