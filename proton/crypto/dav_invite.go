@@ -117,23 +117,7 @@ type inviteRequest struct {
 	Issued                                       int64
 }
 
-func davInvite(r *Request) []byte {
-	var req inviteRequest
-	if root == "" || lock == nil || json.Unmarshal(r.Session, &req) != nil || req.Owner == "" || req.Sender == "" {
-		return nil
-	}
-	config := filepath.Join(root, "dav-invitations.json")
-	if _, err := os.Lstat(config); os.IsNotExist(err) {
-		return []byte(`{"enabled":false}`)
-	}
-	var cfg struct{ Sender, Origin string }
-	if json.Unmarshal(readPrivate(config), &cfg) != nil || cfg.Sender != req.Sender || !validInviteOrigin(cfg.Origin) {
-		return nil
-	}
-	if req.Action != "settings" && req.Origin != cfg.Origin {
-		return nil
-	}
-	path := filepath.Join(root, "dav-invitations.sqlite")
+func openInviteStore(path string) *inviteStore {
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0600)
 	if err != nil {
 		return nil
@@ -151,10 +135,43 @@ func davInvite(r *Request) []byte {
 	defer C.free(unsafe.Pointer(file))
 	d := inviteStore{}
 	rc := C.sqlite3_open_v2(file, &d.db, C.SQLITE_OPEN_READWRITE, nil)
-	if d.db != nil {
-		defer C.sqlite3_close(d.db)
+	if rc != C.SQLITE_OK {
+		d.close()
+		return nil
 	}
-	if rc != C.SQLITE_OK || !d.exec("BEGIN IMMEDIATE") {
+	return &d
+}
+func (d inviteStore) close() {
+	if d.db != nil {
+		C.sqlite3_close(d.db)
+	}
+}
+func davInvite(r *Request) []byte {
+	if r.Data == "family" && root == "" && lock == nil {
+		return familyVault(r.Session)
+	}
+	var req inviteRequest
+	if root == "" || lock == nil || json.Unmarshal(r.Session, &req) != nil || req.Owner == "" || req.Sender == "" {
+		return nil
+	}
+	config := filepath.Join(root, "dav-invitations.json")
+	if _, err := os.Lstat(config); os.IsNotExist(err) {
+		return []byte(`{"enabled":false}`)
+	}
+	var cfg struct{ Sender, Origin string }
+	if json.Unmarshal(readPrivate(config), &cfg) != nil || cfg.Sender != req.Sender || !validInviteOrigin(cfg.Origin) {
+		return nil
+	}
+	if req.Action != "settings" && req.Origin != cfg.Origin {
+		return nil
+	}
+	path := filepath.Join(root, "dav-invitations.sqlite")
+	d := openInviteStore(path)
+	if d == nil {
+		return nil
+	}
+	defer C.sqlite3_close(d.db)
+	if !d.exec("BEGIN IMMEDIATE") {
 		return nil
 	}
 	key := d.key()
@@ -181,6 +198,7 @@ func davInvite(r *Request) []byte {
 	if !ok {
 		return nil
 	}
+	var err error
 	var issued int64
 	if row != nil {
 		issued, err = strconv.ParseInt(row[0], 10, 64)
