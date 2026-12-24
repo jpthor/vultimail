@@ -328,7 +328,7 @@ def register(host, provider: Provider, scope: dict, *, aliases=None):
         @host.tool(name="verify_dav_reply", annotations=WRITE)
         @guarded
         def verify_dav_reply(sender: str, message_id: str) -> dict[str, object]:
-            """Verify an INBOX reply and register only its previously invited address."""
+            """Verify a direct INBOX reply and register the invitee without sending another email."""
             return family("verify_dav_reply", sender, message_id=message_id)
 
     sl = aliases

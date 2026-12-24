@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Install only the invitation integration on the existing Linux agent host.
-# Run from the verified release archive. No service or enrollment changes.
+# Run from a verified staging directory. No service or enrollment changes.
 set -euo pipefail
 umask 077
 base=/opt/vultimail
@@ -9,19 +9,21 @@ cd -- "$(dirname -- "$0")/connector"
     echo 'Use root on an existing Linux VultiMail connector.' >&2
     exit 1
 }
-# The two integration points at e37663e, or a repeat of this release.
+# Support the pre-invitation baseline, VultiDAV 0.2.0, or a repeat install.
 compatible() {
-    local name=$1 old=$2
+    local name=$1 old=$2 prior=${3:-} digest
     [[ ! -L $base/$name ]] || return 1
     if [[ -f $base/$name ]]; then
-        cmp -s "$name" "$base/$name" || [[ $(sha256sum "$base/$name" | cut -d ' ' -f1) == "$old" ]]
+        cmp -s "$name" "$base/$name" && return 0
+        digest=$(sha256sum "$base/$name" | cut -d ' ' -f1) || return 1
+        [[ $digest == "$old" || $digest == "$prior" ]]
     else
         [[ $old == absent ]]
     fi
 }
-compatible providers.py bdc6c2b9b65f509a1b65200b1ba7840399614d778e3cc8c6d134df109f680a9a &&
+compatible providers.py bdc6c2b9b65f509a1b65200b1ba7840399614d778e3cc8c6d134df109f680a9a 55a3b75c24d66fa92202a69d0937a05c033286e8701472a676c03702b0a660ca &&
 compatible protonlite_service.py f5a3089232d9818da7bba36eb82562a0aac233f9e8cb7907f5b2e30d66afc044 &&
-compatible dav_invitations.py absent || {
+compatible dav_invitations.py absent 976191a8dab384a3e9a0ede6eb3b631ab249c0a575950962746f451936d2498f || {
     echo 'Unexpected connector version or local changes. Review the existing installation before upgrading.' >&2
     exit 1
 }

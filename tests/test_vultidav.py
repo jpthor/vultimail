@@ -543,11 +543,22 @@ class FamilyInvitations(unittest.TestCase):
             subject=self.info["subject"],
             body=self.info["body"],
         )
-        self.assertIn("Any reply", self.info["body"])
+        body = self.info["body"]
+        self.assertIn("Reply to this email to accept the invitation.", body)
+        self.assertIn("Any reply within 24 hours", body)
+        self.assertIn("read and update your contacts", body)
+        self.assertIn("calendars you choose", body)
+        self.assertEqual(body.count("https://"), 1)
+        self.assertIn(self.origin + "/", body.splitlines())
+        self.assertLess(body.index("1. Reply"), body.index("2. Connect"))
+        self.assertLess(body.index("2. Connect"), body.index(self.origin))
+        self.assertNotIn("follow_up", self.info)
+        self.reply.sender.address = self.recipient.upper()
         result = self.verify()
         self.assertTrue(result["verified"])
         self.reply.body = "no"
         self.assertEqual(self.verify(), result)
+        self.client.send.assert_called_once()
         self.assertTrue(
             all(
                 c.kwargs["decrypt"] is False
@@ -560,6 +571,16 @@ class FamilyInvitations(unittest.TestCase):
         self.assertEqual(accounts[result["account"]].address, self.recipient)
         self.assertFalse((self.root / result["account"]).exists())
         self.assertNotIn("receipt", result)
+
+    def test_registration_retry_never_sends_another_email(self):
+        from mcp.server.fastmcp.exceptions import ToolError
+
+        self.delivery.side_effect = TimeoutError()
+        with self.assertRaises(ToolError):
+            self.verify()
+        self.delivery.side_effect = self.post
+        self.assertTrue(self.verify()["verified"])
+        self.client.send.assert_called_once()
 
     def test_automatic_wrong_thread_wrong_address_and_expired(self):
         for headers in [
@@ -579,6 +600,7 @@ class FamilyInvitations(unittest.TestCase):
         with patch("time.time", return_value=time.time() + 86500):
             self.assertFalse(self.verify()["verified"])
         self.delivery.assert_not_called()
+        self.client.send.assert_called_once()
 
     def test_wrong_server_forgery_and_expiry(self):
         self.verify()
@@ -610,3 +632,4 @@ class FamilyInvitations(unittest.TestCase):
         with self.assertRaises(ToolError):
             self.verify()
         self.delivery.assert_not_called()
+        self.client.send.assert_called_once()

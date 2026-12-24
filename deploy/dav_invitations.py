@@ -117,11 +117,15 @@ def dispatch(reader, operation, args):
     if args.pop("sender") != sender:
         raise PermissionError()
     body = (
-        "You are invited to family contacts and calendar sync.\n\n"
-        "Any reply to this email within 24 hours accepts the invitation, even a blank reply. "
-        "If you don't want to join, ignore this email. Never send a password or code.\n\n"
-        f"After your invitation is confirmed, open {origin}/ on your own device. "
-        "Connecting Proton is a separate private step. The site never asks for your Proton password."
+        "You're invited to sync your Proton contacts and calendars with your iPhone "
+        "or Android phone. Changes you make on your phone appear in Proton and vice versa.\n\n"
+        "1. Reply to this email to accept the invitation. Any reply within 24 hours "
+        "counts. To decline, ignore this email.\n\n"
+        "2. Connect your Proton account so the family sync server can read and "
+        "update your contacts and the calendars you choose.\n"
+        f"{origin}/\n\n"
+        "You'll need the family administrator's help to finish setup privately. "
+        "The site never asks for your Proton password. Never email passwords or codes."
     )
     with contextlib.closing(sqlite3.connect(DATABASE)) as db:
         os.chmod(DATABASE, 0o600)
