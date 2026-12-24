@@ -92,7 +92,16 @@ priv fn property(item: Item, key: str, req: Request) -> str {
             value.push("<D:supported-report><D:report><$name-$suffix/></D:report></D:supported-report>")
         }
         value.push("<D:supported-report><D:report><D:sync-collection/></D:report></D:supported-report>")
-    } else if key == "D:sync-token" && item.token != "" {
+    } else if key=="A:supported-address-data" && item.kind=="contacts" {
+        value=r#"<A:address-data-type content-type="text/vcard" version="3.0"/><A:address-data-type content-type="text/vcard" version="4.0"/>"#
+    } else if key=="C:supported-calendar-data" && item.kind=="calendar" {
+        value=r#"<C:calendar-data content-type="text/calendar" version="2.0"/>"#
+    } else if (key=="A:supported-collation-set" && item.kind=="contacts") || (key=="C:supported-collation-set" && item.kind=="calendar") {
+        let tag=if item.kind=="contacts" {"A:supported-collation"} else {"C:supported-collation"}
+        for kind in ["i;ascii-casemap","i;unicode-casemap","i;octet"] {value.push("<$tag>$kind</$tag>")}
+    } else if key=="D:getetag" && item.token!="" {
+        value="\"${item.token}\""
+    } else if (key == "D:sync-token" || key=="CS:getctag") && item.token != "" {
         value = item.token.clone()
     } else if key == "D:getetag" && item.body != "" {
         value = item.etag.clone()
@@ -109,17 +118,25 @@ priv fn multistatus_row(item: Item, props: Selection, req: Request) -> str {
         ["D:resourcetype", "D:displayname", "D:current-user-principal", "D:owner",
          "D:current-user-privilege-set", "D:principal-URL", "C:calendar-home-set",
          "A:addressbook-home-set", "C:supported-calendar-component-set",
-         "I:calendar-color", "D:getetag", "D:getcontenttype", "D:getcontentlength", "D:sync-token"]
+         "D:supported-report-set", "A:supported-address-data", "C:supported-calendar-data",
+         "A:supported-collation-set", "C:supported-collation-set", "I:calendar-color", "D:getetag", "D:getcontenttype", "D:getcontentlength", "D:sync-token", "CS:getctag"]
     }
+    if props.include {for name in props.names {if !selected.contains(name) {selected.push(name.clone())}}}
     let found = ""
     let missing = ""
+    let unavailable = ""
     for key in selected {
+        if item.token=="" && (item.kind=="calendar" || item.kind=="contacts") &&
+            (key=="D:sync-token" || key=="CS:getctag" || key=="D:getetag" || key=="D:getcontentlength" || key=="D:getlastmodified") {
+            unavailable.push(property_name(key))
+            continue
+        }
         let value = if props.operation != "D:propfind" && ((key == "A:address-data" && item.kind == "card") ||
                 (key == "C:calendar-data" && item.kind == "event")) {
             "<$key>${escape_xml(item.body)}</$key>"
         } else { property(item, key, req) }
         if value == "" {
-            if props.mode == "D:prop" { missing.push(property_name(key)) }
+            if props.mode == "D:prop" || (props.include && props.names.contains(key)) { missing.push(property_name(key)) }
         } else if props.mode == "D:propname" {
             found.push(property_name(key))
         } else {
@@ -127,11 +144,14 @@ priv fn multistatus_row(item: Item, props: Selection, req: Request) -> str {
         }
     }
     let row = "<D:response><D:href>${item.href}</D:href>"
-    if found != "" || missing == "" {
+    if found != "" || (missing == "" && unavailable=="") {
         row.push("<D:propstat><D:prop>$found</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat>")
     }
     if missing != "" {
         row.push("<D:propstat><D:prop>$missing</D:prop><D:status>HTTP/1.1 404 Not Found</D:status></D:propstat>")
+    }
+    if unavailable!="" {
+        row.push("<D:propstat><D:prop>$unavailable</D:prop><D:status>HTTP/1.1 503 Service Unavailable</D:status></D:propstat>")
     }
     row.push("</D:response>")
     row
@@ -160,7 +180,7 @@ priv fn multistatus(req: Request, body: str, store: Store, target: Item) -> str 
             if !child_path(req.path, href) { return error_reply("403 Forbidden") }
         }
     } else if props.operation != "D:propfind" { return error_reply("400 Bad Request") }
-    let xml = r#"<?xml version="1.0" encoding="UTF-8"?><D:multistatus xmlns:D="DAV:" xmlns:I="http://apple.com/ns/ical/" xmlns:A="urn:ietf:params:xml:ns:carddav" xmlns:C="urn:ietf:params:xml:ns:caldav">"#
+    let xml = r#"<?xml version="1.0" encoding="UTF-8"?><D:multistatus xmlns:D="DAV:" xmlns:CS="http://calendarserver.org/ns/" xmlns:I="http://apple.com/ns/ical/" xmlns:A="urn:ietf:params:xml:ns:carddav" xmlns:C="urn:ietf:params:xml:ns:caldav">"#
     if props.operation == "D:sync-collection" {
         let .Some(since) = sync_since(store, target, props.token) else {
             return response("403 Forbidden", "Content-Type: application/xml; charset=utf-8\r\n",
@@ -193,7 +213,9 @@ priv fn multistatus(req: Request, body: str, store: Store, target: Item) -> str 
     } else {
         for item in store.items {
             if !permitted(req.access, item.href) { continue }
+            if req.method=="REPORT" && item.parent!=req.path {continue}
             if props.ranged && !overlaps(props.window, item.window) { continue }
+            if !query_matches(props,item) {continue}
             if (req.method == "PROPFIND" && item.href == req.path) ||
                 ((req.depth == "1" || req.method == "REPORT") && item.parent == req.path) {
                 xml.push(multistatus_row(item, props, req))

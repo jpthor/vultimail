@@ -1,0 +1,218 @@
+namespace davpilot
+
+// Predicates are scoped to a single property instance. In particular a HOME
+// parameter on one address must not make another address satisfy the query.
+struct Predicate {
+    parameter:str = "",
+    absent:bool = false,
+    text:bool = false,
+    mode:str = "contains",
+    negative:bool = false,
+    collation:str = "i;unicode-casemap",
+    value:str = "",
+}
+
+struct FieldQuery {
+    key:str,
+    absent:bool = false,
+    all:bool = false,
+    tests:Vec<Predicate> = [],
+}
+
+fn query_attribute(raw:str) -> str {
+    if raw.len()<3 || raw.len()>130 {return ""}
+    let quote=raw.byte(0)
+    if (quote!=39 && quote!=34) || quote!=raw.byte(raw.len()-1) {return ""}
+    raw[1..raw.len()-1].clone()
+}
+
+fn query_predicate(mut result:Selection,depth:u64,parent:str,name:str,attr:Map<str,str>,single:bool) -> bool {
+    let card=result.operation=="A:addressbook-query"
+    if !card && result.operation!="C:calendar-query" {return false}
+    let ns=if card {"A:"} else {"C:"}
+    let start=if card {2u64} else {4u64}
+    let rule=attr.get("test") ?? if card {"anyof"} else {"allof"}
+    if (rule!="anyof" && rule!="allof") || (!card && attr.contains("test")) {return false}
+    if name=="A:filter" && card && depth==1 && !result.filter && attr.len()<=1 && (attr.len()==0 || attr.contains("test")) {
+        result.filter=true
+        result.match_all=rule=="allof"
+        return true
+    }
+    if !result.filter || (!card && !result.events) {return false}
+    let key=std.text.upper(attr.get("name") ?? "")
+    if name=="${ns}prop-filter" && depth==start && parent==if card {"A:filter"} else {"C:comp-filter"} {
+        if !xml_name(key) || result.predicates.len()>=32 || attr.len()>(if attr.contains("test") {2u64} else {1u64}) {return false}
+        result.predicates.push(FieldQuery {key:move key,all:rule=="allof"})
+        return true
+    }
+    if result.predicates.is_empty() {return false}
+    let i=result.predicates.len()-1
+    let n=result.predicates[i].tests.len()
+    if result.predicates[i].absent {return false}
+    let param=parent=="${ns}param-filter" && depth==start+2
+    if !param && (parent!="${ns}prop-filter" || depth!=start+1) {return false}
+    if param && (n==0 || result.predicates[i].tests[n-1].text || result.predicates[i].tests[n-1].absent) {return false}
+    if name=="${ns}is-not-defined" && attr.len()==0 {
+        if param {result.predicates[i].tests[n-1].absent=true}
+        else if n==0 {result.predicates[i].absent=true}
+        else {return false}
+        return true
+    }
+    if !param && n>=16 {return false}
+    if name=="${ns}param-filter" && !param && attr.len()==1 && xml_name(key) {
+        result.predicates[i].tests.push(Predicate {parameter:move key})
+        return true
+    }
+    if name!="${ns}text-match" || single || attr.contains("test") || attr.contains("name") {return false}
+    let mode=attr.get("match-type") ?? "contains"
+    let negative=attr.get("negate-condition") ?? "no"
+    let collation=std.text.ascii_lower_str(attr.get("collation") ?? if card {"i;unicode-casemap"} else {"i;ascii-casemap"})
+    if (negative!="yes" && negative!="no") ||
+        (mode!="contains" && mode!="starts-with" && mode!="ends-with" && mode!="equals") ||
+        (collation!="i;unicode-casemap" && collation!="i;ascii-casemap" && collation!="i;octet") {return false}
+    let item=Predicate {text:true,mode:move mode,negative:negative=="yes",collation:move collation}
+    if param {
+        item.parameter=result.predicates[i].tests[n-1].parameter.clone()
+        result.predicates[i].tests[n-1]=move item
+    } else {result.predicates[i].tests.push(move item)}
+    true
+}
+
+fn query_value(mut result:Selection,value:str) -> bool {
+    if value.len()>2048 || result.predicates.is_empty() {return false}
+    let i=result.predicates.len()-1
+    let n=result.predicates[i].tests.len()
+    if n==0 || !result.predicates[i].tests[n-1].text {return false}
+    let decoded=value.replace("&lt;","<").replace("&gt;",">").replace("&quot;","\"").replace("&apos;","'")
+    if decoded.replace("&amp;","").contains("&") {return false}
+    result.predicates[i].tests[n-1].value=decoded.replace("&amp;","&")
+    true
+}
+
+fn query_fold(value:str,kind:str) -> str {
+    if kind=="i;octet" {return value.clone()}
+    if kind=="i;ascii-casemap" {return std.text.ascii_lower_str(value)}
+    std.text.lower(value).replace("ß","ss").replace("ς","σ")
+}
+
+fn query_compare(rule:Predicate,raw:str) -> bool {
+    let value=query_fold(raw,rule.collation)
+    let key=query_fold(rule.value,rule.collation)
+    match rule.mode {
+        "equals"=>value==key,
+        "starts-with"=>value.starts_with(key),
+        "ends-with"=>value.ends_with(key),
+        _=>value.contains(key),
+    }
+}
+
+fn query_test(rule:Predicate,fields:Vec<str>,value:str) -> bool {
+    if rule.parameter=="" {return query_compare(rule,value)!=rule.negative}
+    let seen=false
+    let matched=false
+    for i in 1..fields.len() {
+        let parts=std.text.splitn(fields[i],"=",2)
+        if parts.len()!=2 || std.text.upper(parts[0])!=rule.parameter {continue}
+        seen=true
+        for item in parts[1].replace("\"","").split(",") {
+            if !rule.text || query_compare(rule,item) {matched=true}
+        }
+    }
+    if rule.absent {return !seen}
+    seen && matched!=rule.negative
+}
+
+fn query_field(query:FieldQuery,lines:Vec<str>) -> bool {
+    for line in lines {
+        // A quoted parameter can contain colon and semicolon (e.g. ALTREP).
+        let delim=0u64
+        let quoted=false
+        let fields:Vec<str>=[]
+        let start=0u64
+        for i in 0..line.len() {
+            let ch=line.byte(i)
+            if ch=='"' {quoted=!quoted}
+            if quoted {continue}
+            if ch==';' || ch==':' {
+                fields.push(line[start..i].clone())
+                start=i+1
+                if ch==':' {delim=i;break}
+            }
+        }
+        if delim==0 {continue}
+        let name=fields[0].split(".")
+        if std.text.upper(name[name.len()-1])!=query.key {continue}
+        if query.absent {return false}
+        if query.tests.is_empty() {return true}
+        let text=line[delim+1..line.len()].clone().replace("\\,",",").replace("\\;",";").replace("\\n","\n").replace("\\N","\n").replace("\\\\","\\")
+        let matched=query.all
+        for rule in query.tests {
+            if query_test(rule,fields,text)!=query.all {matched=!query.all;break}
+        }
+        if matched {return true}
+    }
+    query.absent
+}
+
+fn query_component(props:Selection,lines:Vec<str>) -> bool {
+    for query in props.predicates {
+        if query_field(query,lines)!=props.match_all {return !props.match_all}
+    }
+    props.match_all
+}
+
+fn query_matches(props:Selection,item:Item) -> bool {
+    if props.predicates.is_empty() {return true}
+    let component=if item.kind=="card" {"VCARD"} else {"VEVENT"}
+    let lines:Vec<str>=[]
+    let depth=0u64
+    for line in item.body.replace("\r\n ","").replace("\r\n\t","").split("\r\n") {
+        if depth==0 {
+            if std.text.upper(line)=="BEGIN:$component" {depth=1}
+        } else if line.starts_with("BEGIN:") {depth+=1}
+        else if line.starts_with("END:") {
+            depth-=1
+            if depth==0 {
+                if query_component(props,lines) {return true}
+                lines=[]
+            }
+        } else if depth==1 {lines.push(line.clone())}
+    }
+    false
+}
+
+test "CardDAV matches escaped Unicode names and binds text and parameters to one address" {
+    let req=Request {method:"REPORT",path:"/vulti/contacts/",access:"contacts",depth:"1"}
+    let store=initial_store(2)
+    store.items[4].body=store.items[4].body.replace("EMAIL:demo","item1.EMAIL;TYPE=home:wrong@example.invalid\r\nEMAIL;TYPE=work:demo")
+    let query=r#"<A:addressbook-query xmlns:A="urn:ietf:params:xml:ns:carddav" xmlns:D="DAV:"><D:prop><D:getetag/></D:prop><A:filter test="allof"><A:prop-filter name="FN"><A:text-match match-type="equals">ZOË &amp; MEI</A:text-match></A:prop-filter><A:prop-filter name="EMAIL" test="allof"><A:param-filter name="TYPE"><A:text-match>WORK</A:text-match></A:param-filter><A:text-match match-type="starts-with">demo</A:text-match></A:prop-filter><A:prop-filter name="TEL"><A:is-not-defined/></A:prop-filter></A:filter></A:addressbook-query>"#
+    let match_body=dispatch(mut store,req,query)
+    assert match_body.contains("207 Multi-Status") && match_body.contains("c1.vcf")
+    let empty=dispatch(mut store,req,query.replace(">WORK<",">HOME<"))
+    assert empty.contains("207 Multi-Status") && !empty.contains("c1.vcf")
+    assert dispatch(mut store,req,query.replace("starts-with","bogus")).contains("400 Bad Request")
+    assert dispatch(mut store,req,query.replace("&amp;","&fake;")).contains("400 Bad Request")
+    assert !dispatch(mut store,req,query.replace("name=\"TEL\"","name=\"FN\"")).contains("c1.vcf")
+}
+
+test "CalDAV predicates combine with UTC windows and ignore nested alarms" {
+    let req=Request {method:"REPORT",path:"/vulti/default/",access:"calendar",depth:"1"}
+    let store=initial_store(1)
+    store.items[5].body=store.items[5].body.replace("END:VEVENT","BEGIN:VALARM\r\nSUMMARY:Alarm\r\nEND:VALARM\r\nEND:VEVENT")
+    let query=r#"<C:calendar-query xmlns:C="urn:ietf:params:xml:ns:caldav" xmlns:D="DAV:"><D:prop><D:getetag/></D:prop><C:filter><C:comp-filter name="VCALENDAR"><C:comp-filter name="VEVENT"><C:time-range start="20261224T100000Z" end="20261224T101500Z"/><C:prop-filter name="SUMMARY"><C:text-match negate-condition="no">MEETING</C:text-match></C:prop-filter></C:comp-filter></C:comp-filter></C:filter></C:calendar-query>"#
+    assert dispatch(mut store,req,query).contains("e1.ics")
+    assert !dispatch(mut store,req,query.replace("MEETING","Alarm")).contains("e1.ics")
+    assert !dispatch(mut store,req,query.replace("20261224","20261225")).contains("e1.ics")
+    assert !dispatch(mut store,req,query.replace("\"no\"","\"yes\"")).contains("e1.ics")
+}
+
+test "PROPFIND distinguishes unsupported from unavailable collection properties" {
+    let req=Request {method:"PROPFIND",path:"/vulti/contacts/",access:"contacts",depth:"0"}
+    let store=initial_store(3)
+    let query=r#"<D:propfind xmlns:D="DAV:" xmlns:S="http://calendarserver.org/ns/"><D:allprop/><D:include><S:getctag/><S:other/></D:include></D:propfind>"#
+    let ready=dispatch(mut store,req,query)
+    assert ready.contains("<CS:getctag>") && ready.contains("404 Not Found") && ready.contains("A:supported-address-data")
+    store.items[2].token=""
+    let hidden=dispatch(mut store,req,query)
+    assert hidden.contains("503 Service Unavailable") && !hidden.contains("vultimail.invalid/sync/")
+}
