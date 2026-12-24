@@ -57,12 +57,13 @@ int32_t vm_snapshot(const uint8_t *data,size_t n) {
     if (!worker || !n || n>65536 || snapshot!=-1) return 0;
     snapshot=memfd_create("worker-policy",MFD_CLOEXEC|MFD_ALLOW_SEALING);
     return snapshot>=3 && write(snapshot,data,n)==(ssize_t)n &&
-           !fcntl(snapshot,F_ADD_SEALS,F_SEAL_WRITE|F_SEAL_GROW|F_SEAL_SHRINK|F_SEAL_SEAL) &&
-           !fchmod(snapshot,0400) && !fchown(snapshot,worker,group);
+           lseek(snapshot,0,SEEK_SET)==0 && !fchmod(snapshot,0400) && !fchown(snapshot,worker,group) &&
+           !fcntl(snapshot,F_ADD_SEALS,F_SEAL_WRITE|F_SEAL_GROW|F_SEAL_SHRINK|F_SEAL_SEAL);
 }
 int32_t vm_allow_clients(void) {
     struct group *g=getgrnam("vultimail-clients");
-    return g && g->gr_gid && g->gr_gid!=group && !chown("/run/vultimail.sock",0,g->gr_gid);
+    return g && g->gr_gid && g->gr_gid!=group &&
+           !lchown("/run/vultimail.sock",0,g->gr_gid) && !chmod("/run/vultimail.sock",0660);
 }
 int32_t vm_stopping(void) { return stopping; }
 
@@ -115,6 +116,7 @@ int32_t vm_spawn(int32_t fd,const uint8_t *dir,size_t n) {
         getuid()!=worker || getgid()!=group || local_only())) _exit(125);
     if (syscall(SYS_close_range,mcp?4:3,~0U,0) ||
         prctl(PR_SET_PDEATHSIG,SIGKILL,0,0,0) || getppid()!=parent) _exit(125);
+    if (mcp && open("/proc/self/fd/3",O_RDONLY|O_CLOEXEC)<0) _exit(125);
     if (!mcp) alarm(44);
     execve(argv[0],argv,envp);
     _exit(126);

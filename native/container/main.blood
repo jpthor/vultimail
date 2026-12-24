@@ -45,6 +45,25 @@ fn owner_id(worker:u32,marker:str,raw:str) -> u32 {
     p.uid.to_u32()
 }
 
+fn valid_alias_file(raw:str) -> bool fails {std.json.Bad} {
+    let cfg=std.json.Cursor.new(std.bytes.of_str(raw))
+    if !keys_allowed(cfg,["token","key","write","forwarding","delete"])? {return false}
+    let doc=cfg
+    doc.skip_value()?
+    if !doc.at_end() {return false}
+    let token=cfg.field("token")?.as_str()?
+    let key=cfg.field("key")?.as_str()?
+    if token.len()!=64 || token==std.text.repeat("0",64) || key==token ||
+       key.is_empty() || key.len()>4096 {return false}
+    for c in std.bytes.of_str(token) {
+        if !(c>=48 && c<=57 || c>=97 && c<=102) {return false}
+    }
+    for key_name in ["write","forwarding","delete"] {
+        if cfg.get_field(key_name)? is .Some(v) {let _=v.as_bool()?}
+    }
+    true
+}
+
 fn allow_peer(mcp:bool,uid:u32,owner:u32,worker:u32) -> bool {
     // MCP authorisation is the kernel check against root:vultimail-clients.
     // The alias socket also checks peer credentials before spawning.
@@ -70,7 +89,8 @@ fn stop_children(children:Vec<i32>) needs {Linux} {
 
 fn serve(cfg:Listener) -> u8 needs {Linux,std.os.Libc} fails {std.os.Errno} {
     if std.os.exists(cfg.path)? {return 2}
-    let listener=std.os.unix_listen_with_mode(cfg.path,16,if cfg.mcp {0o660} else {0o666})?
+    // Publish root-only until the intended client group is installed.
+    let listener=std.os.unix_listen_with_mode(cfg.path,16,if cfg.mcp {0o600} else {0o666})?
     defer std.os.close(move listener)?
     let identity=socket_id(cfg.path)?
     if identity=="" {return 2}
@@ -118,7 +138,13 @@ fn start(mcp:bool) -> u8 needs {Linux,std.os.Libc,std.sys.Env,std.sys.Process} f
     let worker=Linux.worker_uid()
     if worker==0 || worker==uid {return 2}
     if mcp {
-        if !directory("/etc/vultimail-native",0,0o040700)? || !switched()? {return 2}
+        // Exclude a concurrent rollback or policy edit from the relay
+        // check until all sessions have stopped and the socket is gone.
+        let base="/etc/vultimail-native"
+        let lock=std.os.open(base,std.os.O_RDONLY | std.os.o_directory() | std.os.o_nofollow() | std.os.O_CLOEXEC,0)?
+        defer std.os.close(move lock)?
+        std.os.flock(lock,.SharedNonBlocking)?
+        if !directory(base,0,0o040700)? || !switched()? {return 2}
         let raw=private_file("/etc/vultimail-native/config.json",0)?
         let marker=private_file("/opt/vultimail-native/container",0)?
         let owner=owner_id(worker,marker,raw)
@@ -130,7 +156,9 @@ fn start(mcp:bool) -> u8 needs {Linux,std.os.Libc,std.sys.Env,std.sys.Process} f
     let dir="$home/.config/vultimail-aliases"
     let base="/var/lib/vultimail-simplelogin"
     if !home.starts_with("/") || dir.len()>4000 || !directory(base,uid,0o040711)? ||
-       !directory(dir,uid,0o040700)? || private_file("$dir/simplelogin.json",uid)?=="" {return 2}
+       !directory(dir,uid,0o040700)? {return 2}
+    let raw=private_file("$dir/simplelogin.json",uid)?
+    if !(valid_alias_file(raw) ?? false) {return 2}
     serve(Listener {worker,owner:uid,mcp,path:"$base/adapter.sock",credentials:dir})?
 }
 

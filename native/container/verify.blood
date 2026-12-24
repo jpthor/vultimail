@@ -56,3 +56,14 @@ test "all alias and worker pool states obey connection and shutdown bounds" {
     assert graph.states_len()==44
     assert graph.generated_edges()==132
 }
+
+test "reject an invalid SimpleLogin handoff before listening" {
+    let token=std.text.repeat("c",64)
+    let raw="{\"token\":\"$token\",\"key\":\"synthetic\",\"write\":true}"
+    assert valid_alias_file(raw) ?? false
+    for bad in [raw.replace(token,std.text.repeat("0",64)), raw.replace("synthetic",token),
+        raw.replace("true","1"), raw.replace("write","key"), raw.replace("write","other"),
+        raw.replace("synthetic",""), "$raw{}"] {
+        assert !(valid_alias_file(bad) ?? false)
+    }
+}
