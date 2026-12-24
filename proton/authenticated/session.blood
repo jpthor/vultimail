@@ -70,6 +70,7 @@ struct Account {
     bootstrap: str = "",
     contact_cache: ContactCache = ContactCache {},
     seed: str = "",
+    fetch_error:str = "",
     handle_index: Map<str,str> = Map.new<str,str>(),
     older: Map<str,str> = Map.new<str,str>(),
     newer: Map<str,str> = Map.new<str,str>(),
@@ -239,7 +240,12 @@ fn fetch(mut a: Account, route: str) -> str needs { Vault, ProtonCurl, std.sys.R
         let result=obj(res.body)
         if !result.is_empty() && unsigned_arg(result.root(),"Code",0)==1001 {return res.body}
     }
-    if !successful(res) { return "" }
+    if !successful(res) {
+        if route.starts_with("/contacts/v4/") || route=="/core/v4/addresses" {
+            a.fetch_error=read_failure(res)
+        }
+        return ""
+    }
     res.body
 }
 

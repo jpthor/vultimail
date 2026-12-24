@@ -13,6 +13,7 @@ struct HttpReply {
     status: u64 = 0,
     body: str = "",
     retry_after: u64 = std.u64.MAX,
+    timed_out: bool = false,
 }
 
 priv fn http_token(raw: str) -> bool {
@@ -169,7 +170,7 @@ priv fn http_exchange(uid: str, access: str, route: str, body: str, verb: u64) -
         if ProtonCurl.finish(mut data.slice_mut(0, n)) != n { return HttpReply {} }
     }
     if meta[0] < 100 || meta[0] > 599 || (meta[0] >= 300 && meta[0] < 400) {
-        return HttpReply {}
+        return HttpReply {timed_out:meta[1]==std.u64.MAX-2}
     }
     if meta[0]==200 && meta[1]==std.u64.MAX-1 && route.starts_with("/mail/v4/attachments/") {
         let payload = std.enc.base64_str(data.view_range(0,n),.Standard)

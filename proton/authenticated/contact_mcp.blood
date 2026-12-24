@@ -35,7 +35,35 @@ fn contact_id(a: Account, handle:str, kind:str) -> str {
     parts[1].clone()
 }
 
+fn read_failure(reply:HttpReply) -> str {
+    let kind=if reply.timed_out {"ReadTimeout"} else if reply.status==0 {"ConnectionError"} else {"APIError"}
+    let info="\"contact_error\":\"$kind\""
+    let doc=obj(reply.body)
+    if !doc.is_empty() {
+        let code=unsigned_arg(doc.root(),"Code",1000000)
+        if code<1000000 && code!=1000 && code!=1001 {info.push(",\"code\":$code")}
+    }
+    if reply.status>=400 && reply.status<=599 {info.push(",\"http\":${reply.status}")}
+    if reply.status==429 && reply.retry_after<=300 {info.push(",\"retry_after\":${reply.retry_after}")}
+    "{$info}"
+}
+
 fn contact_mcp(mut a:Account,op:str,args:std.json.DocNode) -> str needs { Vault, ProtonCurl, std.sys.Random } {
+    a.fetch_error=""
+    let result=contact_dispatch(mut a,op,args)
+    if result!="null" {return result}
+    if op=="contacts" || op=="read_contact" || op=="check_contact_account" {
+        if a.fetch_error!="" {return a.fetch_error.clone()}
+        return r#"{"contact_error":"ProtonError"}"#
+    }
+    if op=="save_contact" || op=="create_contacts" {
+        if a.fetch_error!="" {return a.fetch_error.clone()}
+        return r#"{"contact_error":"ContactValidation"}"#
+    }
+    "null"
+}
+
+fn contact_dispatch(mut a:Account,op:str,args:std.json.DocNode) -> str needs { Vault, ProtonCurl, std.sys.Random } {
     let path=provider_string(args,"path")
     if !a.worker_contacts || !a.contact_access || !contact_allowed(a.contact_grants,op,path=="") {return "null"}
     // The generic delete tool has its own authorization, independent of

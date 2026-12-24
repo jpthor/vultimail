@@ -58,20 +58,25 @@ func TestWorkerContract(t *testing.T) {
 	call("search_mail_headers", record{"subject": "Check"})
 	call("empty_trash", record{})
 	call("list_contact_records", record{})
+	write("bulk37.json", record{"Code": 2001, "Message": "private-error-sentinel"})
+	if err := os.WriteFile(filepath.Join(dir, "bulk37.json.status"), []byte("429 45"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	call("list_contact_records", record{"page": 37, "export": true})
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	proc := exec.CommandContext(ctx, worker)
 	proc.Env = []string{"CREDENTIALS_DIRECTORY=" + dir, "VULTIMAIL_TEST_SOCKET=" + dir + "/socket"}
 	proc.Stdin = &req
 	out := fixture[[]byte](t)(proc.Output())
-	if bytes.Contains(out, []byte(token)) || bytes.Contains(out, []byte("fixture-access")) || bytes.Contains(out, []byte("phone-only")) {
+	if bytes.Contains(out, []byte("private-error-sentinel")) || bytes.Contains(out, []byte(token)) || bytes.Contains(out, []byte("fixture-access")) || bytes.Contains(out, []byte("phone-only")) {
 		t.Fatal("owner-only fields disclosed")
 	}
 	rows := bytes.Split(bytes.TrimSpace(out), []byte("\n"))
 	if len(rows) != id {
 		t.Fatal("incomplete responses", len(rows))
 	}
-	for n, expect := range [][]string{nil, {"connected"}, {"Test Person", "\"more\":true"}, {"Test Person", "\"more\":false"}, {"Fixture meeting"}, {"Check mail", "conversation_id"}, {"\"isError\":true"}, {"contact_id", "\"total\":1"}} {
+	for n, expect := range [][]string{nil, {"connected"}, {"Test Person", "\"more\":true"}, {"Test Person", "\"more\":false"}, {"Fixture meeting"}, {"Check mail", "conversation_id"}, {"\"isError\":true"}, {"contact_id", "\"total\":1"}, {"retry after 45s"}} {
 		for _, needle := range expect {
 			if !bytes.Contains(rows[n], []byte(needle)) {
 				t.Fatal(n+1, needle, string(rows[n]))

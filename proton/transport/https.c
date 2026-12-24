@@ -90,8 +90,12 @@ uint64_t vm_proton_https(const uint8_t *uid, size_t uid_len,
         SET(CURLOPT_POSTFIELDSIZE, (long)body_len);
         SET(CURLOPT_POSTFIELDS, (const char *)body);
     }
-    if (curl_easy_perform(curl) != CURLE_OK ||
-        curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status) != CURLE_OK ||
+    CURLcode result = curl_easy_perform(curl);
+    if (result != CURLE_OK) {
+        if (result == CURLE_OPERATION_TIMEDOUT) meta[1] = UINT64_MAX - 2;
+        goto done;
+    }
+    if (curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status) != CURLE_OK ||
         status < 200 || status > 599 || (status >= 300 && status < 400)) goto done;
     meta[0] = (uint64_t)status;
     written = sink.used;

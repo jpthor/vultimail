@@ -36,7 +36,10 @@ fn contact_commit(mut a:Account,id:str,tag:str,cards:str) -> bool needs { Vault,
     let .Some(prior)=contact_read(mut a,id,false) else {return false}
     if prior.tag!=tag || a.failed {return false}
     a.contact_cache=ContactCache {}
-    mail_committed(proton_write_contact(a.uid,a.access,id,cards),id)
+    let reply=proton_write_contact(a.uid,a.access,id,cards)
+    if mail_committed(reply,id) {return true}
+    a.fetch_error=read_failure(reply)
+    false
 }
 
 fn contact_uid(body:str) -> str {
@@ -164,7 +167,8 @@ fn contact_patch(body:str,args:std.json.DocNode) -> str {
 // Only bounded numbers and fixed categories cross the owner socket on a
 // failed upload. Include every unconfirmed chunk, including unsent work.
 fn contact_failure(reply:HttpReply,code:u64,done:u64,total:u64) -> str {
-    let fields="\"contact_error\":\"ContactCreateError\""
+    let kind=if reply.timed_out {"ReadTimeout"} else if reply.status>=400 {"APIError"} else {"ContactCreateError"}
+    let fields="\"contact_error\":\"$kind\""
     if reply.status>=100 && reply.status<=599 {fields.push(",\"http\":${reply.status}")}
     if reply.status==429 && reply.retry_after<=300 {fields.push(",\"retry_after\":${reply.retry_after}")}
     if code<1000000 && code!=1000 && code!=1001 {fields.push(",\"code\":$code")}

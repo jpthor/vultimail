@@ -203,7 +203,10 @@ uint64_t vm_proton_https(const uint8_t *uid, size_t uid_len,
     memcpy(path+n,".status",sizeof(".status"));
     f = fopen(path,"r");
     if (f) {
-        ok = fscanf(f,"%u",&status) == 1;
+        unsigned delay=0;
+        int fields=fscanf(f,"%u %u",&status,&delay);
+        ok = fields >= 1;
+        if (fields==2) meta[1]=delay;
         fclose(f);
         if (!ok) { vm_proton_finish(NULL,0); return 0; }
     }
