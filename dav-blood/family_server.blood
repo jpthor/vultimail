@@ -40,7 +40,7 @@ priv fn family_browser(dir:str,site:Site) -> bool needs {std.os.Libc} {
 
 // Acquire every private tenant lock before accepting a connection. Each
 // recursive frame owns one descriptor. The parser limits this depth to 16.
-priv fn site_locks(mut state:FamilyState,i:u64) -> u8 needs {std.tasks.Tasks,std.sys.Process,std.sys.Random,std.sys.Clock,std.os.Libc,std.sys.Stdio} fails {std.os.Errno,std.sys.IoError} {
+priv fn site_locks(mut state:FamilyState,i:u64) -> u8 needs {std.tasks.Tasks,std.sys.Random,std.sys.Clock,std.os.Libc,std.sys.Stdio} fails {std.os.Errno,std.sys.IoError} {
     if i==state.gateways.len() {
         let outer=empty_store(std.perf.now_ns())
         let port=state.site.port
@@ -56,7 +56,7 @@ priv fn site_locks(mut state:FamilyState,i:u64) -> u8 needs {std.tasks.Tasks,std
     site_locks(mut state,i+1)?
 }
 
-fn serve_site(args:Vec<str>) -> u8 needs {std.tasks.Tasks,std.sys.Process,std.sys.Random,std.sys.Clock,std.os.Libc,std.sys.Stdio} fails {std.os.Errno,std.sys.IoError} {
+fn serve_site(args:Vec<str>) -> u8 needs {std.tasks.Tasks,std.sys.Random,std.sys.Clock,std.os.Libc,std.sys.Stdio} fails {std.os.Errno,std.sys.IoError} {
     if args.len()<3 {return 2}
     let .Some(site)=parse_site(site_file(args[1])?) else {return 3}
     let has_root=args[2]=="--state"
@@ -139,7 +139,7 @@ priv fn tenant_owns(dir:str,cfg:Config,request:Request) -> bool needs {std.os.Li
     false
 }
 
-fn site_route(mut setup:SetupBudget,mut pending:Pending,mut family:FamilyState,mut outer:Store,request:Request,body:str) -> str needs {std.sys.Process,std.sys.Random,std.sys.Clock,std.os.Libc} {
+fn site_route(mut setup:SetupBudget,mut pending:Pending,mut family:FamilyState,mut outer:Store,request:Request,body:str) -> str needs {std.sys.Random,std.sys.Clock,std.os.Libc} {
     let unknown=error_reply("404 Not Found")
     let browser=family.site.auth!="" && request.host==family.site.auth[8..family.site.auth.len()]
     if !browser && request.host!=std.text.ascii_lower_str(family.site.origin[8..family.site.origin.len()].clone()) {return unknown}

@@ -120,7 +120,7 @@ priv fn setup_args(body:str,origin:str) -> Option<Vec<str>> {
     .Some(move args)
 }
 
-priv fn setup_device(dir:str,code:str,body:str,origins:BrowserOrigins) -> str needs {std.sys.Clock,std.sys.Random,std.os.Libc,std.sys.Process} fails {std.os.Errno} {
+priv fn setup_device(dir:str,code:str,body:str,origins:BrowserOrigins) -> str needs {std.sys.Clock,std.sys.Random,std.os.Libc} fails {std.os.Errno} {
     let denied=error_reply("403 Forbidden")
     let .Some(args)=setup_args(body,origins.dav) else {return denied}
     let lock=std.os.open("$dir/devices.lock",std.os.O_CREAT | std.os.O_CLOEXEC | std.os.O_WRONLY | std.os.O_NONBLOCK | std.os.o_nofollow(),0o600)?
@@ -162,7 +162,7 @@ priv fn setup_device(dir:str,code:str,body:str,origins:BrowserOrigins) -> str ne
     setup_page("Connect your phone",text,true)
 }
 
-fn browser_route(mut setup:SetupBudget,dir:str,req:Request,body:str) -> Option<str> needs {std.sys.Clock,std.sys.Random,std.os.Libc,std.sys.Process} {
+fn browser_route(mut setup:SetupBudget,dir:str,req:Request,body:str) -> Option<str> needs {std.sys.Clock,std.sys.Random,std.os.Libc} {
     if !(std.os.exists("$dir/browser.json") ?? true) {return .None}
     let .Some(origins)=browser_origins(dir) else {return .Some(error_reply("503 Service Unavailable"))}
     if req.host==origins.dav[8..origins.dav.len()] {return .None}

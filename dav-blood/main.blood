@@ -2,11 +2,11 @@ namespace davpilot
 
 // Two disjoint launch modes. Public fixture credentials must never access
 // the configured owner. Both modes listen on IPv4 loopback only.
-pub fn main() -> u8 needs {std.sys.Process, std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Clock } {
+pub fn main() -> u8 needs {std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Clock } {
     provide { std.tasks.PoolTasks } {launch()}
 }
 
-fn launch()->u8 needs {std.tasks.Tasks,std.sys.Process,std.os.Libc,std.sys.Env,std.sys.Stdio,std.sys.Random,std.sys.Clock} {
+fn launch()->u8 needs {std.tasks.Tasks,std.os.Libc,std.sys.Env,std.sys.Stdio,std.sys.Random,std.sys.Clock} {
     let setting = std.sys.Env.var("VULTIDAV_PORT")
     let args=std.os.args()
     if !args.is_empty() {
@@ -51,7 +51,7 @@ fn launch()->u8 needs {std.tasks.Tasks,std.sys.Process,std.os.Libc,std.sys.Env,s
     run(mut store, 0,mut family) ?? 1
 }
 
-priv fn serve_configured(mut index: Store, port:u16) -> u8 needs {std.tasks.Tasks,std.sys.Process,std.sys.Random, std.sys.Clock,std.os.Libc, std.sys.Stdio} fails {std.os.Errno, std.sys.IoError} {
+priv fn serve_configured(mut index: Store, port:u16) -> u8 needs {std.tasks.Tasks,std.sys.Random, std.sys.Clock,std.os.Libc, std.sys.Stdio} fails {std.os.Errno, std.sys.IoError} {
     let lock=std.os.open("${index.config_dir}/sync.lock",std.os.O_CREAT | std.os.O_CLOEXEC | std.os.O_WRONLY | std.os.O_NONBLOCK | std.os.o_nofollow(),0o600)?
     defer std.os.close(move lock)?
     let st=lock.fstat()?
@@ -80,7 +80,7 @@ test "configured port must be canonical nonzero decimal in the TCP range" {
     assert configured_port("65535") == .Some(65535)
 }
 
-fn run(mut store: Store, selected: u16,mut family:FamilyState) -> u8 needs {std.tasks.Tasks,std.sys.Process,std.sys.Random, std.sys.Clock, std.os.Libc, std.sys.Stdio } fails { std.os.Errno, std.sys.IoError } {
+fn run(mut store: Store, selected: u16,mut family:FamilyState) -> u8 needs {std.tasks.Tasks,std.sys.Random, std.sys.Clock, std.os.Libc, std.sys.Stdio } fails { std.os.Errno, std.sys.IoError } {
     let server = std.os.tcp_listen(0x7f000001, selected, 16)?
     defer std.os.close(move server)?
     let port = std.os.port_of(server)?
@@ -115,14 +115,14 @@ struct ServerState {
     active:Set<str> = Set.new<str>(),
 }
 
-fn listener(server:std.os.Fd,gate:std.sync.Mutex<ServerState>) needs {std.sys.Process,std.sys.Random,std.sys.Clock,std.os.Libc} {
+fn listener(server:std.os.Fd,gate:std.sync.Mutex<ServerState>) needs {std.sys.Random,std.sys.Clock,std.os.Libc} {
     loop {
         let client=std.os.accept(server) ?? break
         let _=serve(move client,gate) ?? false
     }
 }
 
-fn prepare_request(mut state:ServerState,mut job:Pending,request:Request,body:str) -> str needs {std.sys.Process,std.sys.Random,std.sys.Clock,std.os.Libc} {
+fn prepare_request(mut state:ServerState,mut job:Pending,request:Request,body:str) -> str needs {std.sys.Random,std.sys.Clock,std.os.Libc} {
     let req=request
     if !state.family.gateways.is_empty() {return site_route(mut state.setup,mut job,mut state.family,mut state.store,req,body)}
     if state.store.config_dir!="" {
@@ -133,7 +133,7 @@ fn prepare_request(mut state:ServerState,mut job:Pending,request:Request,body:st
     dispatch(mut state.store,req,body)
 }
 
-fn begin_scan(mut s:ServerState,req:Request,body:str) -> (str,Pending) needs {std.sys.Process,std.sys.Random,std.sys.Clock,std.os.Libc} {
+fn begin_scan(mut s:ServerState,req:Request,body:str) -> (str,Pending) needs {std.sys.Random,std.sys.Clock,std.os.Libc} {
     let p=Pending {}
     let result=prepare_request(mut s,mut p,req,body)
     if p.job is .Some(job) {
@@ -184,7 +184,7 @@ test "a busy collection only serves nonrecursive metadata" {
 
 // Serialize authorization, pair redemption and checkpoint reservations only.
 // A slow owner can hold at most one slot for its collection.
-fn handle_request(gate:std.sync.Mutex<ServerState>,req:Request,body:str) -> str needs {std.sys.Process,std.sys.Random,std.sys.Clock,std.os.Libc} {
+fn handle_request(gate:std.sync.Mutex<ServerState>,req:Request,body:str) -> str needs {std.sys.Random,std.sys.Clock,std.os.Libc} {
     let (result,p)=gate.with {mut s=>begin_scan(mut s,req,body)}
     let .Some(work)=p.job else {return result}
     let reply=scan_request(mut work,body)
@@ -208,7 +208,7 @@ fn ready(client: std.os.Fd, events: i16, deadline: u64) -> bool needs { std.os.L
     std.os.term_poll(client.borrow().raw_fd(), events, ms.to_i32()) > 0
 }
 
-priv fn serve(move client: std.os.Fd, gate:std.sync.Mutex<ServerState>) -> bool needs {std.sys.Process,std.sys.Random, std.sys.Clock, std.os.Libc } fails { std.os.Errno } {
+priv fn serve(move client: std.os.Fd, gate:std.sync.Mutex<ServerState>) -> bool needs {std.sys.Random, std.sys.Clock, std.os.Libc } fails { std.os.Errno } {
     defer std.os.close(move client)?
     std.os.set_nonblocking(client)?
     let deadline = std.perf.now_ns() + 5000000000
@@ -225,7 +225,7 @@ priv fn serve(move client: std.os.Fd, gate:std.sync.Mutex<ServerState>) -> bool 
     true
 }
 
-priv fn read_request(client: std.os.Fd, deadline: u64, gate:std.sync.Mutex<ServerState>) -> str needs {std.sys.Process,std.sys.Random, std.sys.Clock, std.os.Libc } fails { std.os.Errno } {
+priv fn read_request(client: std.os.Fd, deadline: u64, gate:std.sync.Mutex<ServerState>) -> str needs {std.sys.Random, std.sys.Clock, std.os.Libc } fails { std.os.Errno } {
     let data = std.bytes.Bytes.new()
     let sep = std.bytes.of_str("\r\n\r\n")
     let start = 0u64

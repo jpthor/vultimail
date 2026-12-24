@@ -90,7 +90,7 @@ priv fn plan_device(cfg:Config,args:Vec<str>,secret:str,expires:i64) -> Option<D
     .Some(DeviceGrant {entry:move entry,output:move output})
 }
 
-priv fn issue_device(dir:str,raw:str,cfg:Config,args:Vec<str>) -> u8 needs {std.sys.Process,std.os.Libc,std.sys.Random,std.sys.Clock} fails {std.os.Errno} {
+priv fn issue_device(dir:str,raw:str,cfg:Config,args:Vec<str>) -> u8 needs {std.os.Libc,std.sys.Random,std.sys.Clock} fails {std.os.Errno} {
     // A detached invocation or redirected stdout must never receive a password.
     let tty=std.os.open("/dev/tty",std.os.O_WRONLY | std.os.O_CLOEXEC,0)?
     defer std.os.close(move tty)?
@@ -109,7 +109,7 @@ priv fn issue_device(dir:str,raw:str,cfg:Config,args:Vec<str>) -> u8 needs {std.
     0
 }
 
-fn manage_devices(dir:str,args:Vec<str>) -> u8 needs {std.sys.Process,std.os.Libc,std.sys.Stdio,std.sys.Random,std.sys.Clock} fails {std.os.Errno} {
+fn manage_devices(dir:str,args:Vec<str>) -> u8 needs {std.os.Libc,std.sys.Stdio,std.sys.Random,std.sys.Clock} fails {std.os.Errno} {
     let .Some(uid)=std.os.current_euid() else {return 2}
     if uid==0 || args.is_empty() {return 2}
     let op=if args[0]=="--revoke" {"revoke"} else {args[0].clone()}
