@@ -191,3 +191,20 @@ address = 'sam@example.org'
         assert parse_site(bad).is_none()
     }
 }
+
+// Export public verification policy only. Never overwrite a live policy.
+// The service owner selects the separate loopback receiver port.
+fn export_invitation_policy(root:str,site:Site,port:u16) -> u8 needs {std.os.Libc} fails {std.os.Errno} {
+    if !server_address(site.sender) || !pin(site.public_key) {return 2}
+    let names:Vec<str>=[]
+    for user in site.users {
+        names.push("${std.json.encode(user.key)}:${std.json.encode(user.address)}")
+    }
+    let text="{\"origin\":${std.json.encode(site.origin)},\"auth\":${std.json.encode(site.auth)},\"sender\":${std.json.encode(site.sender)},\"public_key\":\"${site.public_key}\",\"port\":$port,\"accounts\":{${std.text.join(names,",")}}}"
+    let fd=std.os.open("$root/family.json",std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC,0o600)?
+    defer std.os.close(move fd)?
+    std.os.write_all(fd,std.bytes.of_str(text))?
+    std.os.sync(fd)?
+    std.os.sync_dir(root)?
+    0
+}

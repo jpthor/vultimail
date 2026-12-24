@@ -160,6 +160,62 @@ The following commands use the native JSON configuration above.
   grants remain valid. Assign each a unique `label` in the configuration
   before revoking by name. Revoke and pair again if credential display fails.
 
+### Standalone family server
+
+The same binary also accepts the standalone TOML layout. Leave
+`VULTIDAV_CONFIG_DIR`, `VULTIDAV_PORT` and fixture variables unset.
+Use an absolute TOML path owned by a trusted account with group and
+other writes disabled. Use a private state root with mode 0700.
+A [sample configuration](deploy/example.toml) shows two accounts.
+
+```sh
+vultimail-dav-blood --config /etc/vultidav/config.toml check
+vultimail-dav-blood --config /etc/vultidav/config.toml --state /var/lib/vultidav enroll alex
+vultimail-dav-blood --config /etc/vultidav/config.toml --state /var/lib/vultidav pair alex phone --qr
+vultimail-dav-blood --config /etc/vultidav/config.toml --state /var/lib/vultidav serve
+```
+
+The parser accepts the documented top-level keys, `[users.LABEL]` tables,
+inline calendar arrays and the optional `[invitations]` table. Other TOML
+syntax can fail validation. Use 1–16 users, up to eight named calendars
+per user and distinct lowercase HTTPS origins for DAV and browser setup.
+`check` validates the TOML offline. It does not establish that any account
+is enrolled.
+
+Each user needs a separate 0700 subdirectory of the state root, named by
+their label. Stage the native owner's pinned `candidate.json` there and run
+`enroll LABEL`. The exact address, titles, colors and alias order must match
+the TOML. The first calendar uses `default`, followed by `calendar-2` and
+so on. The gateway does not import old plaintext account sessions or device
+passwords. Re-enroll through the native owner and pair each phone again.
+Check which contacts and calendars the owner approved before pairing.
+
+`pair LABEL DEVICE` uses the TOML origin and read-only access to contacts
+and all declared calendars. Add `--contacts-only` or `--qr` as needed.
+Use `devices LABEL` to review labels and `revoke LABEL DEVICE` to remove
+a grant. For browser setup, install a matching `browser.json` for each
+participating user and run `approve LABEL`. Restart after changing the
+tenant list or pin configuration. Device-only changes are reloaded.
+The gateway skips unavailable configurations on startup and refuses
+ambiguous credentials, duplicate account identities and unknown hosts.
+Preserve the original host through the TLS proxy.
+
+`max_parallel` is an upper bound, not a guarantee of simultaneous requests.
+For contacts-only entries, enrollment checks the address and account
+identity without accessing the calendar service. A native configuration
+still needs its separate 64-digit calendar pin field. Leave the
+`calendars` array empty and issue only contacts grants for these entries.
+
+For opt-in [family invitations](../proton/transport/FAMILY.md), declare the
+approved sender and exact public verification key under `[invitations]`.
+Run `export-invitations 5241` with the same `--config` and `--state`
+options to create `family.json` in the state root. Choose an unused
+receiver port distinct from the gateway port. The command refuses to
+replace an existing policy. Run the registration receiver separately
+with that state root as `VULTIDAV_FAMILY_DIR`. After verifying a new
+pending label, the administrator must add its matching user declaration,
+provision its private native owner configuration and restart the gateway.
+
 ### Private browser approval
 
 The gateway owner can opt into browser pairing by adding a 0600

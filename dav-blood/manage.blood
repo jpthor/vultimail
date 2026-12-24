@@ -127,7 +127,8 @@ fn manage_devices(dir:str,args:Vec<str>) -> u8 needs {std.sys.Process,std.os.Lib
     std.os.flock(lock,.ExclusiveNonBlocking)?
     if op=="approve" && args.len()==1 {return approve_browser(dir,cfg)?}
     if enroll {
-        if args.len()!=1 || !cfg.devices.is_empty() || std.os.exists("$dir/config.json")? || !verify_enrollment(cfg) {return 3}
+        let contacts_only=args.len()==2 && args[1]=="--contacts-only" && cfg.calendars.is_empty()
+        if (args.len()!=1 && !contacts_only) || !cfg.devices.is_empty() || std.os.exists("$dir/config.json")? || !verify_enrollment(cfg,contacts_only) {return 3}
         if private_file(dir,"candidate.json",65536)?!=raw || std.os.exists("$dir/config.json")? {return 3}
         std.os.rename("$dir/candidate.json","$dir/config.json")?
         std.os.sync_dir(dir)?
@@ -140,12 +141,13 @@ fn manage_devices(dir:str,args:Vec<str>) -> u8 needs {std.sys.Process,std.os.Lib
     0
 }
 
-priv fn verify_enrollment(cfg:Config) -> bool needs {std.os.Libc} {
+priv fn verify_enrollment(cfg:Config,contacts_only:bool) -> bool needs {std.os.Libc} {
     let conn=Connection {path:cfg.socket.clone(),key:cfg.token.clone(),uid:cfg.uid,deadline:std.perf.now_ns()+10000000000}
     let card=std.json.Doc.parse(call(conn,"check_contact_account","{\"address\":${std.json.encode(cfg.address)}}")) ?? return false
     if card.is_empty() || field(card.root(),"account_identity")!=cfg.account_identity {return false}
     let .Some(matches)=card.root().get("matches") else {return false}
     if !(matches.as_bool() ?? false) {return false}
+    if contacts_only {return true}
     let cal=std.json.Doc.parse(call(conn,"list_calendars",r#"{"supports_pins":true}"#)) ?? return false
     if cal.is_empty() || field(cal.root(),"account_identity")!=cfg.account_identity {return false}
     let .Some(ids)=cal.root().get("identities") else {return false}

@@ -500,6 +500,7 @@ func TestStandaloneDAV(t *testing.T) {
 		must(os.WriteFile(filepath.Join(dir, name, "config.json"), b, 0600))
 	}
 	toml := fmt.Sprintf("origin = 'https://dav.example.invalid'\nmax_parallel = 1\nport = %d\n", port)
+	toml += "[invitations]\nsender='owner@example.invalid'\npublic_key='" + digest("issuer") + "'\n"
 	for _, name := range names {
 		must(os.Mkdir(filepath.Join(dir, name), 0700))
 		address := name + "@example.invalid"
@@ -524,6 +525,21 @@ func TestStandaloneDAV(t *testing.T) {
 		t.Fatal("missing standalone summary")
 	}
 	must(reserve.Close())
+	receiverPort := "5241"
+	if port == 5241 {
+		receiverPort = "5242"
+	}
+	must(command("export-invitations", receiverPort).Run())
+	if command("export-invitations", receiverPort).Run() == nil {
+		t.Fatal("overwrote receiver configuration")
+	}
+	encoded, err := os.ReadFile(filepath.Join(dir, "family.json"))
+	must(err)
+	var issuer row
+	must(json.Unmarshal(encoded, &issuer))
+	if issuer["public_key"] != digest("issuer") || issuer["accounts"].(row)["first"] != "first@example.invalid" {
+		t.Fatal("receiver configuration lacks membership or public key")
+	}
 	cmd := command("serve")
 	out, err := cmd.StdoutPipe()
 	must(err)
