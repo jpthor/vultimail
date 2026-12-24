@@ -1,0 +1,142 @@
+namespace proton
+pub fn main() -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Random, std.sys.Stdio } {
+    provide { Vault, ProtonCurl } {
+        let raw = vault_call(r#"{"op":"config"}"#,65536)
+        let .Some(account) = account_config(raw) else { return 2 }
+        if std.sys.Env.var("VULTIMAIL_AUTH_ENROLL") == .Some("1") { return if enroll(mut account) { 0 } else { 5 } }
+        account.seed = owner_nonce() ?? { return 3 }
+        if !bind_session(mut account) { return 3 }
+        listen_account(mut account, std.sys.Env.var("VULTIMAIL_AUTH_DIR") ?? "") ?? 4
+    }
+}
+
+priv fn listen_account(mut a: Account, dir: str) -> u8 needs { std.os.Libc, std.sys.Random, Vault, ProtonCurl } fails { std.os.Errno } {
+    let .Some(uid) = std.os.current_euid() else { return 1 }
+    let shared = a.worker_uid != 0
+    let path = "$dir/socket"
+    if shared {
+        // Explicit metadata-only bot opt-in. Never take over an existing socket.
+        let base = "/var/lib/vultimail-protonlite"
+        let st = std.os.lstat(base)?
+        if uid.to_u64() == a.worker_uid || std.sys.stat_uid(st) != uid ||
+           std.sys.stat_mode(st) != 0o040711 { return 2 }
+        path = "$base/adapter.sock"
+    }
+    // The vault holds the exclusive per-account lock before we bind.
+    if std.os.exists(path)? {
+        if shared { return 2 }
+        let info = std.os.lstat(path)?
+        if std.sys.stat_uid(info) != uid || std.sys.stat_mode(info) & 0o170000 != 0o140000 { return 2 }
+        std.os.unlink(path)?
+    }
+    let listener = std.os.unix_listen_with_mode(path, 16, if shared { 0o666 } else { 0o600 })?
+    defer std.os.close(move listener)?
+    defer std.os.unlink_quiet(path)
+    while !a.failed {
+        let client = std.os.unix_accept(listener)?
+        defer std.os.close(move client)?
+        let _ = account_client(client, uid, mut a) ?? false
+    }
+    1
+}
+
+priv fn account_client(fd: std.os.Fd, uid: u32, mut state: Account) -> bool
+    needs { std.os.Libc, std.sys.Random, Vault, ProtonCurl } fails { std.os.Errno } {
+    let peer = std.os.unix_peer(fd)?.uid()
+    let worker = peer != uid
+    if worker && (peer == 0 || peer.to_u64() != state.worker_uid) { return false }
+    std.os.set_nonblocking(fd)?
+    let deadline = std.perf.now_ns() + 3000000000
+    let input = std.bytes.Bytes.with_capacity(4096)
+    loop {
+        let start = input.len()
+        if start > 8388608 || !owner_ready(fd, 1, deadline) { return false }
+        let cap = std.num.min(8388608 + 1 - start, 65536)
+        let n = try { input.read_from_fd_upto(fd, cap)? }
+            catch { err => if err.code == std.os.EAGAIN { continue } else { fail err } }
+        if n == 0 { return false }
+        let end = std.bytes.find_byte(input, start, input.len(), '\n')
+        if end == input.len() { continue }
+        if end + 1 != input.len() { return false }
+        let reply = account_frame(input.view_range(0, end), mut state, worker)
+        if reply == "" || reply.len() >= 8388608 { return false }
+        let send_deadline = std.perf.now_ns() + 3000000000
+        let tx = std.bytes.Bytes.new()
+        tx.push_str(reply)
+        tx.push_byte('\n')
+        loop (pos: u64 = 0) {
+            if pos == tx.len() { break }
+            if !owner_ready(fd, 4, send_deadline) { return false }
+            let sent = try { std.os.send(fd, tx.view_range(pos, tx.len()))? }
+                catch { err => if err.code == std.os.EAGAIN { continue(pos) } else { fail err } }
+            if sent == 0 { return false }
+            continue(pos + sent)
+        }
+        break true
+    }
+}
+
+fn account_frame(raw: [u8], mut a: Account, worker: bool) -> str needs { Vault, ProtonCurl, std.sys.Random } {
+    let doc = std.json.Doc.parse_bytes_with(raw, std.json.ParseOptions { surrogates: .Reject }) ?? std.json.Doc.new()
+    if doc.is_empty() { return "null" }
+    let env = doc.root()
+    if !env.is_array() || env.len() != 3 { return "null" }
+    let .Some(token) = env.at(0) else { return "" }
+    if !std.crypto.ct_eq(token.as_str() ?? "", a.token) { return "" }
+    let .Some(name) = env.at(1) else { return "null" }
+    let .Some(args) = env.at(2) else { return "null" }
+    let op = name.as_str() ?? ""
+    let policy = Access { mail: a.mail, calendar: !worker && !a.calendar.is_empty(), contacts: !worker && a.contact_access,
+        bound: !a.failed && !a.users.is_empty() && !a.addresses.is_empty() }
+    if !args.is_object() || !can_read(policy,op) { return "null" }
+    if op == "mail" && a.mail { return metadata(mut a, args) }
+    return dav_request(mut a, op, args)
+}
+
+fn metadata(mut a: Account, args: std.json.DocNode) -> str needs { Vault, ProtonCurl, std.sys.Random } {
+    if !owner_fields(args, ["folder","limit","unread","query","page","offset","full_text","after_id"]) ||
+       provider_string(args,"folder") != "INBOX" { return "null" }
+    let .Some(flag) = args.get("unread") else { return "null" }
+    let .Some(unread) = flag.as_bool() else { return "null" }
+    let limit = unsigned_arg(args,"limit",0)
+    if limit == 0 || limit > 50 { return "null" }
+    for key in ["page","offset"] {
+        if args.get(key).is_some() && unsigned_arg(args,key,1) != 0 { return "null" }
+    }
+    for key in ["query","after_id"] {
+        if args.get(key) is .Some(x) && !x.is_str() { return "null" }
+    }
+    if args.get("full_text") is .Some(x) && (x.as_bool() ?? true) { return "null" }
+    let query = filter_fold(provider_string(args,"query"))
+    if std.text.char_count(query) > 160 || provider_string(args,"after_id") != "" { return "null" }
+    let suffix = if unread { "&Unread=1" } else { "" }
+    let doc = obj(fetch(mut a,"/mail/v4/messages?LabelID=0&Page=0&PageSize=100&Sort=Time&Desc=1$suffix"))
+    if doc.is_empty() { return "null" }
+    let .Some(rows) = doc.root().get("Messages") else { return "null" }
+    if !rows.is_array() || rows.len() > 100 { return "null" }
+    let it = rows.elems()
+    let items: Vec<str> = []
+    while it.next(rows) is .Some(row) {
+        if !strings(row,"LabelIDs").contains("0") { continue }
+        let .Some(sender) = row.get("Sender") else { continue }
+        let from = provider_string(sender,"Address")
+        let folded = filter_fold(from)
+        let pieces = folded.split("@")
+        if !address_allowed(from) || pieces.len() != 2 { continue }
+        let denied = false
+        for entry in a.blocked {
+            let blocked = filter_fold(entry)
+            if blocked == folded || blocked == "@${pieces[1]}" { denied = true }
+        }
+        if denied { continue }
+        let subject = clean_text(provider_string(row,"Subject"),400)
+        if !query.is_empty() && !filter_fold("$from $subject").contains(query) { continue }
+        let seen = unsigned_arg(row,"Unread",2)
+        let stamp = unsigned_arg(row,"Time",std.u64.MAX)
+        if seen > 1 || stamp > 9223372036 || (unread && seen == 0) { continue }
+        let date = std.time.format_rfc3339(std.time.Timestamp { ns: stamp.to_i64() * 1000000000 }).replace("Z","+00:00")
+        items.push("{\"From\":${quoted(from)},\"Subject\":${quoted(subject)},\"Date\":${quoted(date)},\"unread\":${seen == 1}}")
+        if items.len() == limit { break }
+    }
+    "{\"recent_only\":true,\"page\":0,\"more_pages\":false,\"messages\":[${std.text.join(items,",")}]}"
+}

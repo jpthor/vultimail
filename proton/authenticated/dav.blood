@@ -1,0 +1,142 @@
+namespace proton
+
+fn binding(a: Account, calendar: bool) -> str {
+    if calendar { return fixture_digest("[\"calendar\",${quoted(a.expected)},${quoted(a.calendar)}]") }
+    fixture_digest("[\"account\",${quoted(a.expected)}]")
+}
+
+fn issue_handle(mut a: Account, kind: str, id: str) -> str {
+    if !valid_handle(id) || a.seed.is_empty() { return "" }
+    let token = fixture_digest("${a.seed}:$kind:$id")
+    if a.handles.len() >= 16384 && (a.handles.get(token) ?? "").is_empty() { return "" }
+    a.handles.insert(token.clone(), "$kind:$id")
+    token
+}
+
+fn dav_request(mut a: Account, op: str, args: std.json.DocNode) -> str needs { Vault, ProtonCurl, std.sys.Random } {
+    let account = binding(a,false)
+    if op == "check_contact_account" && a.contact_access && owner_fields(args,["address"]) {
+        if filter_fold(provider_string(args,"address")) != filter_fold(a.address) { return "{\"matches\":false}" }
+        return "{\"matches\":true,\"account_identity\":\"$account\"}"
+    }
+    if op == "contacts" && a.contact_access && owner_fields(args,["records","page"]) &&
+       provider_bool(args,"records") && unsigned_arg(args,"page",1) == 0 {
+        let raw = obj(fetch(mut a,"/contacts/v4/contacts?Page=0&PageSize=500"))
+        if raw.is_empty() { return "null" }
+        let .Some(rows) = raw.root().get("Contacts") else { return "null" }
+        if !rows.is_array() || rows.len() > 500 || unsigned_arg(raw.root(),"Total",501) != rows.len() { return "null" }
+        let out: Vec<str> = []
+        let it = rows.elems()
+        while it.next(rows) is .Some(row) {
+            let token = issue_handle(mut a,"contact",provider_string(row,"ID"))
+            if token.is_empty() { return "null" }
+            out.push("{\"contact_id\":\"$token\"}")
+        }
+        return "{\"items\":[${std.text.join(out,",")}],\"total\":${out.len()},\"more\":false}"
+    }
+    if op == "read_contact" && a.contact_access { return read_resource(mut a,args,false) }
+    if a.calendar.is_empty() { return "null" }
+    let pin = binding(a,true)
+    if op == "list_calendars" && owner_fields(args,["supports_pins"]) && provider_bool(args,"supports_pins") {
+        let raw = obj(fetch(mut a,"/calendar/v1"))
+        if raw.is_empty() { return "null" }
+        let .Some(rows) = raw.root().get("Calendars") else { return "null" }
+        if !rows.is_array() { return "null" }
+        let it = rows.elems()
+        while it.next(rows) is .Some(row) {
+            if provider_string(row,"ID") == a.calendar {
+                return "{\"calendars\":[\"default\"],\"selected_only\":true,\"connected\":true,\"account_identity\":\"$account\",\"identities\":{\"default\":\"$pin\"}}"
+            }
+        }
+    }
+    if op != "bound_calendar" || !owner_fields(args,["action","identity","fields"]) ||
+       !std.crypto.ct_eq(provider_string(args,"identity"),pin) { return "null" }
+    let .Some(fields) = args.get("fields") else { return "null" }
+    let action = provider_string(args,"action")
+    if action == "read_event" { return read_resource(mut a,fields,true) }
+    if action != "calendar" || !owner_fields(fields,["calendar","start","end","limit","offset"]) ||
+       provider_string(fields,"calendar") != "default" { return "null" }
+    let .Some(lo) = owner_epoch(provider_string(fields,"start")) else { return "null" }
+    let .Some(hi) = owner_epoch(provider_string(fields,"end")) else { return "null" }
+    let limit = unsigned_arg(fields,"limit",0)
+    let offset = unsigned_arg(fields,"offset",10001)
+    if lo < 0 || hi <= lo || hi - lo > 2678400 || limit < 1 || limit > 50 || offset > 10000 { return "null" }
+    calendar_page(mut a,lo,hi,offset,limit)
+}
+
+priv fn calendar_page(mut a: Account, lo: i64, hi: i64, offset: u64, limit: u64) -> str needs { Vault, ProtonCurl, std.sys.Random } {
+    let seen = Set.new<str>()
+    let out: Vec<str> = []
+    let cal = a.calendar.clone()
+    for t in 0u64..4 {
+        for page in 0u64..50 {
+            let route = "/calendar/v1/$cal/events?Start=$lo&End=$hi&Timezone=UTC&PageSize=100&Type=$t&Page=$page"
+            let raw = obj(fetch(mut a,route))
+            if raw.is_empty() { return "null" }
+            let .Some(rows) = raw.root().get("Events") else { return "null" }
+            if !rows.is_array() || rows.len() > 100 { return "null" }
+            let it = rows.elems()
+            while it.next(rows) is .Some(row) {
+                let id = provider_string(row,"ID")
+                if !valid_handle(id) { return "null" }
+                if row.get("CalendarID").is_some() && provider_string(row,"CalendarID") != cal { return "null" }
+                let start = unsigned_arg(row,"StartTime",std.u64.MAX)
+                let end = unsigned_arg(row,"EndTime",std.u64.MAX)
+                if start == std.u64.MAX || end == std.u64.MAX || end < start { return "null" }
+                if start >= hi.to_u64() || end <= lo.to_u64() || !seen.insert(id.clone()) { continue }
+                if seen.len() <= offset { continue }
+                if out.len() >= limit { return "{\"items\":[${std.text.join(out,",")}],\"more\":true}" }
+                let token = issue_handle(mut a,"event",id)
+                if token.is_empty() { return "null" }
+                out.push("{\"event_id\":\"$token\",\"start_epoch\":$start,\"end_epoch\":$end}")
+            }
+            if !provider_bool(raw.root(),"More") && unsigned_arg(raw.root(),"More",0) == 0 { break }
+            if rows.len() == 0 || page == 49 { return "null" }
+        }
+    }
+    "{\"items\":[${std.text.join(out,",")}],\"more\":false}"
+}
+
+fn read_resource(mut a: Account, args: std.json.DocNode, event: bool) -> str needs { Vault, ProtonCurl, std.sys.Random } {
+    if !owner_fields(args,["path"]) { return "null" }
+    let token = provider_string(args,"path")
+    let parts = (a.handles.get(token) ?? "").split(":")
+    let scope = if event { "event" } else { "contact" }
+    if parts.len() != 2 || parts[0] != scope || !valid_handle(parts[1]) { return "null" }
+    let id = parts[1]
+    let route = if event { "/calendar/v1/${a.calendar}/events/$id" } else { "/contacts/v4/contacts/$id" }
+    let raw = fetch(mut a,route)
+    let content = opened_resource(mut a,raw,id,event)
+    if content.is_empty() { return "null" }
+    "{\"path\":\"$token\",\"content\":${quoted(content)},\"etag\":\"${fixture_digest(content)}\"}"
+}
+
+priv fn opened_resource(mut a: Account, raw: str, id: str, event: bool) -> str needs { Vault, ProtonCurl, std.sys.Random } {
+    let doc = obj(raw)
+    if doc.is_empty() { return "" }
+    let key = if event { "Event" } else { "Contact" }
+    let .Some(record) = doc.root().get(key) else { return "" }
+    if provider_string(record,"ID") != id { return "" }
+    if event && record.get("CalendarID").is_some() && provider_string(record,"CalendarID") != a.calendar { return "" }
+    let fields: Vec<str> = if event { ["SharedEvents","AttendeesEvents"] } else { ["Cards"] }
+    let opened: Vec<str> = []
+    for field in fields {
+        let .Some(rows) = record.get(field) else {
+            if field == "AttendeesEvents" { continue }
+            return ""
+        }
+        if !rows.is_array() || rows.len() > 32 { return "" }
+        let it = rows.elems()
+        while it.next(rows) is .Some(row) {
+            let kind = unsigned_arg(row,"Type",4)
+            let data = provider_string(row,"Data")
+            if kind > 3 || data.is_empty() { return "" }
+            if kind == 1 || kind == 3 {
+                data = open_record(mut a,data,event,provider_string(record,"SharedKeyPacket"))
+                if data.is_empty() { return "" }
+            }
+            opened.push(move data)
+        }
+    }
+    merge_records(opened,event,"proton-${fixture_digest(id)}",provider_string(record,"Name"))
+}

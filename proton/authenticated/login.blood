@@ -1,0 +1,210 @@
+namespace proton
+
+// Owner enrollment is not an MCP operation. The inherited pipe is consumed
+// once. The credential fields never become diagnostic text or session fields.
+@derive(Copy, Eq, Hash)
+struct EnrollmentChecks {
+    server: bool = false,
+    second: bool = false,
+    identity: bool = false,
+    key: bool = false,
+}
+
+fn enrollment_complete(c: EnrollmentChecks) -> bool {
+    c.server && c.second && c.identity && c.key
+}
+
+priv fn login_fields(raw: str) -> bool {
+    if !raw.ends_with("\n") || raw[0..raw.len()-1].contains("\n") || raw.contains("\r") { return false }
+    let doc = obj(raw)
+    if doc.is_empty() || !owner_fields(doc.root(), ["username", "password", "totp", "mailbox_password"]) { return false }
+    let fields = doc.root()
+    for key in ["username", "password", "totp", "mailbox_password"] {
+        if fields.get(key) is .Some(v) && !v.is_str() { return false }
+    }
+    let user = provider_string(fields, "username")
+    let password = provider_string(fields, "password")
+    let code = provider_string(fields, "totp")
+    if user.is_empty() || user.len() > 255 || clean_text(user, 255) != user || password.is_empty() { return false }
+    if !code.is_empty() {
+        if code.len() != 6 { return false }
+        for c in std.bytes.of_str(code) { if !std.text.is_ascii_digit(c) { return false } }
+    }
+    true
+}
+
+priv fn login_primary(user: std.json.DocNode) -> str {
+    let .Some(keys) = user.get("Keys") else { return "" }
+    if !keys.is_array() || keys.len() == 0 { return "" }
+    let result = ""
+    let primary = false
+    let it = keys.elems()
+    while it.next(keys) is .Some(key) {
+        if !key.is_object() { return "" }
+        if result.is_empty() { result = key.encode() }
+        if unsigned_arg(key, "Primary", 0) == 1 || provider_bool(key, "Primary") {
+            if primary { return "" }
+            primary = true
+            result = key.encode()
+        }
+    }
+    result
+}
+
+priv fn login_unlock(mut a: Account, password: str) -> bool needs { Vault, ProtonCurl } {
+    if password.is_empty() { return false }
+    let user = obj(a.users)
+    if user.is_empty() { return false }
+    let primary = obj(login_primary(user.root()))
+    if primary.is_empty() { return false }
+    let id = provider_string(primary.root(), "ID")
+    let private = provider_string(primary.root(), "PrivateKey")
+    if !valid_handle(id) || private.is_empty() { return false }
+    let res = proton_get(a.uid, a.access, "/core/v4/keys/salts")
+    if !successful(res) { return false }
+    let doc = obj(res.body)
+    let .Some(salts) = doc.root().get("KeySalts") else { return false }
+    if !salts.is_array() { return false }
+    let salt = ""
+    let it = salts.elems()
+    while it.next(salts) is .Some(item) {
+        if provider_string(item, "ID") == id {
+            if !salt.is_empty() { return false }
+            salt = provider_string(item, "KeySalt")
+            if salt.is_empty() { return false }
+        }
+    }
+    if salt.is_empty() { return false }
+    let pass = vault_call("{\"op\":\"derive\",\"Password\":${quoted(password)},\"Salt\":${quoted(salt)}}", 64)
+    if pass.len() != 31 { return false }
+    if vault_call("{\"op\":\"unlock\",\"PrivateKey\":${quoted(private)},\"Passphrase\":${quoted(pass)}}", 16) != "ok" {
+        return false
+    }
+    a.pass = move pass
+    true
+}
+
+priv fn login_factor(a: Account, auth: std.json.DocNode, totp: str) -> bool needs { ProtonCurl } {
+    let .Some(factor) = auth.get("2FA") else { return true }
+    if !factor.is_object() { return false }
+    let enabled = unsigned_arg(factor, "Enabled", 4)
+    if enabled == 0 { return true }
+    if (enabled != 1 && enabled != 3) || totp.len() != 6 { return false }
+    successful(proton_login("totp", a.uid, a.access, "{\"TwoFactorCode\":${quoted(totp)}}"))
+}
+
+priv fn login_finish(mut a: Account, auth: std.json.DocNode, fields: std.json.DocNode,
+                     checks: EnrollmentChecks) -> bool needs { Vault, ProtonCurl } {
+    let passed = checks
+    if !passed.server || a.refresh.is_empty() { return false }
+    passed.second = login_factor(a, auth, provider_string(fields, "totp"))
+    if !passed.second { return false }
+    passed.identity = verify_account(mut a)
+    if !passed.identity { return false }
+    let mode = if auth.get("PasswordMode").is_some() { unsigned_arg(auth, "PasswordMode", 0) } else { 1 }
+    let field = match mode { 1 => "password", 2 => "mailbox_password", _ => return false }
+    passed.key = login_unlock(mut a, provider_string(fields, field))
+    enrollment_complete(passed) && session_save(a, "enroll")
+}
+
+fn enroll(mut a: Account) -> bool needs { Vault, ProtonCurl, std.sys.Stdio } {
+    if ProtonCurl.private_pipe() != 1 || !a.uid.is_empty() { return false }
+    let input = std.sys.Stdio.read_all_bytes(16384) ?? { return false }
+    let raw = input.to_str() ?? { return false }
+    if !login_fields(raw) { return false }
+    let doc = obj(raw)
+    let fields = doc.root()
+    let user = provider_string(fields, "username")
+    let password = provider_string(fields, "password")
+    let info = proton_login("info", "", "", "{\"Username\":${quoted(user)}}")
+    if !successful(info) { return false }
+    let source = obj(info.body)
+    let challenge = source.root()
+    let version = unsigned_arg(challenge,"Version",0)
+    let handle = provider_string(challenge, "SRPSession")
+    let salt = provider_string(challenge, "Salt")
+    let modulus = provider_string(challenge, "Modulus")
+    let ephemeral = provider_string(challenge, "ServerEphemeral")
+    if (version != 3 && version != 4) || handle.is_empty() || modulus.is_empty() ||
+            salt.is_empty() || ephemeral.is_empty() { return false }
+    let req = "{\"op\":\"proof\",\"Version\":$version,\"Username\":${quoted(user)},\"Password\":${quoted(password)},\"Salt\":${quoted(salt)},\"Modulus\":${quoted(modulus)},\"ServerEphemeral\":${quoted(ephemeral)}}"
+    let proof = obj(vault_call(req, 8192))
+    if proof.is_empty() { return false }
+    let client = provider_string(proof.root(), "ClientEphemeral")
+    let answer = provider_string(proof.root(), "ClientProof")
+    let expected = provider_string(proof.root(), "Expected")
+    if client.is_empty() || answer.is_empty() || expected.is_empty() { return false }
+    let body = "{\"Username\":${quoted(user)},\"ClientEphemeral\":${quoted(client)},\"ClientProof\":${quoted(answer)},\"SRPSession\":${quoted(handle)}}"
+    let res = proton_login("login", "", "", body)
+    if !successful(res) { return false }
+    let reply = obj(res.body)
+    let auth = reply.root()
+    let server = provider_string(auth, "ServerProof")
+    let checks = EnrollmentChecks {}
+    checks.server = vault_call("{\"op\":\"confirm\",\"Expected\":${quoted(expected)},\"Proof\":${quoted(server)}}", 16) == "ok"
+    if !checks.server { return false }
+    a.uid = provider_string(auth,"UID")
+    a.access = provider_string(auth,"AccessToken")
+    a.refresh = provider_string(auth,"RefreshToken")
+    a.username = move user
+    if login_finish(mut a, auth, fields, checks) { return true }
+    revoke_partial(a.uid, a.access)
+    a.failed = true
+    a.uid = ""
+    a.access = ""
+    a.refresh = ""
+    a.pass = ""
+    false
+}
+
+// This model covers the persistence gate, with external checks modeled as
+// independently valid or invalid. It makes no claim about cryptographic proofs.
+struct EnrollModel { bypass_identity: bool = false }
+@derive(Copy)
+enum EnrollChange { Server, Factor, Identity, Key }
+impl verify.Model<EnrollmentChecks, EnrollChange> for EnrollModel {
+    fn init(_m: Self, mut out: Vec<EnrollmentChecks>) { out.push(EnrollmentChecks {}) }
+    fn actions(_m: Self, _s: EnrollmentChecks, mut out: Vec<EnrollChange>) {
+        out.push(.Server)
+        out.push(.Factor)
+        out.push(.Identity)
+        out.push(.Key)
+    }
+    fn step(_m: Self, s: EnrollmentChecks, change: EnrollChange) -> Option<EnrollmentChecks> {
+        let n = s
+        match change {
+            .Server => { n.server = !s.server }
+            .Factor => { n.second = !s.second }
+            .Identity => { n.identity = !s.identity }
+            .Key => { n.key = !s.key }
+        }
+        .Some(n)
+    }
+    fn check(m: Self, s: EnrollmentChecks, mut bad: Vec<verify.FailureId>) {
+        let n = s
+        if m.bypass_identity { n.identity = true }
+        if enrollment_complete(n) != (s.server && s.second && s.identity && s.key) {
+            bad.push(verify.FailureId.invariant("enrollment", .Custom("wrong persistence decision")))
+        }
+    }
+}
+
+test "enrollment cannot persist an unbound or partially open session" {
+    let spec = verify.spec<EnrollModel, EnrollmentChecks, EnrollChange>(EnrollModel {})
+    let graph = spec.explore(verify.ExploreOptions {})
+    assert graph.is_exhausted()
+    assert graph.states_len() == 16 && graph.generated_edges() == 64
+    let mutant = verify.spec<EnrollModel, EnrollmentChecks, EnrollChange>(EnrollModel { bypass_identity: true })
+    assert mutant.try_explore(verify.ExploreOptions {}).verdict is .Violated { .. }
+}
+
+test "private enrollment reads exactly one complete typed record" {
+    let raw = r#"{"username":"fixture","password":"synthetic","totp":"123456"}"#
+    let line = "$raw\n"
+    assert login_fields(line)
+    assert !login_fields(raw)
+    assert !login_fields("$raw\n$raw\n")
+    assert !login_fields(line.replace("123456", "abc123"))
+    assert !login_fields(line.replace("\"totp\":", "\"username\":\"x\",\"totp\":"))
+    assert !login_fields(line.replace("\"123456\"", "123456"))
+}

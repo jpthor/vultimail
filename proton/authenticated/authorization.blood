@@ -1,0 +1,71 @@
+namespace proton
+
+@derive(Copy, Eq, Hash)
+struct Access {
+    mail: bool = false,
+    calendar: bool = false,
+    contacts: bool = false,
+    bound: bool = false,
+}
+
+// The owner never delegates a raw URL, method, or generic SDK operation.
+fn can_read(policy: Access, op: str) -> bool {
+    if !policy.bound { return false }
+    match op {
+        "mail" => policy.mail,
+        "list_calendars" | "bound_calendar" => policy.calendar,
+        "check_contact_account" | "contacts" | "read_contact" => policy.contacts,
+        _ => false,
+    }
+}
+
+struct AccessModel {}
+@derive(Copy)
+enum Permission { Inbox, Calendar, Contacts, Binding }
+impl verify.Model<Access, Permission> for AccessModel {
+    fn init(_m: Self, mut out: Vec<Access>) { out.push(Access {}) }
+    fn actions(_m: Self, _s: Access, mut out: Vec<Permission>) {
+        out.push(.Inbox)
+        out.push(.Calendar)
+        out.push(.Contacts)
+        out.push(.Binding)
+    }
+    fn step(_m: Self, s: Access, p: Permission) -> Option<Access> {
+        let next = s
+        match p {
+            .Inbox => { next.mail = !s.mail }
+            .Calendar => { next.calendar = !s.calendar }
+            .Contacts => { next.contacts = !s.contacts }
+            .Binding => { next.bound = !s.bound }
+        }
+        .Some(next)
+    }
+    fn check(_m: Self, s: Access, mut broken: Vec<verify.FailureId>) {
+        if can_read(s,"mail") != (s.mail && s.bound) ||
+           can_read(s,"read_contact") != (s.contacts && s.bound) ||
+           can_read(s,"bound_calendar") != (s.calendar && s.bound) {
+            broken.push(verify.FailureId.invariant("access", .Custom("different service or inactive session")))
+        }
+        for op in ["send_email","delete_email","read_event","save_contact","transport.allowed","api.response","login","refresh"] {
+            if can_read(s,op) {
+                broken.push(verify.FailureId.invariant("access", .Custom("unscoped route")))
+            }
+        }
+    }
+}
+
+test "account access requires a live binding and the matching approval" {
+    let spec = verify.spec<AccessModel,Access,Permission>(AccessModel {})
+    let graph = spec.explore(verify.ExploreOptions {})
+    assert graph.is_exhausted() && graph.states_len() == 16 && graph.generated_edges() == 64
+}
+
+test "resource handles cannot cross resource types or server restarts" {
+    let a = Account { token: "", expected: "id", calendar: "cal", address: "", contact_access: true, mail: false, blocked: [], seed: "one" }
+    let contact = issue_handle(mut a,"contact","id")
+    assert !contact.is_empty() && issue_handle(mut a,"contact","id") == contact
+    assert issue_handle(mut a,"event","id") != contact
+    assert issue_handle(mut a,"event","../id").is_empty()
+    a.seed = "two"
+    assert issue_handle(mut a,"contact","id") != contact
+}

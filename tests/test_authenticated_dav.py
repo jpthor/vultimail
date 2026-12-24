@@ -1,0 +1,251 @@
+"""Loopback-only authenticated owner + DAV integration with mock transport."""
+
+import base64
+import http.client
+import json
+import os
+import secrets
+import selectors
+import subprocess
+import tempfile
+import time
+import unittest
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+from auth_fixture import ADDRESS, TOKEN, digest, prepare
+
+DAV = os.environ.get("VULTIDAV_BLOOD_BIN")
+MOCK = os.environ.get("VULTIMAIL_AUTH_MOCK_BIN")
+CONTACT = "/vulti/contacts/" + digest("c1") + ".vcf"
+EVENT = "/vulti/default/" + digest("e1") + ".ics"
+ACCOUNT = digest('["account","fixture-owner"]')
+CALENDAR = digest('["calendar","fixture-owner","fixture-calendar"]')
+
+
+@unittest.skipUnless(MOCK and DAV, "build mock-linked native owner and Blood DAV")
+class AuthenticatedDAV(unittest.TestCase):
+    def setUp(self):
+        self.assertEqual(Path(MOCK).resolve().name, "vultimail-auth-mock")
+        temp = tempfile.TemporaryDirectory(dir="/tmp")
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.env = prepare(self.root)
+        self.socket = self.root / "socket"
+        self.auth = (
+            "Basic "
+            + base64.b64encode(("vulti:" + secrets.token_urlsafe(32)).encode()).decode()
+        )
+
+    def start_owner(self):
+        owner = subprocess.Popen([MOCK], env=self.env, stdin=subprocess.DEVNULL)
+        self.addCleanup(owner.wait, timeout=5)
+        self.addCleanup(owner.terminate)
+        deadline = time.monotonic() + 8
+        while not self.socket.is_socket():
+            self.assertIsNone(owner.poll())
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.01)
+        return owner
+
+    def start_dav(self, account=ACCOUNT, calendar=CALENDAR):
+        config = {
+            "socket": str(self.socket),
+            "uid": os.getuid(),
+            "token": TOKEN,
+            "account_identity": account,
+            "calendar_identity": calendar,
+            "address": ADDRESS,
+            "start": "20261224T000000Z",
+            "end": "20261225T000000Z",
+            "devices": [{"authorization_sha256": digest(self.auth), "scope": "all"}],
+        }
+        config_file = self.root / "config.json"
+        config_file.write_text(json.dumps(config))
+        config_file.chmod(0o600)
+        server = subprocess.Popen(
+            [DAV],
+            env={"VULTIDAV_CONFIG_DIR": str(self.root)},
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+        )
+        self.addCleanup(server.stdout.close)
+        self.addCleanup(server.wait, timeout=5)
+        self.addCleanup(server.terminate)
+        with selectors.DefaultSelector() as selector:
+            selector.register(server.stdout, selectors.EVENT_READ)
+            self.assertTrue(selector.select(timeout=5))
+            self.port = int(server.stdout.readline())
+
+    def request(self, path, method="GET", body=b""):
+        http_conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=8)
+        try:
+            http_conn.request(
+                method,
+                path,
+                body=body,
+                headers={"Authorization": self.auth, "Depth": "1"},
+            )
+            response = http_conn.getresponse()
+            return response.status, response.headers, response.read()
+        finally:
+            http_conn.close()
+
+    def encrypted_records(self):
+        subprocess.run(
+            [
+                "go",
+                "test",
+                "-mod=readonly",
+                "-tags",
+                "vmfixture",
+                "-run",
+                "^TestRecordFixture$",
+                "-count=1",
+                ".",
+            ],
+            cwd=Path(__file__).resolve().parents[1] / "proton" / "crypto",
+            env={**os.environ, "VM_RECORD_FIXTURE": str(self.root)},
+            check=True,
+            timeout=120,
+        )
+
+    def test_encrypted_records(self):
+        self.encrypted_records()
+        self.start_owner()
+        self.start_dav()
+        for path, marker in [
+            (CONTACT, b"EMAIL:demo@example.invalid"),
+            (EVENT, b"SUMMARY:Fixture meeting"),
+        ]:
+            status, _, data = self.request(path)
+            self.assertEqual(status, 200)
+            self.assertIn(marker, data)
+            self.assertNotIn(b"PRIVATE KEY", data)
+
+    def test_invalid_calendar_key_signature(self):
+        self.encrypted_records()
+        path = self.root / "bootstrap.json"
+        obj = json.loads(path.read_bytes())
+        obj["Passphrase"]["MemberPassphrases"][0]["Signature"] = "invalid"
+        path.write_text(json.dumps(obj))
+        self.start_owner()
+        self.start_dav()
+        self.assertEqual(self.request(EVENT)[0], 503)
+        self.assertEqual(self.request(CONTACT)[0], 200)
+
+    def test_account_and_calendar(self):
+        self.env = prepare(self.root, expired=True)
+        self.start_owner()
+        self.start_dav()
+        for path, uid in [(CONTACT, b"UID:c1"), (EVENT, b"UID:e1")]:
+            folder = path.rsplit("/", 1)[0] + "/"
+            code, _, xml = self.request(folder, "PROPFIND")
+            self.assertEqual(code, 207)
+            self.assertIn(
+                path,
+                [
+                    e.text
+                    for e in ET.fromstring(xml).findall("{DAV:}response/{DAV:}href")
+                ],
+            )
+            code, headers, data = self.request(path)
+            self.assertEqual(code, 200)
+            self.assertIn(uid, data)
+            self.assertEqual(headers["ETag"], '"' + digest(data.decode()) + '"')
+            self.assertEqual(self.request(path, "DELETE")[0], 403)
+
+    def test_fail_closed_on_wrong_identity(self):
+        self.start_owner()
+        self.start_dav(account=digest("other"))
+        for path in (CONTACT, EVENT):
+            code, _, body = self.request(path)
+            self.assertEqual((code, body), (503, b""))
+
+    def test_rejects_wrong_calendar(self):
+        self.start_owner()
+        self.start_dav(calendar=digest("other"))
+        self.assertEqual(self.request(EVENT)[0], 503)
+        self.assertEqual(self.request(CONTACT)[0], 200)
+
+    def test_refresh_failure_cannot_serve_stale_records(self):
+        owner = self.start_owner()
+        self.start_dav()
+        self.assertEqual(self.request(CONTACT)[0], 200)
+        (self.root / "contact.json.status").write_text("401")
+        (self.root / "refresh.json.status").write_text("403")
+        self.assertEqual(self.request(CONTACT)[::2], (503, b""))
+        self.assertNotEqual(owner.wait(timeout=5), 0)
+        self.assertEqual(self.request(CONTACT)[::2], (503, b""))
+
+    def sync(self, token=""):
+        xml = (
+            '<sync-collection xmlns="DAV:">'
+            f"<sync-token>{token}</sync-token><sync-level>1</sync-level>"
+            "<prop><getetag/></prop></sync-collection>"
+        )
+        code, _, body = self.request("/vulti/contacts/", "REPORT", xml.encode())
+        self.assertEqual(code, 207)
+        doc = ET.fromstring(body)
+        self.assertEqual(doc.findtext("{DAV:}response/{DAV:}href"), CONTACT)
+        return doc.findtext("{DAV:}sync-token"), doc.findtext(
+            "{DAV:}response/{DAV:}status"
+        )
+
+    def test_decrypted_parts_keep_one_identity(self):
+        self.start_owner()
+        self.start_dav()
+        for fixture, key, group, path, part, expected in [
+            (
+                "contact",
+                "Contact",
+                "Cards",
+                CONTACT,
+                "BEGIN:VCARD\r\nUID:c1\r\nTEL:+001 020\r\nEND:VCARD\r\n",
+                b"TEL:+001 020",
+            ),
+            (
+                "event",
+                "Event",
+                "SharedEvents",
+                EVENT,
+                "BEGIN:VEVENT\r\nUID:e1\r\nLOCATION:Office\r\nEND:VEVENT\r\n",
+                b"LOCATION:Office",
+            ),
+        ]:
+            file = self.root / (fixture + ".json")
+            payload = json.loads(file.read_text())
+            row = {"Type": 0, "Data": part}
+            payload[key][group].append(row)
+            file.write_text(json.dumps(payload))
+            code, _, data = self.request(path)
+            self.assertEqual(code, 200)
+            self.assertIn(expected, data)
+            self.assertEqual(data.count(b"UID:"), 1)
+            row["Data"] = part.replace("UID:", "UID:other")
+            file.write_text(json.dumps(payload))
+            self.assertEqual(self.request(path)[::2], (503, b""))
+
+    def test_contact_changes_and_tombstones(self):
+        self.start_owner()
+        self.start_dav()
+        initial, _ = self.sync()
+        code, before, _ = self.request(CONTACT)
+        self.assertEqual(code, 200)
+        item = self.root / "contact.json"
+        payload = json.loads(item.read_text())
+        card = payload["Contact"]["Cards"][0]
+        card["Data"] = card["Data"].replace("Zoë & Mei", "Updated")
+        item.write_text(json.dumps(payload))
+        code, after, body = self.request(CONTACT)
+        self.assertEqual(code, 200)
+        self.assertNotEqual(before["ETag"], after["ETag"])
+        self.assertIn(b"FN:Updated", body)
+        updated, _ = self.sync(initial)
+        self.assertNotEqual(updated, initial)
+        (self.root / "contacts.json").write_text(
+            '{"Code":1000,"Contacts":[],"Total":0}'
+        )
+        self.assertEqual(self.request(CONTACT)[0], 404)
+        _, deleted = self.sync(updated)
+        self.assertIn("404", deleted)

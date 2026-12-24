@@ -8,6 +8,12 @@ Connect a local agent to Proton Mail, Calendar, Contacts and Drive through one o
 
 See [reviewed workflows](WORKFLOWS.md) for rule backfills, mail threads, scheduled sending, calendar sharing and reversible contact cleanup.
 
+## Linux MCP worker
+
+Full Linux installations use the [Blood MCP worker](blood/README.md) by default. Download the release for your CPU architecture or build it from source with `blood/build-linux.sh` before installing. ProtonLite and SimpleLogin keep their existing owner services. Add `--python-worker` to a full install to select the Python worker instead.
+
+The [native Proton owner](proton/AUTHENTICATED.md) and [Blood DAV gateway](dav-blood/README.md) support a staged read-only path for inbox metadata, contacts and calendar events. Tests use synthetic accounts. See the [Linux speed, memory and size measurements](benchmarks/LINUX.md). The installer keeps the Python owner and DAV services until the native path covers production operations.
+
 ## Phone sync
 
 For independent phone sync on a VPS, deploy [VultiDAV](VULTIDAV.md). One pinned Linux executable serves multiple Proton accounts with separate device grants and a shared concurrency limit. Use `vultimail` as the VPS service username and on every phone, with a unique password per pairing. The agent keeps using VultiMail. Configure a separate HTTPS host for [browser pairing](VULTIDAV.md#private-owner-setup) and optionally [invite family members by email](DAV-INVITES.md).

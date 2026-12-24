@@ -1,0 +1,96 @@
+/* Separate fake C symbol for --mock builds. No curl or network code here. */
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <stdlib.h>
+#include <sys/stat.h>
+#include "response.h"
+
+#define EQ(p, n, literal) ((n) == sizeof(literal)-1 && !memcmp(p, literal, n))
+static int contains(const uint8_t *p, size_t n, const char *value) {
+    size_t m = strlen(value);
+    if (m > n) return 0;
+    for (size_t i = 0; i <= n - m; ++i)
+        if (!memcmp(p+i, value, m)) return 1;
+    return 0;
+}
+
+extern uint64_t vm_fixture_enroll(int step, const uint8_t *body, size_t length, uint8_t *out, size_t capacity);
+
+uint64_t vm_proton_https(const uint8_t *uid, size_t uid_len,
+                         const uint8_t *token, size_t token_len,
+                         const uint8_t *route, size_t len, const uint8_t *body, size_t body_len,
+                         uint8_t *out, size_t capacity, uint64_t *meta, size_t slots) {
+    vm_proton_finish(NULL, 0);
+    if (slots != 2) return 0;
+    const char *file = NULL;
+    const char *dir = getenv("VULTIMAIL_MOCK_DIR");
+    if (!dir || !*dir || !capacity) return 0;
+    if (EQ(route, len, "/auth/v4/info") || EQ(route, len, "/auth/v4")) {
+        if (uid_len || token_len || !body_len) return 0;
+        file = EQ(route,len,"/auth/v4/info") ? "info" : "login";
+    } else if (!EQ(uid,uid_len,"fixture-uid")) return 0;
+    else if (EQ(route, len, "/auth/v4/refresh")) {
+        if (token_len || !contains(body, body_len, "\"RefreshToken\":\"fixture-refresh\"")) return 0;
+        file = "refresh";
+    } else {
+        if (!!body_len != !!EQ(route,len,"/auth/v4/2fa")) return 0;
+        if (EQ(token, token_len, "expired-token")) {
+            static const char denied[] = "{\"Code\":0}";
+            if (capacity < sizeof(denied)-1) return 0;
+            meta[0] = 401;
+            memcpy(out, denied, sizeof(denied)-1);
+            return sizeof(denied)-1;
+        }
+        if (!EQ(token,token_len,"fixture-access") && !EQ(token,token_len,"fixture-rotated")) return 0;
+        if (EQ(route,len,"/auth/v4/2fa")) file = "totp";
+        else if (EQ(route,len,"/core/v4/users")) file = "users";
+        else if (contains(route,len,"/mail/v4/messages/")) file = "message";
+        else if (EQ(route,len,"/core/v4/addresses")) file = "addresses";
+        else if (EQ(route,len,"/core/v4/keys/salts")) file = "salts";
+        else if (EQ(route,len,"/calendar/v1")) file = "calendars";
+        else if (contains(route,len,"/mail/v4/messages?")) file = "messages";
+        else if (contains(route,len,"/contacts/v4/contacts?")) file = "contacts";
+        else if (contains(route,len,"/contacts/v4/contacts/")) file = "contact";
+        else if (contains(route,len,"/bootstrap")) file = "bootstrap";
+        else if (contains(route,len,"/events?")) file = "events";
+        else if (contains(route,len,"/events/")) file = "event";
+    }
+    if (!file) return 0;
+    const char *enroll = getenv("VM_ENROLL_FIXTURE");
+    if (enroll && !strcmp(enroll, "1")) {
+        const char *steps[] = {"info", "login", "totp", "users", "addresses", "salts"};
+        for (size_t i = 0; i < sizeof(steps)/sizeof(steps[0]); i++) {
+            if (strcmp(file,steps[i])) continue;
+            uint64_t count = vm_fixture_enroll((int)i+1,body,body_len,out,capacity);
+            if (count) meta[0]=200;
+            return count;
+        }
+        return 0;
+    }
+    char path[4096];
+    int n = snprintf(path,sizeof(path),"%s/%s.json",dir,file);
+    if (n < 0 || (size_t)n + sizeof(".status") > sizeof(path)) return 0;
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    struct sink sink = {out,0,capacity};
+    char buf[8192];
+    size_t nread;
+    int ok = 1;
+    while ((nread = fread(buf,1,sizeof(buf),f)) != 0) {
+        if (receive(buf,1,nread,&sink)!=nread) { ok = 0; break; }
+    }
+    if (ferror(f)) ok = 0;
+    fclose(f);
+    if (!ok) { vm_proton_finish(NULL,0); return 0; }
+    unsigned status = 200;
+    memcpy(path+n,".status",sizeof(".status"));
+    f = fopen(path,"r");
+    if (f) {
+        ok = fscanf(f,"%u",&status) == 1;
+        fclose(f);
+        if (!ok) { vm_proton_finish(NULL,0); return 0; }
+    }
+    meta[0] = status;
+    return sink.used;
+}

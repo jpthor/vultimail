@@ -1,0 +1,95 @@
+name: Blood MCP worker
+on:
+  pull_request:
+    paths:
+      - 'blood/**'
+      - 'proton/**'
+      - 'benchmarks/**'
+      - 'tests/test_workflows_native.py'
+      - 'dav-blood/**'
+      - 'tests/test_native*.py'
+      - 'requirements-dav.txt'
+      - 'requirements-protonlite.txt'
+      - 'vendor/protonlite-*.whl'
+      - 'tests/*blood*'
+      - 'tests/verify_worker.sh'
+      - 'tests/check_stack.sh'
+      - 'tests/check_auth.sh'
+      - 'tests/auth_fixture.py'
+      - 'tests/test_authenticated*.py'
+      - 'tests/build_native.sh'
+      - 'providers.py'
+      - 'native.py'
+      - 'simplelogin.py'
+      - 'deploy/vultimail*'
+      - 'install.sh'
+      - 'vultimail.py'
+      - 'lite.py'
+      - 'suite.py'
+      - 'requirements.txt'
+      - '.github/workflows/blood.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  offline:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+            sha: f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            sha: 2a40114ff137097ea3910351f8859762712af567d5d4387ccf92ed15071da468
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: proton/crypto/go.mod
+          cache-dependency-path: proton/crypto/go.sum
+      - name: Install pinned Blood and reference dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libcurl4-openssl-dev
+          mkdir "$RUNNER_TEMP/blood"
+          curl -fsSL https://github.com/anomalyco/blood/releases/download/v0.0.22/blood-0.0.22-linux-${{ matrix.arch }}.tar.gz -o "$RUNNER_TEMP/blood.tar.gz"
+          echo "${{ matrix.sha }}  $RUNNER_TEMP/blood.tar.gz" | sha256sum --check
+          tar -xzf "$RUNNER_TEMP/blood.tar.gz" -C "$RUNNER_TEMP/blood"
+          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+          python3 -m venv .venv
+          .venv/bin/python -m pip install --require-hashes -r requirements.txt
+      - name: Check tool catalog against FastMCP
+        run: .venv/bin/python blood/generate_catalog.py --check
+      - name: Build and test the release worker
+        run: |
+          blood/build-linux.sh
+          blood/verify-linux.sh
+          echo "VULTIMAIL_BLOOD_BIN=$PWD/dist/vultimail-blood-linux-${{ matrix.arch }}" >> "$GITHUB_ENV"
+      - name: Compare with Python and test the standalone supervisor
+        run: .venv/bin/python -m unittest discover -s tests -p test_blood_worker.py -v
+      - name: Test socket activation with synthetic adapters and isolated credentials
+        run: sudo bash tests/blood_systemd.sh "$VULTIMAIL_BLOOD_BIN"
+      - name: Verify worker discovery with Blood
+        run: tests/verify_worker.sh
+      - name: Verify and compare the staged ProtonLite wheel
+        run: |
+          python3 -m venv "$RUNNER_TEMP/owner"
+          export PYTHON="$RUNNER_TEMP/owner/bin/python"
+          "$PYTHON" -m pip install --require-hashes -r requirements.txt -r requirements-protonlite.txt
+          proton/check.sh
+          echo "VULTIMAIL_OWNER_BIN=$PWD/proton/build/vultimail-owner" >> "$GITHUB_ENV"
+      - name: Compare the synthetic DAV server with Radicale
+        run: |
+          .venv/bin/python -m pip install --require-hashes -r requirements-dav.txt
+          (cd dav-blood && blood pkg fetch && blood check && blood test && blood test --seeds 2000 && blood test --release && blood test --asan && blood build --release -o davpilot)
+          tests/check_stack.sh
+      - name: Check authenticated owner, MCP and DAV with isolated fixtures
+        run: tests/check_auth.sh
+      - name: Compare native and Python fixture performance
+        run: .venv/bin/python benchmarks/compare.py --owner-python "$RUNNER_TEMP/owner/bin/python"

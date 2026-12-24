@@ -1,0 +1,168 @@
+namespace proton
+
+// Private service. Only the owner can supply both the capability and a session.
+// Keep authority, HTTP verbs and token header names out of the request surface.
+extern service ProtonCurl {
+    fn private_pipe() -> i32 = "vm_auth_input_pipe";
+    fn finish(mut data: [u8]) -> u64 = "vm_proton_finish";
+    fn perform(uid: [u8], access: [u8], route: [u8], body: [u8], mut data: [u8], mut meta: [u64]) -> u64 = "vm_proton_https";
+}
+
+struct HttpReply {
+    status: u64 = 0,
+    body: str = "",
+    retry_after: u64 = std.u64.MAX,
+}
+
+priv fn http_token(raw: str) -> bool {
+    if raw.is_empty() || raw.len() > 8192 { return false }
+    for c in std.bytes.of_str(raw) {
+        if !std.text.is_ascii_alnum(c) && c != '-' && c != '_' && c != '.' && c != '~'
+            && c != '+' && c != '/' && c != '=' { return false }
+    }
+    true
+}
+
+priv fn http_decimal(raw: str, max: u64) -> bool {
+    if raw.is_empty() || raw.len() > 12 { return false }
+    let n = 0u64
+    for c in std.bytes.of_str(raw) {
+        if !std.text.is_ascii_digit(c) { return false }
+        n = n * 10 + (c - '0').to_u64()
+    }
+    n <= max
+}
+
+priv fn http_query(kind: str, query: str) -> bool {
+    let keys = Set.new<str>()
+    for part in query.split("&") {
+        let pair = part.split("=")
+        if pair.len() < 2 || !keys.insert(pair[0].clone()) { return false }
+        let value = part[pair[0].len() + 1..part.len()]
+        let valid = match pair[0] {
+            "Page" => http_decimal(value, 10000),
+            "PageSize" => value == "100" || (kind == "contacts" && value == "500"),
+            "LabelID" => kind == "mail" && valid_handle(value),
+            "Sort" => kind == "mail" && value == "Time",
+            "Desc" | "Unread" => kind == "mail" && value == "1",
+            "Start" | "End" => kind == "events" && http_decimal(value, 253402300799),
+            "Type" => kind == "events" && http_decimal(value, 4),
+            "Timezone" => kind == "events" && value == "UTC",
+            _ => false,
+        }
+        if !valid { return false }
+    }
+    keys.contains("Page") && keys.contains("PageSize") &&
+        (kind != "mail" || keys.contains("LabelID")) &&
+        (kind != "events" || (keys.contains("Start") && keys.contains("End")))
+}
+
+fn http_read_route(route: str) -> bool {
+    if route.is_empty() || route.len() > 2048 { return false }
+    let fields = route.split("?")
+    if fields.len() > 2 { return false }
+    let plain = fields.len() == 1
+    let path = fields[0]
+    if path == "/core/v4/keys/salts" || path == "/core/v4/users" || path == "/core/v4/addresses" || path == "/calendar/v1" {
+        return plain
+    }
+    if path == "/mail/v4/messages" { return !plain && http_query("mail", fields[1]) }
+    if path == "/contacts/v4/contacts" { return !plain && http_query("contacts", fields[1]) }
+    let parts = path.split("/")
+    if parts.len() < 5 || parts[0] != "" { return false }
+    if parts[1] == "mail" {
+        return plain && parts.len() == 5 && parts[2] == "v4" && parts[3] == "messages"
+            && valid_handle(parts[4]) && parts[4] != "count"
+    }
+    if parts[1] == "contacts" {
+        return plain && parts.len() == 5 && parts[2] == "v4" && parts[3] == "contacts"
+            && valid_handle(parts[4]) && parts[4] != "export" && parts[4] != "emails"
+    }
+    if parts[1] != "calendar" || parts[2] != "v1" || !valid_handle(parts[3]) { return false }
+    if parts[4] == "bootstrap" { return plain && parts.len() == 5 }
+    if parts[4] != "events" { return false }
+    if plain { return parts.len() == 6 && valid_handle(parts[5]) }
+    parts.len() == 5 && http_query("events", fields[1])
+}
+
+priv fn http_execute(uid: str, access: str, route: str, body: str) -> HttpReply needs { ProtonCurl } {
+    let data = std.bytes.Bytes.zeroed(16384)
+    let meta: [u64; 2] = [0, std.u64.MAX]
+    let n = ProtonCurl.perform(uid, access, route, body, mut data.slice_mut(0, data.len()), mut meta)
+    if n > 8388608 { return HttpReply {} }
+    if n > data.len() {
+        data.resize(n, 0)
+        if ProtonCurl.finish(mut data.slice_mut(0, n)) != n { return HttpReply {} }
+    }
+    if meta[0] < 100 || meta[0] > 599 || (meta[0] >= 300 && meta[0] < 400) {
+        return HttpReply {}
+    }
+    let text = data.to_str_range(0, n) ?? { return HttpReply {} }
+    HttpReply { status: meta[0], body: move text, retry_after: meta[1] }
+}
+
+fn proton_get(uid: str, access: str, route: str) -> HttpReply needs { ProtonCurl } {
+    if !valid_handle(uid) || !http_token(access) || !http_read_route(route) { return HttpReply {} }
+    http_execute(uid, access, route, "")
+}
+
+fn proton_refresh(uid: str, refresh: str, state: str) -> HttpReply needs { ProtonCurl } {
+    if !valid_handle(uid) || !http_token(refresh) || state.len() != 32 { return HttpReply {} }
+    for c in std.bytes.of_str(state) {
+        if !std.text.is_ascii_digit(c) && (c < 'a' || c > 'f') { return HttpReply {} }
+    }
+    let body = "{\"UID\":\"$uid\",\"RefreshToken\":\"$refresh\",\"ResponseType\":\"token\",\"GrantType\":\"refresh_token\",\"RedirectURI\":\"https://protonmail.ch\",\"State\":\"$state\"}"
+    http_execute(uid, "", "/auth/v4/refresh", body)
+}
+
+fn proton_login(step: str, uid: str, access: str, body: str) -> HttpReply needs { ProtonCurl } {
+    if body.is_empty() || body.len() > 65536 { return HttpReply {} }
+    let doc = std.json.Doc.parse(body) ?? std.json.Doc.new()
+    if doc.is_empty() || !doc.root().is_object() { return HttpReply {} }
+    if step == "totp" {
+        if !valid_handle(uid) || !http_token(access) { return HttpReply {} }
+        return http_execute(uid, access, "/auth/v4/2fa", body)
+    }
+    if !uid.is_empty() || !access.is_empty() { return HttpReply {} }
+    if step == "info" { return http_execute("", "", "/auth/v4/info", body) }
+    if step == "login" { return http_execute("", "", "/auth/v4", body) }
+    HttpReply {}
+}
+
+// Only revoke the incomplete session just returned by a verified login.
+// No request body and no parameters supplied by the initiating client.
+fn revoke_partial(uid: str, access: str) needs { ProtonCurl } {
+    if valid_handle(uid) && http_token(access) {
+        let _ = http_execute(uid, access, "/auth/v4", "")
+    }
+}
+
+test "Proton HTTPS accepts only bounded reads at the intended origin" {
+    for path in ["/core/v4/users", "/core/v4/addresses", "/core/v4/keys/salts",
+        "/calendar/v1", "/calendar/v1/cal_1/bootstrap", "/calendar/v1/cal_1/events/evt==",
+        "/calendar/v1/cal_1/events?Start=1&End=2000&Timezone=UTC&PageSize=100&Type=4&Page=0",
+        "/contacts/v4/contacts?Page=0&PageSize=500", "/contacts/v4/contacts/opaque",
+        "/mail/v4/messages?LabelID=0&Page=0&PageSize=100"] {
+        assert http_read_route(path)
+    }
+    for path in ["/auth/v4", "", "//example.invalid", "https://mail.proton.me/api/core/v4/users",
+        "/core/v4/users?", "/core/v4/users#fragment", "/mail/v4/messages",
+        "/mail/v4/messages?LabelID=0&Page=0&Page=1&PageSize=100",
+        "/contacts/v4/contacts/export", "/calendar/v1/../events/e1",
+        "/calendar/v1/a/events?Start=1&End=2&Page=0&PageSize=100&Type=7",
+        "/mail/v4/messages/%2f", "/mail/v4/messages/hello\n", "/mail/v4/messages/.."] {
+        assert !http_read_route(path)
+    }
+}
+
+@tag("generated")
+test "transport query delimiters cannot enter a handle or header" (seed: u64, mut tape: std.Tape) {
+    let chars: Vec<str> = ["?", "#", "%", "&", "\\", "\n", "\r", "\x00", ":", " "]
+    let c = chars[tape.pick(chars.len())]
+    let id = std.text.repeat("x", 1 + tape.pick(512))
+    assert http_read_route("/mail/v4/messages/$id")
+    assert !http_read_route("/mail/v4/messages/$id${c}tail")
+    assert !http_token("$id${c}tail")
+    let page = tape.pick(10002)
+    assert http_read_route("/mail/v4/messages?LabelID=$id&Page=$page&PageSize=100&Unread=1") == (page <= 10000)
+}

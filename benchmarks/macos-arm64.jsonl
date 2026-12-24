@@ -1,0 +1,7 @@
+{"os": "macOS-26.6-arm64-arm-64bit", "arch": "arm64"}
+{"kind": "mail", "runtime": "python", "inbox": 37.09, "rss_kib": 28640, "peak_kib": 28768.0, "app_bytes": 422843, "dependency_bytes": 17027333}
+{"kind": "mail", "runtime": "blood", "inbox": 23.85, "rss_kib": 2160, "peak_kib": 2160.0, "app_bytes": 668332, "dependency_bytes": 0}
+{"kind": "sdk", "runtime": "python", "header": 18.03, "vCard": 16.33, "fold12K": 105.56, "rss_kib": 50896, "peak_kib": 51200.0, "app_bytes": 369637, "dependency_bytes": 17027333}
+{"kind": "sdk", "runtime": "blood", "header": 11.01, "vCard": 10.49, "fold12K": 28.18, "rss_kib": 2368, "peak_kib": 2368.0, "app_bytes": 896986, "dependency_bytes": 0}
+{"kind": "dav", "runtime": "python", "discovery": 261.02, "rss_kib": 37936, "peak_kib": 37936.0, "app_bytes": 59894, "dependency_bytes": 32873163}
+{"kind": "dav", "runtime": "blood", "discovery": 82.84, "rss_kib": 2096, "peak_kib": 2096.0, "app_bytes": 717685, "dependency_bytes": 0}

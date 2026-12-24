@@ -1,0 +1,143 @@
+namespace proton
+
+extern service Vault {
+    fn call(input: [u8], mut output: [u8]) -> u64 = "vm_auth_call";
+}
+
+fn vault_call(json: str, limit: u64) -> str needs { Vault } {
+    let out = std.bytes.Bytes.zeroed(limit)
+    let n = Vault.call(json, mut out.slice_mut(0, limit))
+    if n == 0 || n > limit { return "" }
+    out.to_str_range(0, n) ?? ""
+}
+
+fn obj(raw: str) -> std.json.Doc {
+    std.json.Doc.parse(raw) ?? std.json.Doc.new()
+}
+
+fn quoted(s: str) -> str { std.json.encode(s) }
+
+struct Account {
+    token: str,
+    expected: str,
+    calendar: str,
+    address: str,
+    contact_access: bool,
+    mail: bool,
+    worker_uid: u64 = 0,
+    blocked: Vec<str>,
+    uid: str = "",
+    username: str = "",
+    access: str = "",
+    refresh: str = "",
+    pass: str = "",
+    users: str = "",
+    addresses: str = "",
+    bootstrap: str = "",
+    seed: str = "",
+    handles: Map<str,str> = Map.new<str,str>(),
+    failed: bool = false,
+}
+
+fn account_config(raw: str) -> Option<Account> {
+    let doc = obj(raw)
+    if doc.is_empty() { return .None }
+    let cfg = doc.root()
+    if !owner_fields(cfg, ["fingerprint","token","user_id","calendar_id","address","contacts","mail","blocked_senders","worker_uid"]) { return .None }
+    let peer = unsigned_arg(cfg,"worker_uid",0)
+    if cfg.get("worker_uid").is_some() && (peer == 0 || peer >= 4294967295 || !provider_bool(cfg,"mail")) { return .None }
+    let id = provider_string(cfg,"user_id")
+    let cal = provider_string(cfg,"calendar_id")
+    let token = provider_string(cfg,"token")
+    let address = provider_string(cfg,"address")
+    if !valid_handle(id) || (cal != "" && !valid_handle(cal)) || !address_allowed(address) || token.len() != 64 || !valid_handle(token) { return .None }
+    let .Some(list) = cfg.get("blocked_senders") else { return .None }
+    let blocked = std.json.decode<Vec<str>>(list.encode()) ?? { return .None }
+    .Some(Account { worker_uid: peer, token: move token, expected: move id, calendar: move cal, address: move address,
+        contact_access: provider_bool(cfg,"contacts"), mail: provider_bool(cfg,"mail"), blocked: move blocked })
+}
+
+fn session_save(a: Account, op: str) -> bool needs { Vault } {
+    let record = "{\"version\":1,\"uid\":${quoted(a.uid)},\"username\":${quoted(a.username)},\"access_token\":${quoted(a.access)},\"refresh_token\":${quoted(a.refresh)},\"salted_key_pass\":${quoted(a.pass)}}"
+    vault_call("{\"op\":\"$op\",\"session\":$record}", 32) == "ok"
+}
+
+fn session_load(mut a: Account) -> bool needs { Vault } {
+    let doc = obj(vault_call(r#"{"op":"load"}"#,1048576))
+    if doc.is_empty() || unsigned_arg(doc.root(),"version",0) != 1 { return false }
+    let data = doc.root()
+    a.uid = provider_string(data,"uid")
+    a.username = provider_string(data,"username")
+    a.access = provider_string(data,"access_token")
+    a.refresh = provider_string(data,"refresh_token")
+    a.pass = provider_string(data,"salted_key_pass")
+    valid_handle(a.uid) && !a.access.is_empty()
+}
+
+fn successful(res: HttpReply) -> bool {
+    if res.status < 200 || res.status >= 300 { return false }
+    let doc = obj(res.body)
+    !doc.is_empty() && unsigned_arg(doc.root(),"Code",0) == 1000
+}
+
+fn verify_account(mut a: Account) -> bool needs { ProtonCurl } {
+    let user = proton_get(a.uid,a.access,"/core/v4/users")
+    bind_identity(mut a,user)
+}
+
+fn bind_identity(mut a: Account, user: HttpReply) -> bool needs { ProtonCurl } {
+    if !successful(user) { return false }
+    let doc = obj(user.body)
+    let .Some(info) = doc.root().get("User") else { return false }
+    if provider_string(info,"ID") != a.expected { return false }
+    let addresses = proton_get(a.uid,a.access,"/core/v4/addresses")
+    if !successful(addresses) { return false }
+    let adoc = obj(addresses.body)
+    let .Some(items) = adoc.root().get("Addresses") else { return false }
+    if !items.is_array() { return false }
+    let it = items.elems()
+    while it.next(items) is .Some(row) {
+        if filter_fold(provider_string(row,"Email")) == filter_fold(a.address) &&
+           unsigned_arg(row,"Status",1) == 1 {
+            a.users = info.encode()
+            a.addresses = items.encode()
+            a.bootstrap = ""
+            return true
+        }
+    }
+    false
+}
+
+fn rotate(mut a: Account) -> bool needs { Vault, ProtonCurl, std.sys.Random } {
+    if a.failed || a.refresh.is_empty() { return false }
+    a.failed = true
+    let nonce = owner_nonce() ?? { return false }
+    let res = proton_refresh(a.uid,a.refresh,nonce[0..32])
+    if !successful(res) { return false }
+    let doc = obj(res.body)
+    let r = doc.root()
+    if r.get("UID").is_some() && provider_string(r,"UID") != a.uid { return false }
+    a.access = provider_string(r,"AccessToken")
+    a.refresh = provider_string(r,"RefreshToken")
+    if a.access.is_empty() || a.refresh.is_empty() || !verify_account(mut a) || !session_save(a,"persist") { return false }
+    a.failed = false
+    true
+}
+
+fn fetch(mut a: Account, route: str) -> str needs { Vault, ProtonCurl, std.sys.Random } {
+    if a.failed { return "" }
+    let res = proton_get(a.uid,a.access,route)
+    if res.status == 401 {
+        if !rotate(mut a) { return "" }
+        res = proton_get(a.uid,a.access,route)
+    }
+    if !successful(res) { return "" }
+    res.body
+}
+
+fn bind_session(mut a: Account) -> bool needs { Vault, ProtonCurl, std.sys.Random } {
+    if !session_load(mut a) { return false }
+    let probe = proton_get(a.uid,a.access,"/core/v4/users")
+    if probe.status == 401 { return rotate(mut a) }
+    bind_identity(mut a,probe)
+}

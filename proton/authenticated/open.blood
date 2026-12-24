@@ -1,0 +1,92 @@
+namespace proton
+
+// Only a detached signature verified by the corresponding keyring may
+// authorize use of a migrated key token or a calendar passphrase.
+priv fn open_packet(key: str, pass: str, binary: bool, data: str, signature: str, packet: str, secret: bool) -> str needs { Vault } {
+    if key.is_empty() || pass.is_empty() || data.is_empty() || (secret && signature.is_empty()) { return "" }
+    let op = if secret { "secret" } else if packet != "" { "split" } else { "decrypt" }
+    let field = if binary { "Secret64" } else { "Passphrase" }
+    let req = "{\"op\":\"$op\",\"PrivateKey\":${quoted(key)},\"$field\":${quoted(pass)},\"Data\":${quoted(data)},\"Signature\":${quoted(signature)},\"Packet\":${quoted(packet)}}"
+    vault_call(req, if secret { 8192 } else { 1048576 })
+}
+
+priv fn with_user(a: Account, data: str, signature: str, secret: bool) -> str needs { Vault } {
+    let user = obj(a.users)
+    if user.is_empty() { return "" }
+    let .Some(keys) = user.root().get("Keys") else { return "" }
+    if !keys.is_array() || keys.len() > 64 { return "" }
+    let it = keys.elems()
+    while it.next(keys) is .Some(key) {
+        if unsigned_arg(key,"Active",1) == 0 { continue }
+        let opened = open_packet(provider_string(key,"PrivateKey"),a.pass,false,data,signature,"",secret)
+        if opened != "" { return opened }
+    }
+    ""
+}
+
+priv fn with_address(a: Account, addr: std.json.DocNode, data: str, sig: str) -> str needs { Vault } {
+    let .Some(keys) = addr.get("Keys") else { return "" }
+    if !keys.is_array() || keys.len() > 64 { return "" }
+    let it = keys.elems()
+    while it.next(keys) is .Some(key) {
+        if unsigned_arg(key,"Active",1) == 0 { continue }
+        let token = provider_string(key,"Token")
+        let pass = if token == "" { a.pass.clone() } else {
+            with_user(a,token,provider_string(key,"Signature"),true)
+        }
+        let result = open_packet(provider_string(key,"PrivateKey"),pass,token != "",data,sig,"",true)
+        if result != "" { return result }
+    }
+    ""
+}
+
+priv fn calendar_secret(a: Account, bootstrap: std.json.DocNode) -> str needs { Vault } {
+    let addresses = obj(a.addresses)
+    if addresses.is_empty() || !addresses.root().is_array() { return "" }
+    let .Some(members) = bootstrap.get("Members") else { return "" }
+    let .Some(pass) = bootstrap.get("Passphrase") else { return "" }
+    let .Some(secrets) = pass.get("MemberPassphrases") else { return "" }
+    if !members.is_array() || !secrets.is_array() || members.len() > 512 || secrets.len() > 512 { return "" }
+    let mine = addresses.root()
+    let mi = members.elems()
+    while mi.next(members) is .Some(member) {
+        let id = provider_string(member,"ID")
+        let address = provider_string(member,"AddressID")
+        if !valid_handle(id) || !valid_handle(address) { continue }
+        let ai = mine.elems()
+        while ai.next(mine) is .Some(addr) {
+            if provider_string(addr,"ID") != address { continue }
+            let si = secrets.elems()
+            while si.next(secrets) is .Some(row) {
+                if provider_string(row,"MemberID") == id {
+                    let result = with_address(a,addr,provider_string(row,"Passphrase"),provider_string(row,"Signature"))
+                    if result != "" { return result }
+                }
+            }
+        }
+    }
+    ""
+}
+
+fn open_record(mut a: Account, data: str, event: bool, packet: str) -> str needs { Vault, ProtonCurl, std.sys.Random } {
+    if !event { return with_user(a,data,"",false) }
+    if packet == "" { return "" }
+    if a.bootstrap.is_empty() {
+        let route = "/calendar/v1/${a.calendar}/bootstrap"
+        let value = fetch(mut a,route)
+        a.bootstrap = move value
+    }
+    let doc = obj(a.bootstrap)
+    if doc.is_empty() { return "" }
+    let pass = calendar_secret(a,doc.root())
+    if pass.is_empty() { return "" }
+    let .Some(keys) = doc.root().get("Keys") else { return "" }
+    if !keys.is_array() || keys.len() > 64 { return "" }
+    let it = keys.elems()
+    while it.next(keys) is .Some(key) {
+        if key.get("CalendarID").is_some() && provider_string(key,"CalendarID") != a.calendar { continue }
+        let result = open_packet(provider_string(key,"PrivateKey"),pass,true,data,"",packet,false)
+        if result != "" { return result }
+    }
+    ""
+}

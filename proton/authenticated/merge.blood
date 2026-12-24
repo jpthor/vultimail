@@ -1,0 +1,164 @@
+namespace proton
+
+// Parts have already been opened and authenticated by the owner. Retain
+// original property spelling, grouping, parameters and telephone values.
+priv struct OpenPart {
+    uid: str = "",
+    version: str = "",
+    has_name: bool = false,
+    event_start: bool = false,
+    prefix: Vec<str> = [],
+    lines: Vec<str> = [],
+    suffix: Vec<str> = [],
+}
+
+priv fn part_field(line: str) -> Option<(str, str)> {
+    let quoted = false
+    for i in 0..line.len() {
+        let b = line.byte(i)
+        if b == 34 { quoted = !quoted }
+        if b != ':' || quoted { continue }
+        let names = line[0..i].clone().split(";")[0].split(".")
+        let key = std.text.upper(names[names.len() - 1])
+        if key.is_empty() { return .None }
+        if (key == "BEGIN" || key == "END") && std.text.upper(line[0..i]) != key { return .None }
+        return .Some((move key, line[i+1..line.len()].clone()))
+    }
+    .None
+}
+
+priv fn opened_part(part: str, calendar: bool) -> Option<OpenPart> {
+    if part.contains("\x00") || part.len() > 1048576 { return .None }
+    let out = OpenPart {}
+    let stack: Vec<str> = []
+    let found = false
+    let done = false
+    let closed = false
+    let kind = if calendar { "VEVENT" } else { "VCARD" }
+    let text = part.replace("\r\n","\n").replace("\n ", "").replace("\n\t", "")
+    for line in text.replace("\r","\n").split("\n") {
+        if line == "" { continue }
+        if closed { return .None }
+        let .Some((key, value)) = part_field(line) else { return .None }
+        if key == "BEGIN" {
+            let section = std.text.upper(value)
+            if section == kind {
+                if found || (!stack.is_empty() && (stack.len() != 1 || stack[0] != "VCALENDAR")) { return .None }
+                stack.push(move section)
+                found = true
+                continue
+            }
+            if !calendar || stack.len() >= 16 || section.is_empty() { return .None }
+            if stack.is_empty() {
+                if section != "VCALENDAR" { return .None }
+                stack.push(move section)
+                continue
+            }
+            if section == "VCALENDAR" || section == "VCARD" { return .None }
+            stack.push(move section)
+        } else if key == "END" {
+            let section = stack.pop() ?? return .None
+            if section != std.text.upper(value) { return .None }
+            closed = stack.is_empty()
+            if section == kind { done = true; continue }
+            if closed { continue }
+        } else {
+            if stack.is_empty() { return .None }
+            if stack[stack.len()-1] == kind {
+                if key == "UID" {
+                    if calendar && (value.is_empty() || !out.uid.is_empty()) { return .None }
+                    if !value.is_empty() && !out.uid.is_empty() && out.uid != value { return .None }
+                    if !value.is_empty() { out.uid = value.clone() }
+                    continue
+                }
+                if key == "FN" { out.has_name = true }
+                if key == "DTSTART" { out.event_start = true }
+            }
+            if key == "VERSION" && stack.len() == 1 && (!calendar || stack[0] == "VCALENDAR") {
+                if out.version == "" { out.version = value.clone() }
+                continue
+            }
+        }
+        if !found { out.prefix.push(line.clone()) }
+        else if done { out.suffix.push(line.clone()) }
+        else { out.lines.push(line.clone()) }
+    }
+    if !found || !done || !closed || (calendar && out.uid.is_empty()) { return .None }
+    .Some(move out)
+}
+
+priv fn part_lines(mut result: str, lines: Vec<str>) {
+    for line in lines { result.push(sdk_fold(line)); result.push("\r\n") }
+}
+
+fn merge_records(parts: Vec<str>, calendar: bool, fallback_uid: str, name: str) -> str {
+    if parts.is_empty() || parts.len() > 128 { return "" }
+    let fields: Vec<str> = []
+    let prefix: Vec<str> = []
+    let suffix: Vec<str> = []
+    let uid = ""
+    let version = ""
+    let has_name = false
+    let start = false
+    let size = 0u64
+    for i in 0..parts.len() {
+        size += parts[i].len()
+        if size > 1048576 { return "" }
+        let .Some(part) = opened_part(parts[i], calendar) else { return "" }
+        if !part.uid.is_empty() {
+            if !uid.is_empty() && uid != part.uid { return "" }
+            uid = part.uid.clone()
+        }
+        if i == 0 { prefix = part.prefix.clone(); suffix = part.suffix.clone() }
+        if version == "" { version = part.version.clone() }
+        has_name = has_name || part.has_name
+        start = start || part.event_start
+        for line in part.lines { fields.push(line.clone()) }
+    }
+    if uid.is_empty() { uid = fallback_uid.clone() }
+    if uid.trim().is_empty() || uid.contains("\x00") || uid.contains("\r") || uid.contains("\n") || uid.len() > 512 { return "" }
+    let out = ""
+    if calendar {
+        if !start || (version != "" && version != "2.0") { return "" }
+        out.push("BEGIN:VCALENDAR\r\nVERSION:2.0\r\n")
+        part_lines(mut out, prefix)
+        out.push("BEGIN:VEVENT\r\n")
+    } else {
+        if !has_name && name != "" {
+            if name.len() > 65536 || name.contains("\x00") { return "" }
+            let escaped = name.replace("\r", "").replace("\\", "\\\\").replace("\n","\\n").replace(",", "\\,").replace(";", "\\;")
+            fields.push("FN:$escaped")
+        }
+        if version == "" { version = "4.0" }
+        if version != "4.0" && version != "3.0" { return "" }
+        out.push("BEGIN:VCARD\r\nVERSION:$version\r\n")
+    }
+    out.push(sdk_fold("UID:$uid"))
+    out.push("\r\n")
+    part_lines(mut out, fields)
+    if calendar {
+        out.push("END:VEVENT\r\n")
+        part_lines(mut out, suffix)
+        out.push("END:VCALENDAR\r\n")
+    } else { out.push("END:VCARD\r\n") }
+    out
+}
+
+test "decrypted contact parts require one coherent identity" {
+    let a = "BEGIN:VCARD\nVERSION:3.0\nUID:a\nitem1.TEL;TYPE=cell:+01 02\nEND:VCARD"
+    let b = "BEGIN:VCARD\nUID:a\nFN:Rosa\nNOTE:é\n x\nEND:VCARD"
+    let merged = merge_records([a.clone(),b.clone()], false, "other", "")
+    assert merged == "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:a\r\nitem1.TEL;TYPE=cell:+01 02\r\nFN:Rosa\r\nNOTE:éx\r\nEND:VCARD\r\n"
+    assert merge_records([a,b.replace("UID:a", "UID:b")], false, "", "") == ""
+    assert merge_records(["BEGIN:VCARD\nEND:VCARD"],false,"derived","X, Y").contains("UID:derived\r\nFN:X\\, Y")
+    assert merge_records(["BEGIN:VCARD\nEND:VCARD"],false,"x\nX:bad","").is_empty()
+}
+
+test "decrypted standalone event halves merge within one calendar" {
+    let a = "BEGIN:VEVENT\nUID:e\nDTSTART:20261224T100000Z\nEND:VEVENT"
+    let b = "BEGIN:VCALENDAR\nVERSION:2.0\nBEGIN:VEVENT\nUID:e\nSUMMARY:Meet\nEND:VEVENT\nEND:VCALENDAR"
+    let merged = merge_records([a.clone(),b.clone()], true, "", "")
+    assert merged == "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:e\r\nDTSTART:20261224T100000Z\r\nSUMMARY:Meet\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+    assert merge_records([a.clone(),b.replace("UID:e", "UID:z")], true, "", "") == ""
+    assert merge_records([a,b.replace("END:VEVENT","END:BAD")], true, "", "") == ""
+}

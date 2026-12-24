@@ -1,0 +1,16 @@
+[Unit]
+Description=VultiMail staged read-only Proton owner
+ConditionPathExists=%h/.local/share/vultimail-auth/policy.json
+
+[Service]
+Type=simple
+ExecStart=%h/.local/libexec/vultimail-auth
+Environment=VULTIMAIL_AUTH_DIR=%h/.local/share/vultimail-auth
+UnsetEnvironment=VULTIMAIL_AUTH_ENROLL VULTIMAIL_MOCK_DIR VM_ENROLL_FIXTURE
+UMask=0077
+LimitCORE=0
+NoNewPrivileges=true
+Restart=no
+
+[Install]
+WantedBy=default.target

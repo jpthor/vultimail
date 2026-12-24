@@ -1,0 +1,83 @@
+#!/bin/bash
+# Stage the authenticated entry point separately from the stdio SDK runner.
+set -euo pipefail
+cd "$(dirname "$0")"
+[[ $(blood --version) == 'blood 0.0.22 '* ]] || { echo "Expected Blood 0.0.22" >&2; exit 1; }
+export BLOOD_CPU=generic
+if [[ $(uname -s) == Darwin ]]; then
+    # Match Blood 0.0.22's Mach-O deployment target for cgo object files.
+    export CGO_CFLAGS="${CGO_CFLAGS:--O2 -g} -mmacosx-version-min=15.0"
+    export CGO_LDFLAGS="${CGO_LDFLAGS:--O2 -g} -mmacosx-version-min=15.0"
+fi
+mock=false
+check=false
+for arg in "$@"; do
+    case "$arg" in
+        --mock) mock=true ;;
+        --check) check=true ;;
+        *) echo "Usage: $0 [--mock] [--check]" >&2; exit 2 ;;
+    esac
+done
+mkdir -p ../build
+outdir=$(cd ../build && pwd)
+out="$outdir/vultimail-auth"
+stage=$(mktemp -d)
+trap 'rm -rf "$stage"' EXIT
+if "$check"; then
+    "${CC:-cc}" -std=c11 -Wall -Wextra -Werror test_response.c -o "$stage/response-test"
+    "$stage/response-test"
+    (cd ../crypto && GOFLAGS= GOWORK=off go test -mod=readonly -count=1 -run ^TestBoundedOutput$ .)
+    (cd ../crypto && GOFLAGS= GOWORK=off go test -mod=readonly -tags vmfixture -count=1 \
+        -run '^(TestPacketBridge|TestMailboxDerivationAndConfirmation|TestFixtureVault)$' .)
+fi
+for file in ../blood/*.blood; do
+    case "$file" in
+        */runner.blood|*/package.blood) continue ;;
+    esac
+    cp "$file" "$stage/"
+done
+cp input.c response.h ../blood/package.lock https*.blood ../authenticated/*.blood "$stage/"
+sources='"https.c", "input.c"'
+shopt -s nullglob
+for file in ../authenticated/*.c; do
+    cp "$file" "$stage/"
+    sources="$sources, \"$(basename "$file")\""
+done
+for file in ../authenticated/*.h; do cp "$file" "$stage/"; done
+if "$mock"; then
+    out="$out-mock"
+    cp mock.c "$stage/https.c"
+    (cd ../crypto && GOFLAGS= GOWORK=off go build -mod=readonly -tags vmfixture -buildmode=c-archive -o "$outdir/libvmcryptomock.a" .)
+    cp ../build/libvmcryptomock.{a,h} "$stage/"
+    libs='"vmcryptomock"'
+else
+    cp https.c "$stage/"
+    (cd ../crypto && GOFLAGS= GOWORK=off go build -mod=readonly -buildmode=c-archive -o "$outdir/libvmcrypto.a" .)
+    cp ../build/libvmcrypto.{a,h} "$stage/"
+    libs='"vmcrypto", "curl"'
+fi
+cat > "$stage/package.blood" <<EOF
+Package {
+    name: "proton"
+    version: "0.1.0"
+    entry: "proton.main"
+    ffi: .Some { value: Ffi {
+        symbols: ["vm_proton_https", "vm_proton_finish", "vm_auth_*", "vultimail_proton_call"]
+        common: Link { c_sources: [$sources], lib_dirs: ["."], libs: [$libs] }
+        macos: Link { frameworks: ["CoreFoundation", "Security"], libs: ["resolv"] }
+        linux: Link { libs: ["pthread","dl"] }
+    } }
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}
+EOF
+cd "$stage"
+blood pkg fetch
+blood check
+if "$check"; then
+    blood test
+    blood test --seeds 2000 --tag generated
+    blood test --fuzz 500 --tag generated
+    blood test --asan --skip-tag generated
+    blood test --release --skip-tag generated
+fi
+blood build proton.main --release -o "$out"
