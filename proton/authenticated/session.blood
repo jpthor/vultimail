@@ -38,9 +38,11 @@ struct Account {
     calendar_write: bool = false,
     calendar_delete: bool = false,
     grants: Vec<str> = [],
+    mail_review: RuleReview = RuleReview {},
     review: RuleReview = RuleReview {},
     senders: Vec<str> = [],
     drive_root: str = "",
+    drive_shares: Map<str,str> = Map.new<str,str>(),
     drive_grants: Vec<str> = [],
     worker_contacts: bool = false,
     worker_calendar: bool = false,
@@ -64,7 +66,7 @@ fn account_config(raw: str) -> Option<Account> {
     let doc = obj(raw)
     if doc.is_empty() { return .None }
     let cfg = doc.root()
-    if !owner_fields(cfg, ["fingerprint","token","user_id","calendar_id","address","contacts","contact_write","contact_delete","mail","blocked_senders","worker_uid","worker_contacts","worker_calendar","grants","folders","senders","drive_root","drive_grants","calendar_write","calendar_delete","worker_event_create","worker_event_edit","worker_event_delete"]) { return .None }
+    if !owner_fields(cfg, ["fingerprint","token","user_id","calendar_id","address","contacts","contact_write","contact_delete","mail","blocked_senders","worker_uid","worker_contacts","worker_calendar","grants","folders","senders","drive_root","drive_grants","drive_shares","calendar_write","calendar_delete","worker_event_create","worker_event_edit","worker_event_delete"]) { return .None }
     let peer = unsigned_arg(cfg,"worker_uid",0)
     if cfg.get("worker_uid").is_some() && (peer == 0 || peer >= 4294967295 || !provider_bool(cfg,"mail")) { return .None }
     let id = provider_string(cfg,"user_id")
@@ -79,7 +81,7 @@ fn account_config(raw: str) -> Option<Account> {
         grants = std.json.decode<Vec<str>>(permissions.encode()) ?? { return .None }
         if !grants.is_empty() && !provider_bool(cfg,"mail") { return .None }
         for g in grants {
-            if g != "content" && g != "organize" && g != "folders" && g != "send" && g != "draft" && g != "attachments" && g != "filters" { return .None }
+            if g != "content" && g != "organize" && g != "folders" && g != "send" && g != "draft" && g != "attachments" && g != "filters" && g != "schedule" { return .None }
         }
     }
     let senders: Vec<str> = []
@@ -88,6 +90,7 @@ fn account_config(raw: str) -> Option<Account> {
         for sender in senders { if !address_allowed(sender) { return .None } }
     }
     if (grants.contains("send") || grants.contains("draft")) && senders.is_empty() { return .None }
+    if grants.contains("schedule") && !grants.contains("send") { return .None }
     if grants.contains("attachments") && !grants.contains("content") { return .None }
     let root = provider_string(cfg,"drive_root")
     if root != "" && root != "/" && !safe_path(root) { return .None }
@@ -96,9 +99,10 @@ fn account_config(raw: str) -> Option<Account> {
         drive = std.json.decode<Vec<str>>(values.encode()) ?? { return .None }
         if root == "" { return .None }
         for grant in drive {
-            if grant != "tree" && grant != "download" && grant != "upload" && grant != "file_edit" { return .None }
+            if grant != "tree" && grant != "download" && grant != "upload" && grant != "file_edit" && grant != "tree_write" && grant != "shares" { return .None }
         }
     }
+    let drive_shares = drive_share_policy(cfg,root,drive) ?? { return .None }
     let folders: Vec<str> = ["INBOX"]
     if cfg.get("folders") is .Some(selected) {
         folders = std.json.decode<Vec<str>>(selected.encode()) ?? { return .None }
@@ -109,7 +113,7 @@ fn account_config(raw: str) -> Option<Account> {
         }
     }
     .Some(Account { custom_folders: grants.contains("folders"), content: grants.contains("content"), organize: grants.contains("organize"), folders: move folders,
-        senders: move senders, drive_root: move root, drive_grants: move drive, grants: move grants,
+        senders: move senders, drive_root: move root, drive_shares: move drive_shares, drive_grants: move drive, grants: move grants,
         worker_event_create: provider_bool(cfg,"worker_event_create"), worker_event_edit: provider_bool(cfg,"worker_event_edit"),
         worker_event_delete: provider_bool(cfg,"worker_event_delete"),
         calendar_write: provider_bool(cfg,"calendar_write"), calendar_delete: provider_bool(cfg,"calendar_delete"),

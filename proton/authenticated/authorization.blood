@@ -82,6 +82,8 @@ test "resource handles cannot cross resource types or server restarts" {
 fn outgoing_allowed(grants: Vec<str>, drive: Vec<str>, op: str) -> bool {
     match op {
         "save_draft" => grants.contains("draft"),
+        "schedule_email" => grants.contains("send") && grants.contains("schedule"),
+        "reply_all" => grants.contains("send") && grants.contains("content"),
         "send_email" => grants.contains("send"),
         "read_attachment" | "download_attachment" => grants.contains("attachments") && grants.contains("content"),
         "save_attachment" => grants.contains("attachments") && grants.contains("content") && drive.contains("upload"),

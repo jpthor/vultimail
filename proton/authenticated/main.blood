@@ -1,5 +1,5 @@
 namespace proton
-pub fn main() -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Random, std.sys.Stdio } {
+pub fn main() -> u8 needs { std.sys.Clock, std.os.Libc, std.sys.Env, std.sys.Random, std.sys.Stdio } {
     provide { Vault, ProtonCurl } {
         let raw = vault_call(r#"{"op":"config"}"#,65536)
         let .Some(account) = account_config(raw) else { return 2 }
@@ -10,7 +10,7 @@ pub fn main() -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Random, std.sys.St
     }
 }
 
-priv fn listen_account(mut a: Account, dir: str) -> u8 needs { std.os.Libc, std.sys.Random, Vault, ProtonCurl } fails { std.os.Errno } {
+priv fn listen_account(mut a: Account, dir: str) -> u8 needs { std.sys.Clock, std.os.Libc, std.sys.Random, Vault, ProtonCurl } fails { std.os.Errno } {
     let .Some(uid) = std.os.current_euid() else { return 1 }
     let shared = a.worker_uid != 0
     let path = "$dir/socket"
@@ -41,7 +41,7 @@ priv fn listen_account(mut a: Account, dir: str) -> u8 needs { std.os.Libc, std.
 }
 
 priv fn account_client(fd: std.os.Fd, uid: u32, mut state: Account) -> bool
-    needs { std.os.Libc, std.sys.Random, Vault, ProtonCurl } fails { std.os.Errno } {
+    needs { std.sys.Clock, std.os.Libc, std.sys.Random, Vault, ProtonCurl } fails { std.os.Errno } {
     let peer = std.os.unix_peer(fd)?.uid()
     let worker = peer != uid
     if worker && (peer == 0 || peer.to_u64() != state.worker_uid) { return false }
@@ -76,7 +76,7 @@ priv fn account_client(fd: std.os.Fd, uid: u32, mut state: Account) -> bool
     }
 }
 
-fn account_frame(raw: [u8], mut a: Account, worker: bool) -> str needs { Vault, ProtonCurl, std.sys.Random } {
+fn account_frame(raw: [u8], mut a: Account, worker: bool) -> str needs { std.sys.Clock, Vault, ProtonCurl, std.sys.Random } {
     let doc = std.json.Doc.parse_bytes_with(raw, std.json.ParseOptions { surrogates: .Reject }) ?? std.json.Doc.new()
     if doc.is_empty() { return "null" }
     let env = doc.root()
