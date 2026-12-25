@@ -84,7 +84,7 @@ fn http_read_route(route: str) -> bool {
         let query=fields[1].split("&")
         return query.len()==2 && query[0].starts_with("Page=") && http_decimal(query[0][5..query[0].len()],10000) && query[1]=="PageSize=50"
     }
-    if path == "/contacts/v4/contacts/emails" { return !plain && http_query("index", fields[1]) }
+    if path == "/contacts/v4/contacts/emails" { return !plain && (fields[1]=="PageSize=1&Page=0" || http_query("index", fields[1])) }
     if path == "/contacts/v4/contacts" { return !plain && http_query("contacts", fields[1]) }
     let parts = path.split("/")
     if parts.len() < 5 || parts[0] != "" { return false }
@@ -237,6 +237,7 @@ test "Proton HTTPS accepts only bounded reads at the intended origin" {
     for path in ["/core/v4/users", "/core/v4/addresses", "/core/v4/keys/salts",
         "/calendar/v1", "/calendar/v1/cal_1/bootstrap", "/calendar/v1/cal_1/events/evt==",
         "/calendar/v1/cal_1/events?Start=1&End=2000&Timezone=UTC&PageSize=100&Type=4&Page=0",
+        "/contacts/v4/contacts/emails?PageSize=1&Page=0",
         "/contacts/v4/contacts?Page=0&PageSize=500", "/contacts/v4/contacts/opaque",
         "/mail/v4/messages?LabelID=0&Page=0&PageSize=100"] {
         assert http_read_route(path)

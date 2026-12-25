@@ -219,9 +219,19 @@ existing service running until native enrollment is complete. Verify the
 new server on a separate loopback port before switching the proxy.
 
 Each user needs a separate 0700 subdirectory of the state root, named by
-their label. Use [dedicated DAV-only owners](../proton/ENROLLMENT.md#dedicated-dav-only-owners-for-a-family)
-to give each account an independent service and private socket. Export
-each owner's pinned `candidate.json` into its gateway state directory and run
+their label. If a user already has a native MCP owner on this host, the
+gateway can reuse that account's existing session under the same login UID.
+Follow [Prepare a DAV device](../proton/ENROLLMENT.md#prepare-a-dav-device)
+with the existing owner and the new label directory as `VULTIDAV_CONFIG_DIR`.
+Stop the shared owner for candidate generation and restart it in normal
+shared mode before enrollment. This interrupts MCP briefly. No second
+login or dedicated unit is needed for that account. The gateway runs with
+the owner's local privileges in this arrangement. Use it only within the
+same trust boundary. Never copy a session or grant another user access
+to the owner's socket.
+
+For other accounts use [dedicated DAV-only owners](../proton/ENROLLMENT.md#dedicated-dav-only-owners-for-a-family).
+Export each owner's pinned `candidate.json` into its gateway state directory and run
 `enroll LABEL`. The exact address, titles, colors and alias order must match
 the TOML. The first calendar uses `default`, followed by `calendar-2` and
 so on. The gateway does not import old plaintext account sessions or device

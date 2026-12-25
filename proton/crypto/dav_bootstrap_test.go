@@ -174,6 +174,11 @@ func TestOwnerSharedRestart(t *testing.T) {
 }
 
 func TestDAVBootstrap(t *testing.T) {
+	t.Run("dedicated", func(t *testing.T) { testFamilyOwners(t, false) })
+	t.Run("reuseMCP", func(t *testing.T) { testFamilyOwners(t, true) })
+}
+
+func testFamilyOwners(t *testing.T, shared bool) {
 	gateway := os.Getenv("VULTIDAV_BLOOD_BIN")
 	if gateway == "" {
 		t.Skip("gateway required")
@@ -184,9 +189,13 @@ func TestDAVBootstrap(t *testing.T) {
 	dir := fixture[string](t)(os.MkdirTemp("/tmp", "vm-family-"))
 	t.Cleanup(func() { os.RemoveAll(dir) })
 	first := newDAVSetup(t, dir, "first", false, true)
-	second := newDAVSetup(t, dir, "second", false, false)
+	second := newDAVSetup(t, dir, "second", shared, false)
 	owner := first.start("--serve-dav")
-	second.start("--serve-dav")
+	if shared {
+		second.start()
+	} else {
+		second.start("--serve-dav")
+	}
 	reserved := fixture[net.Listener](t)(net.Listen("tcp4", "127.0.0.1:0"))
 	defer reserved.Close()
 	port := reserved.Addr().(*net.TCPAddr).Port

@@ -85,8 +85,9 @@ fn index_page(mut a: Account, args: std.json.DocNode, probe: bool) -> str needs 
     if std.text.char_count(query)>160 { return "null" }
     let items: Vec<str> = []
     let count = 0u64
+    let page_size=if probe {1u64} else {1000u64}
     for page in 0u64..101 {
-        let doc = obj(fetch(mut a,"/contacts/v4/contacts/emails?PageSize=1000&Page=$page"))
+        let doc = obj(fetch(mut a,"/contacts/v4/contacts/emails?PageSize=$page_size&Page=$page"))
         if doc.is_empty() { return "null" }
         let .Some(rows) = doc.root().get("ContactEmails") else { return "null" }
         if !rows.is_array() || rows.len()>1000 { return "null" }

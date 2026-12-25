@@ -39,9 +39,13 @@ fn serve(scope: Scope, path: Endpoints) -> u8 needs { std.sys.Stdio, std.os.Libc
         for byte in chunk.view_of() {
             if byte == 10 {
                 let line = frame.to_str() ?? ""
-                frame.clear()
+                // Release a large request buffer before the next idle period.
+                if frame.len()>65536 {frame=std.bytes.Bytes.new()} else {frame.clear()}
                 let response = handle(line, mut phase, scope, path)
-                if response != "" { std.sys.Stdio.write_out("$response\n")? }
+                if response != "" {
+                    response.push("\n")
+                    std.sys.Stdio.write_out(response)?
+                }
             } else {
                 if frame.len() >= 8388608 { return 1 }
                 frame.push_byte(byte)
