@@ -20,12 +20,12 @@ fixture binaries or use them with real account data.
 
 ## Cryptography boundary
 
-The [Blood owner](authenticated/bridge.blood) selects SRP and OpenPGP operations.
+The [Blood owner](https://github.com/jpthor/vultimail/blob/56d784a/proton/authenticated/bridge.blood) selects SRP and OpenPGP operations.
 It checks the server proof, builds signed messages, verifies context notations
 and assembles the provider payloads. Each request owns a short-lived scope.
 Blood releases that scope on success and on early return.
 
-[The Go binding](crypto/binding.go) exposes the pinned libraries through cgo.
+[The Go binding](https://github.com/jpthor/vultimail/blob/56d784a/proton/crypto/binding.go) exposes the pinned libraries through cgo.
 It keeps library objects behind numeric handles and clears accessible secret
 buffers on release. The owner still links the Go runtime. The other Go and
 C files are offline fixtures or tests. The Linux build checks the production

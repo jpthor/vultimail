@@ -26,7 +26,7 @@ The sqlite3 CLI is used only to check database compatibility during testing.
 The release links OpenSSL statically. Blood std.compress handles gzip and deflate.
 The build checks the source tree for unexpected Go and C files. The remaining C files
 support offline tests, including mock transports and terminal checks. The owner
-links Proton’s SRP and OpenPGP libraries through [one Go binding](../proton/crypto/binding.go). A C toolchain is
+links Proton’s SRP and OpenPGP libraries through [one Go binding](https://github.com/jpthor/vultimail/blob/56d784a/proton/crypto/binding.go). A C toolchain is
 still required for cgo and the tests. Installing a prebuilt archive requires
 no compiler on the target host.
 The release check rejects shared third-party libraries in all eight executables.
