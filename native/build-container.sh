@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")/container"
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
-cp *.blood package.lock linux.c "$stage/"
+cp *.blood package.lock "$stage/"
 # Validate the exact same policy as the installed worker before binding.
 for file in ../../blood/{scope,policy,catalog}.blood; do
     sed '1s/namespace vultimail/namespace vmcontainer/' "$file" > "$stage/$(basename "$file")"

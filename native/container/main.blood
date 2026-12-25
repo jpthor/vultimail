@@ -1,18 +1,9 @@
 namespace vmcontainer
 
-extern service Linux {
-    fn init() -> i32 = "vm_init";
-    fn worker_uid() -> u32 = "vm_worker_uid";
-    fn snapshot(data:[u8]) -> i32 = "vm_snapshot";
-    fn allow_clients() -> i32 = "vm_allow_clients";
-    fn stopping() -> i32 = "vm_stopping";
-    fn spawn(fd:i32,credentials:[u8]) -> i32 = "vm_spawn";
-    fn wait(pid:i32,block:i32) -> i32 = "vm_wait";
-    fn stop(pid:i32) = "vm_stop";
-}
-
 struct Listener {
     worker:u32,
+    group:u32,
+    snapshot:i32,
     owner:u32,
     mcp:bool,
     path:str,
@@ -83,11 +74,11 @@ fn socket_id(path:str) -> str needs {std.os.Libc} fails {std.os.Errno} {
 }
 
 fn stop_children(children:Vec<i32>) needs {Linux} {
-    for pid in children { Linux.stop(pid) }
-    for pid in children { let _=Linux.wait(pid,1) }
+    for pid in children { if pid>0 {let _=Linux.kill(pid,9)} }
+    for pid in children { let _=wait_child(pid,1) }
 }
 
-fn serve(cfg:Listener) -> u8 needs {Linux,std.os.Libc} fails {std.os.Errno} {
+fn serve(cfg:Listener) -> u8 needs {std.Unsafe,Linux,std.os.Libc} fails {std.os.Errno} {
     if std.os.exists(cfg.path)? {return 2}
     // Publish root-only until the intended client group is installed.
     let listener=std.os.unix_listen_with_mode(cfg.path,16,if cfg.mcp {0o600} else {0o666})?
@@ -95,14 +86,14 @@ fn serve(cfg:Listener) -> u8 needs {Linux,std.os.Libc} fails {std.os.Errno} {
     let identity=socket_id(cfg.path)?
     if identity=="" {return 2}
     defer cleanup(cfg.path,identity)
-    if cfg.mcp && Linux.allow_clients()!=1 {return 2}
+    if cfg.mcp && !allow_clients(cfg.group) {return 2}
     std.os.set_nonblocking(listener)?
     let children:Vec<i32>=[]
     defer stop_children(children)
-    while Linux.stopping()==0 {
+    while !stopping() {
         let i=0u64
         while i<children.len() {
-            let r=Linux.wait(children[i],0)
+            let r=wait_child(children[i],0)
             if r==0 {i+=1;continue}
             let _=children.swap_remove(i) ?? return 1
             if r<0 {return 1}
@@ -114,10 +105,10 @@ fn serve(cfg:Listener) -> u8 needs {Linux,std.os.Libc} fails {std.os.Errno} {
             if err.code==std.os.EINTR || err.code==std.os.EAGAIN {continue} else {fail err}
         }
         defer std.os.close_quiet(move fd)
-        if !admit(cfg.mcp,children.len(),Linux.stopping()!=0) {continue}
+        if !admit(cfg.mcp,children.len(),stopping()) {continue}
         let peer=std.os.unix_peer(fd)?
         if !allow_peer(cfg.mcp,peer.uid(),cfg.owner,cfg.worker) {continue}
-        let pid=Linux.spawn(fd.borrow().raw_fd(),cfg.credentials)
+        let pid=spawn(fd.borrow().raw_fd(),cfg)
         if pid<=0 {return 1}
         children.push(pid)
     }
@@ -132,10 +123,12 @@ fn switched() -> bool needs {std.sys.Process,std.os.Libc} fails {std.os.Errno} {
     true
 }
 
-fn start(mcp:bool) -> u8 needs {Linux,std.os.Libc,std.sys.Env,std.sys.Process} fails {std.os.Errno} {
+fn start(mcp:bool) -> u8 needs {std.Unsafe,Linux,std.os.Libc,std.sys.Env,std.sys.Process} fails {std.os.Errno} {
     let uid=std.os.current_euid() ?? return 2
-    if (uid==0)!=mcp || Linux.init()!=1 {return 2}
-    let worker=Linux.worker_uid()
+    if (uid==0)!=mcp || !init_linux() {return 2}
+    let ids=worker_identity() ?? return 2
+    let worker=ids.uid
+    let group=ids.gid
     if worker==0 || worker==uid {return 2}
     if mcp {
         // Exclude a concurrent rollback or policy edit from the relay
@@ -148,9 +141,10 @@ fn start(mcp:bool) -> u8 needs {Linux,std.os.Libc,std.sys.Env,std.sys.Process} f
         let raw=private_file("/etc/vultimail-native/config.json",0)?
         let marker=private_file("/opt/vultimail-native/container",0)?
         let owner=owner_id(worker,marker,raw)
-        if owner==0 || !directory("/var/lib/vultimail-protonlite",owner,0o040711)? ||
-           Linux.snapshot(raw)!=1 {return 2}
-        return serve(Listener {worker,owner,mcp,path:"/run/vultimail.sock",credentials:"/proc/self/fd"})?
+        if owner==0 || !directory("/var/lib/vultimail-protonlite",owner,0o040711)? {return 2}
+        let snapshot=seal(raw,ids)
+        if snapshot<3 {return 2}
+        return serve(Listener {worker,group,snapshot,owner,mcp,path:"/run/vultimail.sock",credentials:"/proc/self/fd"})?
     }
     let home=std.sys.Env.var("HOME") ?? ""
     let dir="$home/.config/vultimail-aliases"
@@ -159,7 +153,7 @@ fn start(mcp:bool) -> u8 needs {Linux,std.os.Libc,std.sys.Env,std.sys.Process} f
        !directory(dir,uid,0o040700)? {return 2}
     let raw=private_file("$dir/simplelogin.json",uid)?
     if !(valid_alias_file(raw) ?? false) {return 2}
-    serve(Listener {worker,owner:uid,mcp,path:"$base/adapter.sock",credentials:dir})?
+    serve(Listener {worker,group,snapshot: -1,owner:uid,mcp,path:"$base/adapter.sock",credentials:dir})?
 }
 
 pub fn main() -> u8 needs {std.os.Libc,std.sys.Env,std.sys.Stdio,std.sys.Process} {
@@ -168,7 +162,7 @@ pub fn main() -> u8 needs {std.os.Libc,std.sys.Env,std.sys.Stdio,std.sys.Process
         std.sys.Stdio.eprintln("Usage: vultimail-container --worker | --aliases")
         return 2
     }
-    provide {Linux} {
+    provide {std.Unsafe,Linux} {
         let result=start(args[0]=="--worker") ?? 1
         if result!=0 {std.sys.Stdio.eprintln("Container supervisor failed. Check identities, protected files, sockets and Linux prerequisites.")}
         result

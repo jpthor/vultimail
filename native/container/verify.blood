@@ -67,3 +67,41 @@ test "reject an invalid SimpleLogin handoff before listening" {
         assert !(valid_alias_file(bad) ?? false)
     }
 }
+
+// Execute the packed instructions rather than testing the policy separately.
+// Decode the same little-endian fields as Linux classic BPF.
+fn filter_result(code:Vec<u64>,arch:u32,nr:u32,family:u32) -> u32 {
+    let pc=0u64
+    let a=0u32
+    while pc<code.len() {
+        let word=code[pc]
+        pc+=1
+        let k=(word>>32).to_u32()
+        let op=word.to_u16()
+        if op==0x06 {return k}
+        if op==0x20 {
+            if k==0 {a=nr} else if k==4 {a=arch} else if k==16 {a=family} else {return 0}
+            continue
+        }
+        if op!=0x15 && op!=0x35 {return 0}
+        let jump=if op==0x15 {a==k} else {a>=k}
+        pc+=if jump {(word>>16)&255} else {(word>>24)&255}
+    }
+    0
+}
+
+test "both worker seccomp programs deny network sockets and alternate syscall ABIs" {
+    for arm in [true,false] {
+        let code=local_filter(if arm {.Aarch64} else {.X86_64})
+        let arch=if arm {0xc00000b7u32} else {0xc000003eu32}
+        let socket=if arm {198u32} else {41u32}
+        assert filter_result(code,0,socket,1)==0x80000000
+        assert filter_result(code,arch,0,0)==0x7fff0000
+        assert filter_result(code,arch,socket,1)==0x7fff0000
+        for family in [0u32,2,10,16,17,40] {
+            assert filter_result(code,arch,socket,family)==0x00050001
+        }
+        assert filter_result(code,arch,425,1)==0x00050001
+        assert filter_result(code,arch,socket|0x40000000,1)==0x00050001
+    }
+}

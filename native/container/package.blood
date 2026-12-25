@@ -3,8 +3,7 @@ Package {
     version: "0.1.0"
     entry: "vmcontainer.main"
     ffi: .Some { value: Ffi {
-        symbols: ["vm_init","vm_worker_uid","vm_snapshot","vm_allow_clients","vm_stopping","vm_spawn","vm_wait","vm_stop"]
-        common: Link { c_sources: ["linux.c"] }
+        symbols: ["getuid","geteuid","getgid","getegid","umask","setrlimit","prctl","signal","sigprocmask","sigpending","getpwnam","getgrnam","memfd_create","lseek","fchown","lchown","chmod","fork","getpid","getppid","dup2","chdir","setgroups","setresgid","setresuid","syscall","alarm","execve","_exit","waitpid","kill","malloc","free"]
     } }
     test_deps: [Dep { name: "verify", source: .Blood }]
 }

@@ -1,0 +1,191 @@
+namespace vmcontainer
+
+// Linux LP64 libc ABI, on the two supported little-endian architectures.
+@derive(Copy) @repr(C)
+struct Limits { soft:u64, hard:u64 }
+@derive(Copy) @repr(C)
+struct Signals { words:[u64;16] }
+@derive(Copy) @repr(C)
+struct Status { value:i32 }
+@derive(Copy) @repr(C)
+struct Program { count:u16, code:u64 }
+@derive(Copy) @repr(C)
+struct Args { values:[u64;2] }
+@derive(Copy) @repr(C)
+struct Environment { values:[u64;4] }
+@derive(Copy)
+struct Identity { uid:u32,gid:u32 }
+
+extern service Linux {
+    fn uid() -> u32 = "getuid";
+    fn euid() -> u32 = "geteuid";
+    fn gid() -> u32 = "getgid";
+    fn egid() -> u32 = "getegid";
+    fn umask(mode:u32) -> u32 = "umask";
+    fn limit(resource:i32,limits:Limits) -> i32 = "setrlimit";
+    fn control(option:i32,...value:u64,program:Option<Program>,a:u64,b:u64) -> i32 = "prctl";
+    fn signal(sig:i32,handler:u64) -> u64 = "signal";
+    fn mask(how:i32,set:Signals,old:u64) -> i32 = "sigprocmask";
+    fn pending(mut set:Signals) -> i32 = "sigpending";
+    fn user(name:std.ffi.CStr) -> std.ffi.Ptr<u32> = "getpwnam";
+    fn group(name:std.ffi.CStr) -> std.ffi.Ptr<u32> = "getgrnam";
+    fn memfd(name:std.ffi.CStr,flags:u32) -> i32 = "memfd_create";
+    fn seek(fd:i32,offset:i64,whence:i32) -> i64 = "lseek";
+    fn owner(fd:i32,uid:u32,gid:u32) -> i32 = "fchown";
+    fn socket_owner(name:std.ffi.CStr,uid:u32,gid:u32) -> i32 = "lchown";
+    fn chmod(name:std.ffi.CStr,mode:u32) -> i32 = "chmod";
+    fn fork() -> i32 = "fork";
+    fn pid() -> i32 = "getpid";
+    fn parent() -> i32 = "getppid";
+    fn duplicate(fd:i32,destination:i32) -> i32 = "dup2";
+    fn chdir(name:std.ffi.CStr) -> i32 = "chdir";
+    fn groups(n:u64,list:u64) -> i32 = "setgroups";
+    fn set_gid(real:u32,effective:u32,saved:u32) -> i32 = "setresgid";
+    fn set_uid(real:u32,effective:u32,saved:u32) -> i32 = "setresuid";
+    fn close_range(nr:i64,...first:u64,last:u64,flags:u64) -> i64 = "syscall";
+    fn alarm(seconds:u32) -> u32 = "alarm";
+    fn exec(path:std.ffi.CStr,argv:Args,env:Environment) -> i32 = "execve";
+    fn exit(code:i32) = "_exit";
+    fn wait(pid:i32,mut status:Status,flags:i32) -> i32 fails {std.os.Errno} = "waitpid";
+    fn kill(pid:i32,sig:i32) -> i32 = "kill";
+    fn allocate(n:u64) -> std.ffi.MutPtr<u64> = "malloc";
+    fn release(data:std.ffi.MutPtr<u64>) = "free";
+}
+
+// Block SIGHUP, SIGINT and SIGTERM while supervising. Poll pending signals
+// with the listener rather than running a callback from signal context.
+const STOP_MASK:u64=0x4003
+fn signal_mask(bits:u64) -> bool needs {Linux} {
+    let set=Signals {words:[0u64;16]}
+    set.words[0]=bits
+    Linux.mask(2,set,0)==0
+}
+fn stopping() -> bool needs {Linux} {
+    let set=Signals {words:[0u64;16]}
+    Linux.pending(mut set)!=0 || set.words[0]&STOP_MASK!=0
+}
+fn init_linux() -> bool needs {Linux,std.os.Libc} {
+    if !std.os.linux() || std.os.host_arch_raw() is .None {return false}
+    let _=Linux.umask(0o077)
+    for fd in [0i32,1,2] {
+        if (std.os.Libc.fcntl(fd,1,0) ?? -1)<0 {return false}
+    }
+    if Linux.uid()!=Linux.euid() || Linux.gid()!=Linux.egid() ||
+       Linux.limit(4,Limits {soft:0,hard:0})!=0 ||
+       Linux.control(38,1,.None,0,0)!=0 || !signal_mask(STOP_MASK) {return false}
+    for sig in [1i32,2,15,17] {
+        if Linux.signal(sig,0)==0xffffffffffffffff {return false}
+    }
+    true
+}
+
+// Both struct passwd and struct group start with two char pointers, then
+// the uid/gid or gid, respectively. Copy the fields before the next NSS call.
+fn group_id(name:std.ffi.CStr) -> u32 needs {std.Unsafe,Linux} {
+    let g=Linux.group(name)
+    if g.is_null() {return 0}
+    g.read_at(4)
+}
+fn worker_identity() -> Option<Identity> needs {std.Unsafe,Linux} {
+    let name=c"vultimail-native-worker"
+    let p=Linux.user(name)
+    if p.is_null() {return .None}
+    let ids=Identity {uid:p.read_at(4),gid:p.read_at(5)}
+    if ids.uid==0 || ids.gid==0 || group_id(name)!=ids.gid {return .None}
+    .Some(ids)
+}
+fn allow_clients(worker_gid:u32) -> bool needs {std.Unsafe,Linux} {
+    let gid=group_id(c"vultimail-clients")
+    let path=c"/run/vultimail.sock"
+    gid!=0 && gid!=worker_gid && Linux.socket_owner(path,0,gid)==0 && Linux.chmod(path,0o660)==0
+}
+
+// MFD_CLOEXEC | MFD_ALLOW_SEALING. Keep this anonymous snapshot until
+// supervisor exit. Only the worker receives the sealed policy as fd 3.
+fn seal(raw:str,ids:Identity) -> i32 needs {Linux,std.os.Libc} {
+    if ids.uid==0 || ids.gid==0 || raw.is_empty() || raw.len()>65536 {return -1}
+    let fd=Linux.memfd(c"worker-policy",3)
+    if fd<3 || (std.os.Libc.write(fd,raw) ?? -1)!=raw.len().to_i64() ||
+       Linux.seek(fd,0,0)!=0 || !(try {std.os.fchmod(fd,0o400)?;true} catch {_=>false}) ||
+       Linux.owner(fd,ids.uid,ids.gid)!=0 ||
+       (std.os.Libc.fcntl(fd,1033,15) ?? -1)!=0 {return -1}
+    fd
+}
+
+fn wait_child(pid:i32,block:i32) -> i32 needs {Linux} {
+    if pid<=0 {return -1}
+    let status=Status {value:0}
+    loop {
+        let result=try {Linux.wait(pid,mut status,if block==0 {1} else {0})?} catch {err=>
+            if err.code==std.os.EINTR {continue} else {return -1}
+        }
+        if result==0 {return 0}
+        if status.value&127==0 && ((status.value>>8)&255)>=125 {return -1}
+        return 1
+    }
+}
+
+// Pack one classic sock_filter instruction for Linux seccomp.
+fn instruction(op:u16,yes:u8,no:u8,k:u32) -> u64 {
+    op.to_u64() | (yes.to_u64()<<16) | (no.to_u64()<<24) | (k.to_u64()<<32)
+}
+fn local_filter(arch:std.os.CpuArch) -> Vec<u64> {
+    let audit=if arch==.Aarch64 {0xc00000b7u32} else {0xc000003eu32}
+    let socket=if arch==.Aarch64 {198u32} else {41u32}
+    [
+        instruction(0x20,0,0,4),             // seccomp_data.arch
+        instruction(0x15,1,0,audit),
+        instruction(0x06,0,0,0x80000000),    // kill on foreign architecture
+        instruction(0x20,0,0,0),             // seccomp_data.nr
+        instruction(0x35,4,0,0x40000000),    // deny x32
+        instruction(0x15,3,0,425),           // deny io_uring_setup
+        instruction(0x15,0,3,socket),
+        instruction(0x20,0,0,16),            // seccomp_data.args[0]
+        instruction(0x15,1,0,1),             // allow only AF_UNIX
+        instruction(0x06,0,0,0x00050001),    // errno EPERM
+        instruction(0x06,0,0,0x7fff0000),    // allow
+    ]
+}
+fn spawn(fd:i32,cfg:Listener) -> i32 needs {std.Unsafe,Linux,std.os.Libc} {
+    if fd<3 || fd==cfg.snapshot || cfg.credentials.is_empty() || cfg.credentials.len()>4000 ||
+       cfg.mcp!=(cfg.snapshot>=3) || cfg.mcp!=(Linux.euid()==0) {return -1}
+    let arch=std.os.host_arch_raw() ?? return -1
+    let filter=local_filter(arch)
+    let code=Linux.allocate(filter.len()*8)
+    if code.is_null() {return -1}
+    defer Linux.release(code)
+    let program=Program {count:filter.len().to_u16(),code:code.raw()}
+    let path=if cfg.mcp {c"/opt/vultimail-native/libexec/vultimail-blood"} else {c"/opt/vultimail-native/libexec/vultimail-aliases"}
+    let argv=Args {values:[path.as_ptr(),0]}
+    provide {std.mem.Arena} {
+        let dir=std.ffi.CStr.from_str("CREDENTIALS_DIRECTORY=${cfg.credentials}") ?? return -1
+        let env=Environment {values:[dir.as_ptr(),c"PATH=/usr/bin:/bin".as_ptr(),c"LANG=C".as_ptr(),0]}
+        let parent=Linux.pid()
+        let pid=Linux.fork()
+        if pid!=0 {return pid}
+        // Never return from the child. No dynamic search, allocation or logs.
+        if !prepare(fd,cfg,parent,program) {Linux.exit(125)}
+        let _=Linux.exec(path,argv,env)
+        Linux.exit(126)
+        -1
+    }
+}
+fn prepare(fd:i32,cfg:Listener,parent:i32,program:Program) -> bool needs {Linux,std.os.Libc} {
+    if (std.os.Libc.fcntl(fd,4,0) ?? -1)<0 || Linux.duplicate(fd,0)<0 ||
+       Linux.duplicate(fd,1)<0 || Linux.chdir(c"/")!=0 {return false}
+    let sink=std.os.Libc.open_cstr(c"/dev/null",1,0) ?? return false
+    if Linux.duplicate(sink,2)<0 {return false}
+    if cfg.mcp {
+        let uid=cfg.worker
+        let gid=cfg.group
+        if Linux.duplicate(cfg.snapshot,3)<0 || (std.os.Libc.fcntl(3,2,0) ?? -1)<0 ||
+           Linux.groups(0,0)!=0 || Linux.set_gid(gid,gid,gid)!=0 || Linux.set_uid(uid,uid,uid)!=0 ||
+           Linux.uid()!=uid || Linux.gid()!=gid || Linux.control(22,2,.Some(program),0,0)!=0 {return false}
+    }
+    if Linux.close_range(436,if cfg.mcp {4} else {3},0xffffffff,0)!=0 ||
+       Linux.control(1,9,.None,0,0)!=0 || Linux.parent()!=parent || !signal_mask(0) {return false}
+    if cfg.mcp {
+        if (std.os.Libc.open_cstr(c"/proc/self/fd/3",std.os.O_CLOEXEC,0) ?? -1)<0 {return false}
+    } else {let _=Linux.alarm(44)}
+    true
+}
