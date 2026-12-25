@@ -18,4 +18,16 @@ git archive --format=tar --prefix=vultimail-source/ HEAD -- \
 tar tf "$tmp/tree.tar" > "$tmp/files"
 if grep -E '\.(py[cw]?|whl|pyz)$|/(venv|__pycache__)/' "$tmp/files"; then exit 1; fi
 gzip -n < "$tmp/tree.tar" > "$tmp/source.gz"
-mv "$tmp/source.gz" "$out"
+# Keep the sidecar in sync when reusing a checkout for successive ports.
+name=${out##*/}
+mv "$tmp/source.gz" "$tmp/$name"
+(
+    cd "$tmp"
+    if command -v sha256sum >/dev/null; then
+        sha256sum "$name"
+    else
+        shasum -a 256 "$name"
+    fi
+) > "$tmp/$name.sha256"
+mv "$tmp/$name" "$out"
+mv "$tmp/$name.sha256" "$out.sha256"
