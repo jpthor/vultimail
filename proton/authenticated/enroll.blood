@@ -1,6 +1,8 @@
 namespace proton
 
 extern service PrivateOwner {
+    fn euid() -> u32 = "geteuid";
+    fn filesystem(fd:i32,@ptr mut info:[u64]) -> i32 = "fstatfs";
     fn read(path:[u8], mut out:[u8]) -> u64 = "vm_auth_profile_read";
     fn publish(policy:[u8], worker:[u8]) -> i32 = "vm_auth_profile_save";
     fn private_process() -> i32 = "vm_auth_enrollment_private";
@@ -217,4 +219,15 @@ test "migration ceiling rejects any new worker permission" (seed:u64,mut tape:st
         }
     }
     assert bounded_by(proposed,old)==permitted
+}
+
+// Only an anonymous pipe belonging to the current user can carry enrollment.
+priv fn anonymous_pipe() -> bool needs { PrivateOwner, std.os.Libc } {
+    let st=std.sys.zero_stat()
+    if (std.os.Libc.fstat(0,mut st) ?? -1)!=0 || std.sys.stat_uid(st)!=PrivateOwner.euid() ||
+        std.sys.stat_mode(st)&0o170000!=0o010000 {return false}
+    if !std.os.linux() {return std.sys.stat_dev(st)==0 && std.sys.stat_nlink(st)==0}
+    // Linux statfs begins with f_type on both supported 64-bit ABIs.
+    let info=[0u64;32]
+    std.sys.stat_mode(st)&0o077==0 && PrivateOwner.filesystem(0,mut info)==0 && info[0]==0x50495045
 }

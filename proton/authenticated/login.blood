@@ -207,20 +207,20 @@ priv fn login_finish(mut a: Account, auth: std.json.DocNode, fields: std.json.Do
     session_save(a, if renew { "persist" } else { "enroll" })
 }
 
-fn enroll(mut a: Account, interactive: bool, renew: bool) -> bool needs { Vault, ProtonCurl, PrivateOwner, std.sys.Stdio } {
+fn enroll(mut a: Account, interactive: bool, renew: bool) -> bool needs { Vault, ProtonCurl, PrivateOwner, std.os.Libc, std.sys.Stdio } {
     let p=LoginProgress {interactive:interactive}
     let ok=enroll_attempt(mut a,interactive,renew,mut p)
     if !ok && interactive {std.sys.Stdio.eprintln("Private login failed at ${p.stage}.")}
     ok
 }
 
-priv fn enroll_attempt(mut a:Account,interactive:bool,renew:bool,mut p:LoginProgress) -> bool needs { Vault, ProtonCurl, PrivateOwner, std.sys.Stdio } {
+priv fn enroll_attempt(mut a:Account,interactive:bool,renew:bool,mut p:LoginProgress) -> bool needs { Vault, ProtonCurl, PrivateOwner, std.os.Libc, std.sys.Stdio } {
     if !a.uid.is_empty() || (renew && !interactive) { return false }
     let raw=""
     if interactive && PrivateOwner.fixture()!=1 {
         raw=private_login(a.address)
     } else {
-        if ProtonCurl.private_pipe()!=1 {return false}
+        if !anonymous_pipe() {return false}
         let input=std.sys.Stdio.read_all_bytes(16384) ?? {return false}
         raw=(input.to_str() ?? {return false}).clone()
     }

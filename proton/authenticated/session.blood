@@ -1,8 +1,14 @@
 namespace proton
 
+@repr(C)
+struct Overflow { address:u64 }
+
 extern service Vault {
-    fn call(input: [u8], mut output: [u8], limit:u64) -> u64 = "vm_auth_buffer";
-    fn finish(mut output:[u8]) -> u64 = "vm_auth_finish";
+    fn call(input: [u8], mut output: [u8], limit:u64, mut extra:Overflow) -> u64 = "vm_auth_result";
+    fn copy(@ptr mut output:[u8], address:u64, size:u64) -> u64 = "memcpy";
+    fn release(address:u64) = "free";
+    fn erase(address:u64, size:u64) = "explicit_bzero";
+    fn erase_mac(address:u64, capacity:u64, value:i32, size:u64) -> i32 = "memset_s";
 }
 
 fn vault_call(json: str, limit: u64) -> str needs { Vault } {
@@ -10,16 +16,28 @@ fn vault_call(json: str, limit: u64) -> str needs { Vault } {
     out.to_str() ?? ""
 }
 
+// One call per operation, even for overflow. The caller owns the returned
+// allocation, so a second invocation cannot overwrite a pending result.
 fn vault_bytes(json:str,limit:u64) -> std.bytes.Bytes needs { Vault } {
+    if limit==0 || limit>8388608 {return std.bytes.Bytes.new()}
     let initial=std.num.min(limit,16384)
     let out=std.bytes.Bytes.zeroed(initial)
-    let n=Vault.call(json,mut out.slice_mut(0,initial),limit)
-    if n==0 || n>limit {return std.bytes.Bytes.new()}
-    out.resize(n,0)
-    if n>initial && Vault.finish(mut out.slice_mut(0,n))!=n {return std.bytes.Bytes.new()}
+    let extra=Overflow { address:0 }
+    let n=Vault.call(json,mut out.slice_mut(0,initial),limit,mut extra)
+    if extra.address!=0 {
+        defer Vault.release(extra.address)
+        if n<=initial || n>limit {return std.bytes.Bytes.new()}
+        out.resize(n,0)
+        let copied=Vault.copy(mut out.slice_mut(0,n),extra.address,n)
+        if std.os.linux() {Vault.erase(extra.address,n)}
+        else if Vault.erase_mac(extra.address,n,0,n)!=0 {return std.bytes.Bytes.new()}
+        if copied==0 {return std.bytes.Bytes.new()}
+    } else {
+        if n==0 || n>initial {return std.bytes.Bytes.new()}
+        out.resize(n,0)
+    }
     out
 }
-
 fn obj(raw: str) -> std.json.Doc {
     std.json.Doc.parse(raw) ?? std.json.Doc.new()
 }

@@ -2,39 +2,7 @@
 #include <assert.h>
 #include "response.h"
 
-#include "../authenticated/vault_buffer.c"
-
-static int calls;
-uint64_t vm_auth_result(char *in, size_t n, char *out, size_t size, uint64_t limit, void **extra) {
-    calls++;
-    if (n > limit) return 0;
-    if (n > size) {
-        *extra = malloc(n);
-        assert(*extra);
-        out = *extra;
-    }
-    memcpy(out, in, n);
-    return n;
-}
-
-static void vault_test(void) {
-    char input[32768], small[16];
-    uint8_t result[sizeof(input)];
-    memset(input, 42, sizeof(input));
-    assert(vm_auth_buffer(input, 5, small, sizeof(small), 16) == 5);
-    assert(!overflow && !memcmp(input, small, 5));
-    assert(vm_auth_buffer(input, sizeof(input), small, sizeof(small), 20) == 0);
-    assert(!overflow);
-    assert(vm_auth_buffer(input, sizeof(input), small, sizeof(small), sizeof(input)) == sizeof(input));
-    assert(vm_auth_finish(result, sizeof(result)) == sizeof(result));
-    assert(!memcmp(input, result, sizeof(input)) && !overflow && !length);
-    assert(vm_auth_finish(result, sizeof(result)) == 0 && calls == 3);
-    assert(vm_auth_buffer(input, sizeof(input), small, sizeof(small), sizeof(input)) == sizeof(input));
-    assert(vm_auth_finish(result, 1) == 0 && !overflow && !length);
-}
-
 int main(void) {
-    vault_test();
     uint8_t first[16] = {0};
     struct sink sink = { first, 0, sizeof(first) };
     char block[4096];

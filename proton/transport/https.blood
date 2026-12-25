@@ -4,7 +4,6 @@ namespace proton
 // Keep authority, HTTP verbs and token header names out of the request surface.
 extern service ProtonCurl {
     fn upload_mail(uid: [u8], access: [u8], data: [u8], mut output: [u8]) -> u64 = "vm_auth_mail_upload";
-    fn private_pipe() -> i32 = "vm_auth_input_pipe";
     fn finish(mut data: [u8]) -> u64 = "vm_proton_finish";
     fn perform(uid: [u8], access: [u8], route: [u8], body: [u8], verification: [u8], mut data: [u8], mut meta: [u64]) -> u64 = "vm_proton_https";
 }

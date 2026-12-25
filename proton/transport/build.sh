@@ -41,12 +41,12 @@ for file in ../blood/*.blood; do
     esac
     cp "$file" "$stage/"
 done
-cp input.c response.h ../../dav-blood/package.lock https*.blood ../authenticated/*.blood "$stage/"
+cp response.h ../../dav-blood/package.lock https*.blood ../authenticated/*.blood "$stage/"
 # Share the pure UTC recurrence parser and interval arithmetic with DAV.
 sed "1s/namespace davpilot/namespace proton/" ../../dav-blood/calendar.blood > "$stage/calendar.blood"
 sed "1s/namespace davpilot/namespace proton/" ../../dav-blood/timezone.blood > "$stage/timezone.blood"
 sed "1s/namespace davpilot/namespace proton/" ../../dav-blood/vcard.blood > "$stage/vcard.blood"
-sources='"https.c", "input.c"'
+sources='"https.c"'
 shopt -s nullglob
 for file in ../authenticated/*.c; do
     if "$mock"; then
@@ -77,7 +77,7 @@ Package {
     version: "0.1.0"
     entry: "proton.main"
     ffi: .Some { value: Ffi {
-        symbols: ["vm_proton_https", "vm_proton_finish", "vm_auth_*", "vultimail_proton_call"]
+        symbols: ["vm_proton_https", "vm_proton_finish", "vm_auth_*", "vultimail_proton_call", "geteuid", "fstatfs", "memcpy", "free", "memset_s", "explicit_bzero"]
         common: Link { c_sources: [$sources], include_dirs: ["."], lib_dirs: ["."], libs: [$libs] }
         macos: Link { frameworks: ["CoreFoundation", "Security"], libs: ["resolv"] }
         linux: Link { libs: ["pthread","dl"] }
