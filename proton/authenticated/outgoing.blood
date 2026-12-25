@@ -17,7 +17,7 @@ fn outgoing_route(path: str) -> bool {
 }
 
 fn mail_bridge(auth: str, data: str, cap: u64) -> str needs { Vault } {
-    vault_call("{\"op\":\"outgoing\",\"Data\":${quoted(data)}$auth}",cap)
+    vault_call("{\"op\":\"pgp_stream\",\"Data\":${quoted(data)}$auth}",cap)
 }
 
 fn address_auth(a: Account, key: std.json.DocNode) -> str needs { Vault } {
@@ -145,7 +145,7 @@ fn submit_mail(mut a: Account,args: std.json.DocNode,sending: bool,delivery: Del
     }
     if body.len()>100000 || body.contains("\x00") { return "null" }
     let .Some(files) = prepare_uploads(mut a,args,body.len(),auth) else { return "null" }
-    let material = obj(mail_bridge(auth,"{\"Action\":\"body\",\"Text\":${quoted(body)}}",1048576))
+    let material = obj(mail_bridge(auth,"{\"Action\":\"signed_text\",\"Text\":${quoted(body)}}",1048576))
     if material.is_empty() { return "null" }
     let armored = provider_string(material.root(),"Armored")
     let key = provider_string(material.root(),"Key")

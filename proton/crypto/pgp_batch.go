@@ -26,7 +26,7 @@ type pgpBatchOutput struct {
 	Wrapped [][]byte
 }
 
-func batchRing(armor string, pass []byte) *pgp.KeyRing {
+func unlockRing(armor string, pass []byte) *pgp.KeyRing {
 	defer clear(pass)
 	if len(pass) == 0 {
 		return nil
@@ -56,7 +56,7 @@ func pgpBatch(data string) []byte {
 	if err != nil {
 		return nil
 	}
-	recipient := batchRing(input.Key, secret)
+	recipient := unlockRing(input.Key, secret)
 	if recipient == nil {
 		return nil
 	}
@@ -71,7 +71,7 @@ func pgpBatch(data string) []byte {
 			return nil
 		}
 	}
-	signer := batchRing(input.Signer, pass)
+	signer := unlockRing(input.Signer, pass)
 	if signer == nil {
 		return nil
 	}

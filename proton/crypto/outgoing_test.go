@@ -19,11 +19,11 @@ func mailFixture(t *testing.T) (*pgp.KeyRing, Request, string) {
 	t.Cleanup(func() { own.ClearPrivateParams() })
 	const pass = "fixture-private-pass"
 	key := fixture[*pgp.Key](t)(own.Lock([]byte(pass)))
-	request := Request{Op: "outgoing", PrivateKey: fixture[string](t)(key.Armor()), Passphrase: pass}
+	request := Request{Op: "pgp_stream", PrivateKey: fixture[string](t)(key.Armor()), Passphrase: pass}
 	return fixture[*pgp.KeyRing](t)(pgp.NewKeyRing(own)), request, fixture[string](t)(own.GetArmoredPublicKey())
 }
 
-func mailOp(t *testing.T, r Request, input outgoingInput) []byte {
+func mailOp(t *testing.T, r Request, input streamInput) []byte {
 	t.Helper()
 	r.Data = string(fixture[[]byte](t)(json.Marshal(input)))
 	return operation(&r)
@@ -33,7 +33,7 @@ func TestOutgoingBridge(t *testing.T) {
 	own, r, _ := mailFixture(t)
 	other, _, public := mailFixture(t)
 	const text = "Fictional message ☃"
-	body := mailOp(t, r, outgoingInput{Action: "body", Text: text})
+	body := mailOp(t, r, streamInput{Action: "signed_text", Text: text})
 	var result struct {
 		Armored   string
 		Data, Key []byte
@@ -47,13 +47,13 @@ func TestOutgoingBridge(t *testing.T) {
 	if string(plain.GetBinary()) != text {
 		t.Fatal("sender copy mismatch")
 	}
-	packet := mailOp(t, r, outgoingInput{Action: "wrap", Public: public, Key: result.Key})
+	packet := mailOp(t, r, streamInput{Action: "wrap", Public: public, Key: result.Key})
 	raw := fixture[[]byte](t)(base64.StdEncoding.DecodeString(string(packet)))
 	plain = fixture[*pgp.PlainMessage](t)(other.Decrypt(pgp.NewPGPSplitMessage(raw, result.Data).GetPGPMessage(), own, pgp.GetUnixTime()))
 	if string(plain.GetBinary()) != text {
 		t.Fatal("recipient copy mismatch")
 	}
-	if mailOp(t, r, outgoingInput{Action: "wrap", Public: r.PrivateKey, Key: result.Key}) != nil {
+	if mailOp(t, r, streamInput{Action: "wrap", Public: r.PrivateKey, Key: result.Key}) != nil {
 		t.Fatal("accepted a private recipient key")
 	}
 }
@@ -61,8 +61,8 @@ func TestOutgoingBridge(t *testing.T) {
 func TestOutgoingAttachment(t *testing.T) {
 	own, r, _ := mailFixture(t)
 	text := []byte("fixture\x00☃")
-	body := mailOp(t, r, outgoingInput{Action: "file", Data: text})
-	var file outgoingInput
+	body := mailOp(t, r, streamInput{Action: "detached_binary", Data: text})
+	var file streamInput
 	if json.Unmarshal(body, &file) != nil || len(file.Signature) == 0 {
 		t.Fatal("missing attachment")
 	}
@@ -70,8 +70,8 @@ func TestOutgoingAttachment(t *testing.T) {
 		t.Fatal("invalid signature")
 	}
 	file.Action = "open"
-	var parsed struct{ Base64 []byte }
-	if json.Unmarshal(mailOp(t, r, file), &parsed) != nil || !bytes.Equal(text, parsed.Base64) {
+	var parsed []byte
+	if json.Unmarshal(mailOp(t, r, file), &parsed) != nil || !bytes.Equal(text, parsed) {
 		t.Fatal("attachment mismatch")
 	}
 	file.Data[len(file.Data)-1] ^= 1

@@ -8,6 +8,7 @@ fn drive_encode(text:str) -> str {
 fn drive_valid_data(encoded:str) -> bool {
     if encoded=="" || encoded.len()>6990508 {return false}
     let data=std.enc.base64_decode_vec(encoded,.Standard) ?? return false
+    defer data.zeroize()
     data.len()>0 && data.len()<=5242880
 }
 
@@ -26,6 +27,7 @@ fn drive_join_blocks(chunks:Vec<str>) -> str {
     for raw in chunks {
         let encoded=std.json.decode<str>(raw) ?? return ""
         let part=std.enc.base64_decode_vec(encoded,.Standard) ?? return ""
+        defer part.zeroize()
         if part.len()>5242880-data.len() {return ""}
         data.push_bytes(part.view_of())
     }

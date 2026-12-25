@@ -1,4 +1,4 @@
-// Package main binds the Proton libraries to Blood. Drive block transfers use a separate restricted transport.
+// Package main exposes the pinned Proton SRP and OpenPGP libraries to Blood.
 package main
 
 /*
@@ -25,12 +25,12 @@ type Request struct {
 
 func operation(r *Request) []byte {
 	switch r.Op {
-	case "outgoing":
-		return outgoing(r)
+	case "pgp_stream":
+		return pgpStream(r)
 	case "pgp_batch":
 		return pgpBatch(r.Data)
-	case "drive_crypto":
-		return driveCrypto(r)
+	case "pgp_packets":
+		return pgpPackets(r)
 	case "proof":
 		if r.Version != 4 && r.Version != 3 || r.Username == "" || r.Password == "" {
 			return nil
@@ -60,35 +60,31 @@ func operation(r *Request) []byte {
 	return nil
 }
 
+func requestRing(r *Request) *pgp.KeyRing {
+	if r.Secret64 == "" {
+		return unlockRing(r.PrivateKey, []byte(r.Passphrase))
+	}
+	if r.Passphrase != "" {
+		return nil
+	}
+	pass, err := base64.StdEncoding.DecodeString(r.Secret64)
+	if err != nil {
+		clear(pass)
+		return nil
+	}
+	return unlockRing(r.PrivateKey, pass)
+}
+
 func openPacket(r *Request) []byte {
-	pass := []byte(r.Passphrase)
-	if r.Secret64 != "" {
-		decoded, err := base64.StdEncoding.DecodeString(r.Secret64)
-		if err != nil {
-			return nil
-		}
-		pass = decoded
-	}
-	defer clear(pass)
-	if len(pass) == 0 {
+	ring := requestRing(r)
+	if ring == nil {
 		return nil
 	}
-	key, err := pgp.NewKeyFromArmored(r.PrivateKey)
-	if err != nil {
-		return nil
-	}
-	unlocked, err := key.Unlock(pass)
-	if err != nil {
-		return nil
-	}
-	defer unlocked.ClearPrivateParams()
+	defer ring.ClearPrivateParams()
 	if r.Op == "unlock" {
 		return []byte("ok")
 	}
-	ring, err := pgp.NewKeyRing(unlocked)
-	if err != nil {
-		return nil
-	}
+	var err error
 	if r.Op == "pgp_rewrap" || r.Op == "pgp_countersign" {
 		return pgpContext(ring, r)
 	}
@@ -143,6 +139,7 @@ func vm_auth_result(in *C.char, n C.size_t, out *C.char, capacity C.size_t, limi
 		return 0
 	}
 	b := operation(&req)
+	defer clear(b)
 	if len(b) == 0 || len(b) > int(limit) {
 		return 0
 	}

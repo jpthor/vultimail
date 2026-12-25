@@ -161,6 +161,7 @@ priv fn login_unlock(mut a: Account, password: str,mut p:LoginProgress) -> bool 
     if salt.is_empty() { return false }
     p.stage="mailbox key unlock"
     let hash = vault_call("{\"op\":\"derive\",\"Password\":${quoted(password)},\"Salt\":${quoted(salt)}}", 64)
+    defer std.text.zeroize(mut hash)
     let pass=mailbox_secret(hash) ?? return false
     if vault_call("{\"op\":\"unlock\",\"PrivateKey\":${quoted(private)},\"Passphrase\":${quoted(pass)}}", 16) != "ok" {
         return false

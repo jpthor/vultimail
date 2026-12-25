@@ -10,17 +10,16 @@ import (
 	pgp "github.com/ProtonMail/gopenpgp/v2/crypto"
 )
 
-// A local codec and OpenPGP bridge. Blood chooses the address, route,
-// permission and whether a recipient ever receives a clear session key.
-const mailFileLimit = 5 << 20
+// Bind bounded OpenPGP streams, split packets and AES-256 key wrapping.
+const streamLimit = 5 << 20
 
-type outgoingInput struct {
+type streamInput struct {
 	Action, Text, Public         string
 	Data, Packet, Signature, Key []byte
 }
 
-func outgoing(r *Request) []byte {
-	var in outgoingInput
+func pgpStream(r *Request) []byte {
+	var in streamInput
 	if json.Unmarshal([]byte(r.Data), &in) != nil {
 		return nil
 	}
@@ -46,37 +45,17 @@ func outgoing(r *Request) []byte {
 			return nil
 		}
 		return []byte(base64.StdEncoding.EncodeToString(packet))
-	case "body", "file", "open":
+	case "signed_text", "detached_binary", "open":
 	default:
 		return nil
 	}
-	pass := []byte(r.Passphrase)
-	if r.Secret64 != "" {
-		var err error
-		pass, err = base64.StdEncoding.DecodeString(r.Secret64)
-		if err != nil {
-			return nil
-		}
-	}
-	defer clear(pass)
-	if len(pass) == 0 {
+	ring := requestRing(r)
+	if ring == nil {
 		return nil
 	}
-	key, err := pgp.NewKeyFromArmored(r.PrivateKey)
-	if err != nil {
-		return nil
-	}
-	unlocked, err := key.Unlock(pass)
-	if err != nil {
-		return nil
-	}
-	defer unlocked.ClearPrivateParams()
-	ring, err := pgp.NewKeyRing(unlocked)
-	if err != nil {
-		return nil
-	}
+	defer ring.ClearPrivateParams()
 	if in.Action == "open" {
-		if len(in.Packet) == 0 || len(in.Data) == 0 || len(in.Data) > mailFileLimit+65536 {
+		if len(in.Packet) == 0 || len(in.Data) == 0 || len(in.Data) > streamLimit+65536 {
 			return nil
 		}
 		sk, err := ring.DecryptSessionKey(in.Packet)
@@ -90,12 +69,12 @@ func outgoing(r *Request) []byte {
 		}
 		// Read to authenticated EOF before exposing bytes. Oversized expanded
 		// packets are dropped instead of being buffered unboundedly.
-		data, err := io.ReadAll(io.LimitReader(stream, mailFileLimit+1))
+		data, err := io.ReadAll(io.LimitReader(stream, streamLimit+1))
 		defer clear(data)
-		if err != nil || len(data) > mailFileLimit {
+		if err != nil || len(data) > streamLimit {
 			return nil
 		}
-		result, _ := json.Marshal(map[string]any{"base64": data})
+		result, _ := json.Marshal(data)
 		return result
 	}
 	sk, err := pgp.GenerateSessionKeyAlgo("aes256")
@@ -107,7 +86,7 @@ func outgoing(r *Request) []byte {
 	if err != nil {
 		return nil
 	}
-	if in.Action == "body" {
+	if in.Action == "signed_text" {
 		if len(in.Text) > 100000 {
 			return nil
 		}
@@ -124,7 +103,7 @@ func outgoing(r *Request) []byte {
 		result, _ := json.Marshal(map[string]any{"Armored": armored, "Data": data, "Key": sk.GetBase64Key()})
 		return result
 	}
-	if len(in.Data) == 0 || len(in.Data) > mailFileLimit {
+	if len(in.Data) == 0 || len(in.Data) > streamLimit {
 		return nil
 	}
 	plain := pgp.NewPlainMessage(in.Data)

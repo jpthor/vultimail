@@ -24,24 +24,7 @@ type driveArgs struct {
 }
 
 func driveRing(node driveKey) *pgp.KeyRing {
-	defer clear(node.Pass)
-	if node.Key == "" || len(node.Pass) == 0 {
-		return nil
-	}
-	key, err := pgp.NewKeyFromArmored(node.Key)
-	if err != nil {
-		return nil
-	}
-	unlocked, err := key.Unlock(node.Pass)
-	if err != nil {
-		return nil
-	}
-	ring, err := pgp.NewKeyRing(unlocked)
-	if err != nil {
-		unlocked.ClearPrivateParams()
-		return nil
-	}
-	return ring
+	return unlockRing(node.Key, node.Pass)
 }
 
 func driveOpen(ring *pgp.KeyRing, data string) []byte {
@@ -180,7 +163,7 @@ func pgpSealPacket(q *driveArgs, node, signer *pgp.KeyRing) []byte {
 	return driveJSON(map[string]any{"Ciphertext": block, "Signature": encrypted})
 }
 
-func driveCrypto(r *Request) []byte {
+func pgpPackets(r *Request) []byte {
 	var q driveArgs
 	if json.Unmarshal([]byte(r.Data), &q) != nil {
 		return nil

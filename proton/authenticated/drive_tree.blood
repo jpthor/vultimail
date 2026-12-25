@@ -14,7 +14,7 @@ struct DriveRow {
 fn drive_rpc(kind: str, fields: str) -> str needs { Vault } {
     let data = "{\"Kind\":${quoted(kind)},$fields}"
     let small = kind=="open"
-    vault_call("{\"op\":\"drive_crypto\",\"Data\":${quoted(data)}}", if small { 16384 } else { 8388608 })
+    vault_call("{\"op\":\"pgp_packets\",\"Data\":${quoted(data)}}", if small { 16384 } else { 8388608 })
 }
 
 fn drive_api(mut a: Account, path: str, method: str, body: str) -> str needs { Vault, ProtonCurl, std.sys.Random } {
