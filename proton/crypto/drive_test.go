@@ -38,9 +38,6 @@ func TestDriveBoundary(t *testing.T) {
 			t.Fatal("untrusted route accepted")
 		}
 	}
-	if driveCrypto(&Request{Data: `{"Kind":"join","Chunks":["IQ==","WA=="]}`}) == nil {
-		t.Fatal("block join failed")
-	}
 }
 
 // Generate ephemeral OpenPGP material only for the isolated Drive fixtures.

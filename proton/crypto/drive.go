@@ -24,7 +24,6 @@ type driveArgs struct {
 	External                     bool
 	Names                        []string
 	Packet, Block, Code, Session []byte
-	Chunks                       [][]byte
 }
 
 func driveRing(node driveKey) *pgp.KeyRing {
@@ -217,34 +216,6 @@ func driveCrypto(r *Request) []byte {
 	if json.Unmarshal([]byte(r.Data), &q) != nil {
 		return nil
 	}
-	switch q.Kind {
-	case "timestamp":
-		return driveJSON(pgp.GetUnixTime())
-	case "encode":
-		if q.Data == "" || len(q.Data) > 5<<20 {
-			return nil
-		}
-		return []byte(base64.StdEncoding.EncodeToString([]byte(q.Data)))
-	case "validate":
-		if len(q.Block) == 0 || len(q.Block) > 5<<20 {
-			return nil
-		}
-		return []byte("ok")
-	case "join":
-		if len(q.Chunks) == 0 || len(q.Chunks) > 999 {
-			return nil
-		}
-		var data []byte
-		for _, part := range q.Chunks {
-			if len(data)+len(part) > 5<<20 {
-				return nil
-			}
-			data = append(data, part...)
-		}
-		defer clear(data)
-		digest := sha256.Sum256(data)
-		return driveJSON(map[string]any{"base64": base64.StdEncoding.EncodeToString(data), "sha256": hex.EncodeToString(digest[:])})
-	}
 	node := driveRing(q.Node)
 	if node == nil {
 		return nil
@@ -278,12 +249,6 @@ func driveCrypto(r *Request) []byte {
 	case "download":
 		if len(q.Block) == 0 || len(q.Block) > 4<<20+65536 || len(q.Packet) == 0 {
 			return nil
-		}
-		if q.Hash != "" {
-			digest := sha256.Sum256(q.Block)
-			if base64.StdEncoding.EncodeToString(digest[:]) != q.Hash {
-				return nil
-			}
 		}
 		sk, err := node.DecryptSessionKey(q.Packet)
 		if err != nil {

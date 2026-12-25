@@ -43,6 +43,7 @@ fn drive_download(mut a: Account, parent: DriveNode, row: DriveRow) -> str needs
             let encrypted=drive_block(block,"")
             if encrypted=="" {return ""}
             let hash=provider_string(block,"Hash")
+            if !drive_hash_matches(encrypted,hash) {return ""}
             let raw=drive_rpc("download","\"Node\":$node,\"Packet\":${quoted(packet)},\"Hash\":${quoted(hash)},\"Block\":${quoted(encrypted)}")
             if !raw.starts_with("\"") {return ""}
             size+=raw.len()
@@ -55,7 +56,7 @@ fn drive_download(mut a: Account, parent: DriveNode, row: DriveRow) -> str needs
         if unsigned_arg(source.root(),"Size",1)!=0 {return ""}
         chunks.push(quoted(""))
     }
-    let data=drive_rpc("join","\"Chunks\":[${std.text.join(chunks,",")}]")
+    let data=drive_join_blocks(chunks)
     if !data.starts_with("{") {return ""}
     let mime=clean_text(provider_string(source.root(),"MIMEType"),400)
     "{\"name\":${quoted(row.name)},\"type\":${quoted(mime)},${data[1..data.len()]}"
@@ -83,7 +84,7 @@ fn drive_store_file(mut a: Account,path: str,encoded: str,mime: str) -> str need
 fn drive_store_in(mut a: Account,parent: DriveNode,name: str,encoded: str,mime: str) -> str needs { Vault, ProtonCurl, std.sys.Random } {
     if !a.drive_grants.contains("upload") || !drive_filename(name) || encoded=="" || encoded.len()>6990508 ||
         mime=="" || mime.len()>255 || clean_text(mime,255)!=mime {return "null"}
-    if drive_rpc("validate","\"Block\":${quoted(encoded)}")!="ok" {return "null"}
+    if !drive_valid_data(encoded) {return "null"}
     let .Some(rows)=drive_children(mut a,parent) else {return "null"}
     for row in rows {if filter_fold(row.name)==filter_fold(name) {return "null"}}
     let base="/drive/shares/${parent.share}"
@@ -130,7 +131,7 @@ fn drive_store_in(mut a: Account,parent: DriveNode,name: str,encoded: str,mime: 
     r#"{"created":true}"#
 }
 
-fn drive_upload(mut a: Account,op: str,args: std.json.DocNode) -> str needs { Vault, ProtonCurl, std.sys.Random } {
+fn drive_upload(mut a: Account,op: str,args: std.json.DocNode) -> str needs {std.sys.Clock, Vault, ProtonCurl, std.sys.Random } {
     let path=provider_string(args,"path")
     if op=="copy_file" {
         if !owner_fields(args,["source","path","sha256"]) {return "null"}
@@ -146,12 +147,12 @@ fn drive_upload(mut a: Account,op: str,args: std.json.DocNode) -> str needs { Va
     if args.get("content") is .Some(v) && !v.is_null() && (!v.is_str() || text=="") {return "null"}
     if args.get("content_base64") is .Some(v) && !v.is_null() && (!v.is_str() || encoded=="") {return "null"}
     if (text=="")== (encoded=="") {return "null"}
-    if text!="" {encoded=drive_rpc("encode","\"Data\":${quoted(text)}")}
+    if text!="" {encoded=drive_encode(text)}
     let mime=if text!="" {"text/plain"} else {"application/octet-stream"}
     let tag=provider_string(args,"etag")
     if tag!="" {
         if !drive_permitted(a.drive_grants,"snapshot_file") || encoded.len()>6990508 ||
-           drive_rpc("validate","\"Block\":${quoted(encoded)}")!="ok" {return "null"}
+           !drive_valid_data(encoded) {return "null"}
         return drive_replace(mut a,path,tag,encoded,mime)
     }
     drive_store_file(mut a,path,encoded,mime)

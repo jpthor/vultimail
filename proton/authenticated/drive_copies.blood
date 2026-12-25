@@ -170,7 +170,7 @@ fn version_prefix(path:str) -> str {
     "${fixture_digest(encoded)}-"
 }
 
-fn drive_versions(mut a:Account,op:str,args:std.json.DocNode) -> str needs { Vault, ProtonCurl, std.sys.Random } {
+fn drive_versions(mut a:Account,op:str,args:std.json.DocNode) -> str needs {std.sys.Clock, Vault, ProtonCurl, std.sys.Random } {
     let versions="VultiMail Versions"
     let tag=provider_string(args,"etag")
     if op=="restore_file_version" {
@@ -209,7 +209,8 @@ fn drive_versions(mut a:Account,op:str,args:std.json.DocNode) -> str needs { Vau
     let data=obj(reviewed_copy(mut a,path,tag))
     if data.is_empty() {return "null"}
     let nonce=owner_nonce() ?? return "null"
-    let stamp=std.json.decode<u64>(drive_rpc("timestamp",r#""Data":"""#)) ?? return "null"
+    let stamp=mail_now_ms()/1000
+    if stamp==0 {return "null"}
     let name="$prefix$stamp-${nonce[0..16]}"
     if !found {
         let create=obj(r#"{"name":"VultiMail Versions"}"#)

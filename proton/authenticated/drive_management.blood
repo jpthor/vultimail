@@ -97,10 +97,11 @@ priv fn transfer_link(mut a:Account,path:str,dest:str,tag:str,directory:bool) ->
     drive_success(drive_api(mut a,"$route/move","PUT",body),item.row.id)
 }
 
-fn drive_replace(mut a:Account,path:str,tag:str,encoded:str,mime:str) -> str needs { Vault, ProtonCurl, std.sys.Random } {
+fn drive_replace(mut a:Account,path:str,tag:str,encoded:str,mime:str) -> str needs {std.sys.Clock, Vault, ProtonCurl, std.sys.Random } {
     if reviewed_link(mut a,path,tag,false).is_none() {return "null"}
     let nonce=owner_nonce() ?? return "null"
-    let stamp=std.json.decode<u64>(drive_rpc("timestamp",r#""Data":"""#)) ?? return "null"
+    let stamp=mail_now_ms()/1000
+    if stamp==0 {return "null"}
     let previous="VultiMail Versions/${version_prefix(path)}$stamp-${nonce[0..16]}"
     if support_folder(mut a,"VultiMail Versions",true)!=.Some(true) {return "null"}
     if !transfer_link(mut a,path,previous,tag,false) {return "null"}

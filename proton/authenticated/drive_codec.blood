@@ -1,0 +1,47 @@
+namespace proton
+
+fn drive_encode(text:str) -> str {
+    if text=="" || text.len()>5242880 {return ""}
+    std.enc.base64_str(text,.Standard)
+}
+
+fn drive_valid_data(encoded:str) -> bool {
+    if encoded=="" || encoded.len()>6990508 {return false}
+    let data=std.enc.base64_decode_vec(encoded,.Standard) ?? return false
+    data.len()>0 && data.len()<=5242880
+}
+
+fn drive_hash_matches(encoded:str,hash:str) -> bool {
+    if hash=="" {return true}
+    let block=std.enc.base64_decode_vec(encoded,.Standard) ?? return false
+    std.enc.base64_str(std.crypto.sha256(block.view_of()),.Standard)==hash
+}
+
+// Each block has its own base64 padding. Decode before joining, then
+// calculate the whole-file digest over the exact plaintext bytes.
+fn drive_join_blocks(chunks:Vec<str>) -> str {
+    if chunks.is_empty() || chunks.len()>999 {return ""}
+    let data=std.bytes.Bytes.new()
+    defer data.zeroize()
+    for raw in chunks {
+        let encoded=std.json.decode<str>(raw) ?? return ""
+        let part=std.enc.base64_decode_vec(encoded,.Standard) ?? return ""
+        if part.len()>5242880-data.len() {return ""}
+        data.push_bytes(part.view_of())
+    }
+    let digest=std.enc.hex_32(std.crypto.sha256(data.view_of()))
+    let joined=std.enc.base64_str(data.view_of(),.Standard)
+    "{\"base64\":\"$joined\",\"sha256\":\"$digest\"}"
+}
+
+test "Drive reassembles padded chunks and validates block hashes" {
+    let joined=obj(drive_join_blocks([quoted("IQ=="),quoted("WA==")]))
+    assert provider_string(joined.root(),"base64")=="IVg="
+    assert provider_string(joined.root(),"sha256")==fixture_digest("!X")
+    assert drive_join_blocks([])==""
+    assert drive_join_blocks([quoted("!bad")])==""
+    assert !drive_valid_data("===")
+    assert drive_valid_data(drive_encode("☃"))
+    assert drive_hash_matches("YQ==","ypeBEsobvcr6wjGzmiPcTaeG7/gUfE5yuYB3ha/uSLs=")
+    assert !drive_hash_matches("Yg==","ypeBEsobvcr6wjGzmiPcTaeG7/gUfE5yuYB3ha/uSLs=")
+}

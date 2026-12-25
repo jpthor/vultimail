@@ -190,7 +190,7 @@ fn drive_change(mut a: Account, op: str, args: std.json.DocNode) -> str needs { 
     "null"
 }
 
-fn drive_request(mut a: Account, op: str, args: std.json.DocNode) -> str needs { Vault, ProtonCurl, std.sys.Random } {
+fn drive_request(mut a: Account, op: str, args: std.json.DocNode) -> str needs {std.sys.Clock, Vault, ProtonCurl, std.sys.Random } {
     if a.failed || a.drive_root=="" || !drive_permitted(a.drive_grants,op) {return "null"}
     if drive_tree_op(op) {return drive_manage_tree(mut a,op,args)}
     match op {

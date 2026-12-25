@@ -13,7 +13,7 @@ struct DriveRow {
 
 fn drive_rpc(kind: str, fields: str) -> str needs { Vault } {
     let data = "{\"Kind\":${quoted(kind)},$fields}"
-    let small = kind=="open" || kind=="validate" || kind=="timestamp"
+    let small = kind=="open"
     vault_call("{\"op\":\"drive_crypto\",\"Data\":${quoted(data)}}", if small { 16384 } else { 8388608 })
 }
 
@@ -111,7 +111,7 @@ fn drive_root_node(mut a: Account) -> Option<DriveNode> needs { Vault, ProtonCur
         while ki.next(keys) is .Some(key) {
             if unsigned_arg(key,"Active",1)!=1 {continue}
             let token=provider_string(key,"Token")
-            let secret=if token=="" { drive_rpc("encode","\"Data\":${quoted(a.pass)}") } else {
+            let secret=if token=="" { drive_encode(a.pass) } else {
                 with_user(a,token,provider_string(key,"Signature"),true)
             }
             let signer=drive_key(provider_string(key,"PrivateKey"),secret)
