@@ -13,7 +13,7 @@ sed 's/^pub fn main(/fn worker_main(/' blood/main.blood > "$stage/main.blood"
 sed 's/^namespace proton$/namespace vultimail/' proton/blood/aliases.blood > "$stage/aliases.blood"
 cp proton/aliases/*.blood "$stage/"
 case ${1:-} in
-    --mock) cp proton/aliases/mock.c "$stage/http.c"; out="$out-mock"; libs=''; sources='"http.c"' ;;
+    --mock) cp proton/aliases/mock.c "$stage/"; out="$out-mock"; libs=''; sources='"mock.c"' ;;
     "") sources=''
         http_dir=proton/vmhttp
         "$http_dir/build.sh"

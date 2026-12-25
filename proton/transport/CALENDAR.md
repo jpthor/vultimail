@@ -1,10 +1,10 @@
 # Native calendar writes and invitations
 
 The Blood owner handles calendar selection, timing, approval, serialization
-and delivery. The Go bridge uses the existing PGP library to verify earlier
-cards and sign and encrypt replacements. It also wraps the shared session
-key for newly added internal attendees. API requests and device writes
-never supply a session key.
+and delivery. It validates earlier card layouts and selects the packets to
+verify, sign, encrypt or wrap for each recipient. The Go bindings call
+Proton's OpenPGP library and keep the session key inside a single operation.
+API requests and device writes never supply a session key.
 
 ## Approval and delivery
 

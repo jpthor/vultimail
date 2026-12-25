@@ -17,6 +17,7 @@ for path in README.md ENROLLMENT.md CONNECTOR.md mcp.example.json Caddyfile \
     [[ -s $path ]] || fail "$path"
 done
 [[ -z $(find . ! -type f ! -type d -print -quit) ]] || fail "unexpected file type"
+[[ -z $(find . -type f \( -iname '*.c' -o -iname '*.h' -o -iname '*.go' -o -iname '*.blood' \) -print -quit) ]] || fail "source code in binary bundle"
 # Include every regular file exactly once. The manifest cannot include itself.
 find . -type f ! -path ./SHA256SUMS -print | sed 's|^./||' | sort | \
     diff -u - <(cut -c67- SHA256SUMS | sort)

@@ -8,6 +8,15 @@ case "$(uname -sm)" in
     'Linux aarch64') arch=arm64; machine=b700 ;;
     *) exit 2 ;;
 esac
+# Also check extracted source releases with no Git metadata. Generated headers
+# and dependency caches belong to the toolchains, outside the application.
+find blood dav-blood native proton tests -type d \( -name .blood -o -path proton/build \) -prune \
+    -o \( -type f -o -type l \) -print0 | native/check-sources.sh
+production_packages=$(GOWORK=off go -C proton/crypto list -mod=readonly -deps .)
+if grep -Fxq 'vultimail.local/proton/crypto/internal/interop' <<<"$production_packages"; then
+    echo 'The production crypto bridge includes the SQLite test adapter.' >&2
+    exit 1
+fi
 mkdir -p dist
 stage=$(mktemp -d dist/.native.XXXXXXXX)
 trap 'rm -rf -- "$stage"' EXIT

@@ -33,8 +33,10 @@ catalog and dispatch coverage. They cannot establish live provider behavior.
   automatically.
 * Legacy maintenance scripts and the full Python SDK are outside the
   discovery test. The native release contains no Python. Blood implements
-  policy and protocol logic with Go and C bindings, Blood HTTP, OpenSSL, Blood bsqlite,
-  GnuPG and system tools. See the [installation requirements](README.md).
+  access policy, protocol handling, session persistence and DAV invitation
+  storage. The owner links Go bindings for Proton cryptography. The suite
+  uses OpenSSL, Blood bsqlite, GnuPG and system tools. See the
+  [installation requirements](README.md).
 * Real account login, encrypted persistence with the owner's GPG key,
   provider delivery and phone interoperability remain unverified. Keep
   the existing service available until the owner validates the required

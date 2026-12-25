@@ -39,38 +39,26 @@ for file in ../blood/*.blood; do
     esac
     cp "$file" "$stage/"
 done
-cp response.h ../../dav-blood/package.lock https*.blood ../authenticated/*.blood "$stage/"
+cp ../../dav-blood/package.lock https*.blood ../authenticated/*.blood "$stage/"
 # Share the pure UTC recurrence parser and interval arithmetic with DAV.
 sed "1s/namespace davpilot/namespace proton/" ../../dav-blood/calendar.blood > "$stage/calendar.blood"
 sed "1s/namespace davpilot/namespace proton/" ../../dav-blood/timezone.blood > "$stage/timezone.blood"
 sed "1s/namespace davpilot/namespace proton/" ../../dav-blood/vcard.blood > "$stage/vcard.blood"
 sources=""
-shopt -s nullglob
-for file in ../authenticated/*.c; do
-    if "$mock"; then
-        { echo '#define VM_MOCK 1'; cat "$file"; } > "$stage/$(basename "$file")"
-    else
-        cp "$file" "$stage/"
-    fi
-    sources="${sources:+$sources, }\"$(basename "$file")\""
-done
-for file in ../authenticated/*.h; do cp "$file" "$stage/"; done
 if "$mock"; then
     out="$out-mock"
     cp ../authenticated/fixtures/protect.blood "$stage/protect.blood"
     cp ../authenticated/fixtures/drive_io.blood "$stage/drive_io.blood"
     cp ../authenticated/fixtures/member_post.blood "$stage/member_post.blood"
-    cp upload_mock.c "$stage/"
-    sources="${sources:+$sources, }\"upload_mock.c\""
-    cp mock.c "$stage/"
-    sources="$sources, \"mock.c\""
+    cp response.h mock.c upload_mock.c "$stage/"
+    sources='"upload_mock.c", "mock.c"'
     (cd ../crypto && GOFLAGS= GOWORK=off go build -mod=readonly -tags vmfixture -buildmode=c-archive -o "$outdir/libvmcryptomock.a" .)
-    cp ../build/libvmcryptomock.{a,h} "$stage/"
+    cp ../build/libvmcryptomock.a "$stage/"
     libs='"vmcryptomock", "vmdb", "m"'
 else
     (cd ../authenticated/tty && blood check && blood build ownertty --emit staticlib --rt-prefix ownertty --release -o "$stage/libownertty.a")
     (cd ../crypto && GOFLAGS= GOWORK=off go build -mod=readonly -buildmode=c-archive -o "$outdir/libvmcrypto.a" .)
-    cp ../build/libvmcrypto.{a,h} "$stage/"
+    cp ../build/libvmcrypto.a "$stage/"
     http_dir=../vmhttp
     source "$http_dir/link.sh"
     libs="\"ownertty\", \"vmcrypto\", \"vmdb\", $http_libs"

@@ -19,7 +19,8 @@ tests/check_auth.sh
 The second script runs Blood verification, generated tests,
 fuzz cases, release and AddressSanitizer tests and builds two executables.
 Only `proton/build/vultimail-auth-mock` runs in integration tests. Its
-transport and storage are replaced at link time. The fixture supplies
+transport and session encryption are replaced at build time. The same Blood
+file locking and atomic publication code runs in both builds. The fixture supplies
 ephemeral keys and a synthetic SRP peer. Never install the mock binary.
 To compile the real executable alone, run `proton/transport/build.sh`.
 See [transport](transport/README.md).

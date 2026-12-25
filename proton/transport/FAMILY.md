@@ -54,8 +54,10 @@ origin. Preserve the binary body, Content-Type and Content-Length. Limit the
 body to 4096 bytes, rate limit requests and keep proof data out of logs.
 Use the [browser setup gateway](../../dav-blood/README.md#private-browser-approval) or serve instructions at the origin root separately.
 
-`.members.sqlite` stores pending labels. The issuer and receiver retain
-the previous SQLite schemas. Secure any existing databases as mode 0600
+`.members.sqlite` stores pending labels. Both the issuer and the receiver
+use Blood bsqlite and Blood's Ed25519 implementation. The issuer keeps its
+signing seed in the private issuer database. The receiver uses the public
+key only. Both retain the previous SQLite schemas. Secure any existing databases as mode 0600
 before reuse. Both databases must belong to their respective service users.
 The receiver counts configured and pending members together, up to 16.
 Rechecking the same email returns its existing label.

@@ -1,7 +1,7 @@
 name: Native Linux
 on:
   push:
-    branches: [blood/native-proton-dav]
+    branches: [main, blood/native-proton-dav]
     paths-ignore: ['benchmarks/*.jsonl', 'benchmarks/*.md']
   pull_request:
   workflow_dispatch:
@@ -39,8 +39,9 @@ jobs:
           echo "${{ matrix.sha }}  $RUNNER_TEMP/blood.tar.gz" | sha256sum --check
           tar -xzf "$RUNNER_TEMP/blood.tar.gz" -C "$RUNNER_TEMP/blood"
           echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
-      - name: Build from the Python-free native source distribution
+      - name: Check application sources and build the native distribution
         run: |
+          git ls-files -z | native/check-sources.sh
           if git ls-files | grep -E '(^deploy/vultidav/|\.(py|pyc|whl|pex|pyz)$)'; then
             echo 'Legacy deployment or Python artifacts found in the native tree.' >&2
             exit 1

@@ -19,11 +19,16 @@ The first build fetches dependencies. Run as a regular user from the repository 
 ```
 
 The archive contains a Blood installer, four native service programs, the import and backup utility,
-the Blood stdio relay, systemd units, licenses, a staging script and a sample
-TLS proxy configuration. The DAV server generates its own QR codes.
+the stdio relay, the container supervisor, systemd units, licenses, a staging script
+and a sample TLS proxy configuration. The DAV server generates its own QR codes.
 DAV uses pinned Blood bsqlite for SQLite files and Blood time for TZif rules.
 The sqlite3 CLI is used only to check database compatibility during testing.
 The release links OpenSSL statically. Blood std.compress handles gzip and deflate.
+The build checks the source tree for unexpected C files. The remaining C files
+support offline tests, including mock transports and terminal checks. The owner
+links a Go archive for Proton's SRP and OpenPGP operations. A C toolchain is
+still required for cgo and the tests. Installing a prebuilt archive requires
+no compiler on the target host.
 The release check rejects shared third-party libraries in all eight executables.
 Rebuild and redeploy when those libraries receive security updates.
 Python is absent from the application and runtime.

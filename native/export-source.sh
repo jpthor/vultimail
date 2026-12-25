@@ -2,6 +2,7 @@
 # Export only the tracked sources needed by the native release build.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+git ls-tree -r -z --name-only HEAD | native/check-sources.sh
 mkdir -p dist
 out=dist/vultimail-native-source.tar.gz
 tmp=$(mktemp -d dist/.source.XXXXXXXX)

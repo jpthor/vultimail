@@ -1,10 +1,10 @@
 # Authenticated transport
 
 The owner uses Blood HTTP framing and bounded gzip and deflate decoding.
-Blood manages DNS deadlines, sockets and retries around the OpenSSL TLS API. The Go archive
-integrates Proton's SRP and OpenPGP libraries, and connects protected
-session storage to the owner's GPG environment in the real build. No
-Python interpreter is needed to build or run either owner variant.
+Blood manages DNS deadlines, sockets, connection reuse and TLS through
+OpenSSL. It also holds the owner lock, reads the private policy and streams
+session records through GnuPG. The Go archive integrates Proton's SRP and
+OpenPGP libraries. Neither owner variant needs Python to build or run.
 
 ## Build variants
 
@@ -17,9 +17,10 @@ proton/transport/build.sh --mock --check
 proton/transport/build.sh
 ```
 
-* The first command builds `proton/build/vultimail-auth-mock`. Only this
-  binary uses `mock.c` and the `vmfixture` Go tag. Mock data is synthetic
-  and its storage is unencrypted. Never use it with real accounts.
+* The first command builds `proton/build/vultimail-auth-mock`. Its C fixtures
+  simulate API calls and uploads. The `vmfixture` Go tag enables the synthetic
+  sign-in peer. This build stores synthetic session records unencrypted.
+  Never use it with real accounts.
 * The second command builds `proton/build/vultimail-auth`. It uses
   the Blood HTTPS implementation in `proton/vmhttp`. The production binary cannot switch
   to the mock transport or the in-process enrollment peer at runtime.
