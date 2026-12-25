@@ -61,6 +61,12 @@ fn mutation_error(obj:std.json.DocNode) -> str {
         "filter-state" => "filter status or staged rule",
         "calendar-bootstrap" => "calendar bootstrap",
         "calendar-member-or-key" => "calendar membership or key",
+        "contact-snapshot" => "contact changed since review, refresh the snapshot including group changes",
+        "contact-signature" => "contact signature verification",
+        "contact-recheck" => "contact changed or unavailable during final check",
+        "contact-delete" => "contact deletion acknowledgement",
+        "calendar-snapshot" => "calendar event changed or unavailable",
+        "calendar-state" => "calendar state unavailable",
         "calendar-validation" => "calendar validation or signing",
         "calendar-sync" => "calendar sync",
         "drive-transport" => "Drive transport",
@@ -73,11 +79,17 @@ fn mutation_error(obj:std.json.DocNode) -> str {
     let code=number(obj,"code",0)
     if http>=400 && http<=599 {detail.push(", HTTP $http")}
     if code>0 && code<1000000 && code!=1000 && code!=1001 {detail.push(", Proton code $code")}
+    if code==2501 && (reason=="Drive delete" || reason=="Drive acknowledgement") {
+        detail.push(", resource not found). Re-list the parent and check the recovery folder before any further action.")
+        return detail
+    }
     detail.push("). Verify state before retrying.")
     detail
 }
 
 test "write failures expose only fixed categories and bounded codes" {
+    let missing=std.json.Doc.parse(r#"{"write_error":"drive-acknowledgement","code":2501,"Error":"sensitive"}"#)?
+    assert mutation_error(missing.root()).contains("resource not found") && !mutation_error(missing.root()).contains("sensitive")
     let bad=std.json.Doc.parse(r#"{"write_error":"private","http":999,"code":1000000}"#)?
     assert mutation_error(bad.root())=="Write unconfirmed (unknown). Verify state before retrying."
     let ok=std.json.Doc.parse(r#"{"write_error":"calendar-sync","http":422,"code":2011,"Error":"private"}"#)?

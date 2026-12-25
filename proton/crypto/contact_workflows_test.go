@@ -304,3 +304,24 @@ func TestTypedContactCreate(t *testing.T) {
 		t.Fatalf("lost category: %v", got)
 	}
 }
+
+func TestGroupedContactDelete(t *testing.T) {
+	dir, write, call := startContactFixture(t, record{"contacts": true, "worker_contacts": true, "contact_grants": []string{"contact_details", "contact_edit", "groups"}})
+	id := call("find_duplicate_contacts", record{})["items"].([]any)[0].(record)["contacts"].([]any)[0]
+	row := mailRecord(t, dir, "contact.json")
+	request := record{"contact_id": id, "snapshot": call("get_contact", record{"contact_id": id})["snapshot"]}
+	row["Contact"].(record)["ContactEmails"] = []record{{"ID": "a", "LabelIDs": []string{"grp"}}}
+	write("contact.json", row)
+	if got := call("delete_contact", request); got["write_error"] != "contact-snapshot" {
+		t.Fatal("stale group snapshot", got)
+	}
+	noMailMutation(t, dir, "contact_delete")
+	request["snapshot"] = call("get_contact", record{"contact_id": id})["snapshot"]
+	write("contact_delete.json", record{"Code": 1001, "Responses": []record{{"ID": "c1", "Error": nil, "Response": record{"Code": 1000, "Error": nil}}}})
+	if call("delete_contact", request)["deleted"] != true {
+		t.Fatal("fresh grouped contact rejected")
+	}
+	if ids := mailRecord(t, dir, "contact_delete.request")["IDs"].([]any); len(ids) != 1 || ids[0] != "c1" {
+		t.Fatal("wrong target")
+	}
+}

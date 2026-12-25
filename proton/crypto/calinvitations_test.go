@@ -179,7 +179,7 @@ func TestCalendarInvitations(t *testing.T) {
 
 func TestPlainCalendarWrites(t *testing.T) {
 	const sender = "fixture@example.invalid"
-	policy := record{"calendar_id": "fixture-calendar", "worker_calendar": true, "worker_event_create": true, "worker_event_edit": true}
+	policy := record{"calendar_id": "fixture-calendar", "worker_calendar": true, "worker_event_create": true, "worker_event_edit": true, "worker_event_delete": true}
 	dir, save, call := startContactFixture(t, policy, func(write func(string, record), ring *pgp.KeyRing) {
 		pass := []byte("synthetic-pass")
 		k := fixture[*pgp.Key](t)(pgp.GenerateKey("calendar", sender, "x25519", 0))
@@ -197,8 +197,64 @@ func TestPlainCalendarWrites(t *testing.T) {
 		{"create_event", record{"calendar": "default", "title": "Test", "start": "20261224T100000", "end": "20261224T103000", "timezone": "Asia/Dubai"}},
 		{"save_event", record{"calendar": "default", "path": "", "etag": "", "icalendar": "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:fixture\r\nDTSTAMP:20261224T090000Z\r\nDTSTART:20261224T100000Z\r\nDTEND:20261224T103000Z\r\nSUMMARY:Test\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"}},
 	} {
-		if got := call(tc.op, tc.args); got["path"] == nil {
-			t.Errorf("%s failed: %v", tc.op, got)
+		got := call(tc.op, tc.args)
+		if got["path"] == nil {
+			t.Fatalf("%s failed: %v", tc.op, got)
+		}
+		if tc.op == "create_event" && tc.args["timezone"] == nil {
+			file := filepath.Join(dir, "event_sync.request")
+			event := mailRecord(t, dir, "event_sync.request")["Events"].([]any)[0].(record)["Event"].(record)
+			event["ID"], event["CalendarID"] = "e1", "fixture-calendar"
+			event["StartTime"], event["EndTime"] = 1798106400, 1798108200
+			event["SharedEvents"] = event["SharedEventContent"]
+			delete(event, "SharedEventContent")
+			event["AttendeesEvents"] = []record{}
+			event["AttendeesInfo"] = record{"Attendees": []record{}, "MoreAttendees": 0}
+			save("event.json", record{"Code": 1000, "Event": event})
+			handle := got["path"]
+			previous := call("get_event", record{"event_id": handle})
+			if previous["snapshot"] == nil {
+				t.Fatal("read back failed")
+			}
+			change := record{"event_id": handle, "snapshot": previous["snapshot"], "title": "Changed"}
+			if err := os.Remove(file); err != nil {
+				t.Fatal(err)
+			}
+			for _, info := range []record{
+				{"Attendees": []record{{"Email": "guest@example.invalid"}}, "MoreAttendees": 0},
+				{"Attendees": []record{}, "MoreAttendees": 1},
+				{"Attendees": []record{}},
+			} {
+				event["AttendeesInfo"] = info
+				save("event.json", record{"Code": 1000, "Event": event})
+				if result := call("update_event", change); result["write_error"] != "calendar-validation" {
+					t.Fatal("unsafe attendee metadata", result)
+				}
+				noMailMutation(t, dir, "event_sync")
+			}
+			event["AttendeesInfo"] = record{"Attendees": []record{}, "MoreAttendees": 0}
+			save("event.json", record{"Code": 1000, "Event": event})
+			if result := call("update_event", change); result["path"] != handle {
+				t.Fatal("update failed", result)
+			}
+			if err := os.Remove(file); err != nil {
+				t.Fatal(err)
+			}
+			raw := call("read_event", record{"path": handle})
+			updated := strings.Replace(raw["content"].(string), "SUMMARY:Test", "SUMMARY:Edited", 1)
+			if updated == raw["content"] {
+				t.Fatal("missing summary")
+			}
+			if result := call("save_event", record{"calendar": "default", "path": handle, "etag": raw["etag"], "icalendar": updated}); result["path"] != handle {
+				t.Fatal("save edit failed", result)
+			}
+			if err := os.Remove(file); err != nil {
+				t.Fatal(err)
+			}
+			delete(change, "title")
+			if result := call("delete_event", change); result["deleted"] != true {
+				t.Fatal("delete failed", result)
+			}
 		}
 		if err := os.Remove(filepath.Join(dir, "event_sync.request")); err != nil {
 			t.Fatal(err)

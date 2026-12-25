@@ -217,7 +217,14 @@ fn solo_event(event: std.json.DocNode, cal: str, id: str, child:bool) -> bool {
     if provider_string(event,"ID")!=id || provider_string(event,"CalendarID")!=cal ||
        unsigned_arg(event,"IsOrganizer",0)!=1 || provider_string(event,"SharedKeyPacket")=="" { return false }
     if !child && event.get("RecurrenceID") is .Some(value) && !value.is_null() { return false }
-    for key in ["AttendeesEvents","Attendees","Notifications","MoreAttendees","AttendeesInfo","ParentID"] {
+    // Proton returns the attendee envelope even on personal events.
+    // Accept only an explicitly empty list with no hidden guests.
+    if event.get("AttendeesInfo") is .Some(info) && !info.is_null() && info.encode()!="{}" {
+        if !info.is_object() || !owner_fields(info,["Attendees","MoreAttendees"]) {return false}
+        let .Some(rows)=info.get("Attendees") else {return false}
+        if !rows.is_array() || rows.len()!=0 || unsigned_arg(info,"MoreAttendees",1)!=0 {return false}
+    }
+    for key in ["AttendeesEvents","Attendees","Notifications","MoreAttendees","ParentID"] {
         if event.get(key) is .Some(v) && !v.is_null() && v.encode()!="[]" && v.encode()!="{}" &&
             v.encode()!="0" && v.encode()!="false" && v.encode()!="\"\"" { return false }
     }
@@ -296,7 +303,7 @@ fn calendar_commit(mut a: Account, args: std.json.DocNode, worker: bool, invitat
     let cal = a.calendar.clone()
     let bootstrap = fetch(mut a,"/calendar/v1/$cal/bootstrap")
     let doc = obj(bootstrap)
-    let report=worker && invitation.is_none() && create
+    let report=worker && invitation.is_none()
     if doc.is_empty() {
         if report {return write_failure("calendar-bootstrap",0,"")}
         return CAL_LOST
@@ -568,8 +575,9 @@ fn calendar_mcp(mut a: Account, args: std.json.DocNode) -> str needs {std.os.Lib
     let change = obj("{\"account_identity\":\"$account\",\"calendar_identity\":\"$pin\",\"uid\":${quoted(uid)},\"path\":${quoted(path)},\"expected\":${quoted(expected)},\"content\":${quoted(content)}}")
     if change.is_empty() { return "null" }
     let result = calendar_commit(mut a,change.root(),true,.None)
-    if path=="" && result==CAL_INVALID {return write_failure("calendar-validation",0,"")}
-    if result==CAL_INVALID || result==CAL_LOST || result==CAL_STALE { return "null" }
+    if result==CAL_INVALID {return write_failure("calendar-validation",0,"")}
+    if result==CAL_STALE {return write_failure("calendar-snapshot",0,"")}
+    if result==CAL_LOST {return write_failure("calendar-state",0,"")}
     if op=="create_event" || op=="update_event" {
         let saved = obj(result)
         if saved.is_empty() { return "null" }

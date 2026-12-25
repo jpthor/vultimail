@@ -38,7 +38,7 @@ fn contact_commit(mut a:Account,id:str,tag:str,cards:str) -> bool needs { Vault,
     a.contact_cache=ContactCache {}
     let reply=proton_write_contact(a.uid,a.access,id,cards)
     if mail_committed(reply,id) {return true}
-    a.fetch_error=read_failure(reply)
+    a.fetch_error=if cards=="" {write_failure("contact-delete",reply.status,reply.body)} else {read_failure(reply)}
     false
 }
 

@@ -119,10 +119,15 @@ fn contact_dispatch(mut a:Account,op:str,args:std.json.DocNode) -> str needs { V
     if op=="get_contact" {return contact_details(card.body,card.tag)}
     if op=="read_contact" {return "{\"path\":${quoted(handle)},\"content\":${quoted(card.body)},\"etag\":${quoted(card.tag)}}"}
     let expected=provider_string(args,if typed {"snapshot"} else {"etag"})
+    let deleting=op=="delete_contact" || op=="delete_resource"
     if !std.crypto.ct_eq(card.tag,expected) {
+        if deleting {return write_failure("contact-snapshot",0,"")}
         return if op=="save_contact" {r#"{"contact_error":"ContactConflict"}"#} else {"null"}
     }
-    if !verify_card_pair(a,card.raw) {return "null"}
+    if !verify_card_pair(a,card.raw) {
+        if deleting {return write_failure("contact-signature",0,"")}
+        return "null"
+    }
     let cards=""
     if op=="save_contact" || op=="update_contact" {
         let next=if typed { contact_patch(card.body,args) } else {provider_string(args,"vcard")}
@@ -131,7 +136,14 @@ fn contact_dispatch(mut a:Account,op:str,args:std.json.DocNode) -> str needs { V
         cards=seal_cards(a,public,private)
         if cards=="" {return "null"}
     } else if op!="delete_contact" && op!="delete_resource" {return "null"}
-    if !contact_commit(mut a,id,card.tag,cards) {return "null"}
+    if !contact_commit(mut a,id,card.tag,cards) {
+        if deleting {
+            let failure=obj(a.fetch_error)
+            if !failure.is_empty() && failure.root().get("write_error").is_some() {return failure.root().encode()}
+            return write_failure("contact-recheck",0,"")
+        }
+        return "null"
+    }
     if op=="save_contact" {return "{\"path\":${quoted(handle)}}"}
     if op=="update_contact" {return r#"{"updated":true}"#}
     r#"{"deleted":true}"#
