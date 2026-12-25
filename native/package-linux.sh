@@ -12,7 +12,25 @@ esac
 # and dependency caches belong to the toolchains, outside the application.
 find blood dav-blood native proton tests -type d \( -name .blood -o -path proton/build \) -prune \
     -o \( -type f -o -type l \) -print0 | native/check-sources.sh
+# This package exists solely to expose the upstream APIs through cgo.
+# The owner must not start compiling fixture or provider logic into it.
+bridge_sources=$(GOWORK=off go -C proton/crypto list -mod=readonly \
+    -f '{{range .GoFiles}}{{println .}}{{end}}{{range .CgoFiles}}{{println .}}{{end}}' .)
+if [[ $bridge_sources != binding.go ]]; then
+    echo 'Unexpected production Go source in the Proton library binding.' >&2
+    exit 1
+fi
 production_packages=$(GOWORK=off go -C proton/crypto list -mod=readonly -deps .)
+# Keep network, process, filesystem and provider policy out of the adapter.
+imports=$(GOWORK=off go -C proton/crypto list -mod=readonly -f '{{range .Imports}}{{println .}}{{end}}' .)
+while IFS= read -r module; do
+    case "$module" in
+        C|bytes|crypto/rand|encoding/base64|encoding/json|io|runtime/cgo|sync|unicode/utf8|unsafe|\
+        github.com/ProtonMail/go-crypto/openpgp/packet|github.com/ProtonMail/go-srp|\
+        github.com/ProtonMail/gopenpgp/v2/crypto) ;;
+        *) printf 'Unexpected direct dependency of Proton binding %q\n' "$module" >&2; exit 1 ;;
+    esac
+done <<<"$imports"
 if grep -Fxq 'vultimail.local/proton/crypto/internal/interop' <<<"$production_packages"; then
     echo 'The production crypto bridge includes the SQLite test adapter.' >&2
     exit 1

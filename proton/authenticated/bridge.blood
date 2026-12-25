@@ -135,3 +135,23 @@ fn vault_call(json:str,limit:u64)->str needs {CryptoBridge} {
     defer out.zeroize()
     out.to_str() ?? ""
 }
+
+test "library handles are scoped, typed and never copy a partial result" {
+    provide {CryptoBridge} {
+        let p=CryptoBridge.create()
+        assert p!=0
+        let value=pgp_value(p,"a\x00b")
+        assert value!=0 && pgp_len(p,value)==3
+        assert pgp_text(p,value)=="a\x00b"
+        let short=[42u8;2]
+        assert CryptoBridge.copy(p,value,mut short)==0
+        assert short[0]==42 && short[1]==42
+        assert pgp(p,"armor",value,0,0)==0
+        assert pgp(p,"unknown",value,0,0)==0
+        assert pgp(p,"base64",0,0,0)==0
+        assert pgp_b64(p,value)=="YQBi"
+        CryptoBridge.drop(p)
+        assert CryptoBridge.size(p,value)==0
+        assert CryptoBridge.value(p,"stale")==0
+    }
+}
