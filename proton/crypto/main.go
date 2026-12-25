@@ -28,8 +28,6 @@ type Request struct {
 
 func operation(r *Request) []byte {
 	switch r.Op {
-	case "dav_invite":
-		return davInvite(r)
 	case "outgoing":
 		return outgoing(r)
 	case "pgp_batch":
@@ -65,8 +63,6 @@ func operation(r *Request) []byte {
 		}
 	case "pgp_rewrap", "pgp_countersign", "verify_cards", "seal_cards", "unlock", "decrypt", "verify", "split", "secret":
 		return openPacket(r)
-	case "dav_owner":
-		return bindDAVOwner(r.Data)
 	}
 	return nil
 }
