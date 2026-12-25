@@ -1,0 +1,10 @@
+namespace proton
+
+// Only the offline build accepts synthetic vectors, without a session.
+fn packet_vector() -> u8 needs {CryptoBridge,std.sys.Stdio} {
+    let input=std.sys.Stdio.read_all_bytes(8388609) ?? return 1
+    let data=vault_bytes(input.to_str() ?? return 1,8388608)
+    if data.len()==0 {return 1}
+    std.sys.Stdio.write_out(data.view_of()) ?? return 1
+    0
+}

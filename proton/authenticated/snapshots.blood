@@ -77,6 +77,8 @@ priv fn snapshot_packet(a:Account,data:str,sig:str,seal:bool) -> str needs {Cryp
         let private=provider_string(key,"PrivateKey")
         defer std.text.zeroize(mut private)
         if private=="" {continue}
+        let result=signed_snapshot(private,a.pass,data,sig,seal,limit)
+        if result!="" {return result}
         if seal {return ""}
     }
     ""

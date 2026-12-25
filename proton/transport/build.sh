@@ -30,8 +30,6 @@ cp ../build/libvmdb.a "$stage/"
 if "$check"; then
     "${CC:-cc}" -std=c11 -Wall -Wextra -Werror test_response.c -o "$stage/response-test"
     "$stage/response-test"
-    (cd ../crypto && GOFLAGS= GOWORK=off go test -mod=readonly -tags vmfixture -count=1 \
-        -run '^(TestDriveInvitationSigning|TestCalendarSeal|TestOutgoingBridge|TestOutgoingAttachment|TestPacketBridge|TestCardSeal|TestMailboxDerivationAndConfirmation)$' .)
 fi
 for file in ../blood/*.blood; do
     case "$file" in
@@ -48,6 +46,10 @@ sources=""
 if "$mock"; then
     out="$out-mock"
     cp ../authenticated/fixtures/protect.blood "$stage/protect.blood"
+    cp ../authenticated/fixtures/packet.blood "$stage/"
+    sed '/let args=std.os.args()/a\
+        if args.len()==1 && args[0]=="--fixture-packet" {return packet_vector()}
+' ../authenticated/main.blood > "$stage/main.blood"
     cp ../authenticated/fixtures/drive_io.blood "$stage/drive_io.blood"
     cp ../authenticated/fixtures/member_post.blood "$stage/member_post.blood"
     cp response.h mock.c upload_mock.c "$stage/"
@@ -69,7 +71,7 @@ Package {
     version: "0.1.0"
     entry: "proton.main"
     ffi: .Some { value: Ffi {
-        symbols: ["vm_proton_https", "vm_proton_finish", "vm_proton_drop", "vm_proton_invite", "vm_proton_drive", "bsqlite_*", "vmdb_thread_*", "vm_auth_*", "vultimail_proton_call", "getuid", "setrlimit", "geteuid", "fstatfs", "memcpy", "free", "memset_s", "explicit_bzero"]
+        symbols: ["vm_proton_https", "vm_proton_finish", "vm_proton_drop", "vm_proton_invite", "vm_proton_drive", "bsqlite_*", "vmdb_thread_*", "vm_auth_*", "vultimail_proton_call", "getuid", "setrlimit", "geteuid", "fstatfs"]
         common: Link { c_sources: [$sources], include_dirs: ["."], lib_dirs: ["."], libs: [$libs] }
         macos: Link { frameworks: ["CoreFoundation", "Security"], libs: ["resolv"] }
         linux: Link { libs: ["pthread","dl"] }
@@ -89,3 +91,10 @@ if "$check"; then
     blood test --release --skip-tag generated
 fi
 blood build proton.main --release -o "$out"
+if "$mock" && "$check"; then
+    # Exercise the shipped Blood packet paths against independent upstream
+    # vectors. The synthetic entry point exists only in the mock executable.
+    (cd "$outdir/../crypto" && VULTIMAIL_AUTH_MOCK_BIN="$out" GOFLAGS= GOWORK=off \
+        go test -mod=readonly -tags vmfixture -count=1 \
+        -run '^(TestDriveInvitationSigning|TestCalendarSeal|TestOutgoingBridge|TestOutgoingAttachment|TestPacketBridge|TestCardSeal|TestMailboxDerivationAndConfirmation)$' .)
+fi

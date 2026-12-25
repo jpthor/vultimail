@@ -1,0 +1,137 @@
+namespace proton
+
+// The scope owns every library object created by one synchronous operation.
+// Handles are local to the current scope. Zero means failure, except for a
+// deliberately absent signer or verifier on an unsigned message.
+extern service CryptoBridge {
+    fn create()->u64 = "vm_auth_create";
+    fn drop(p:u64) = "vm_auth_drop";
+    fn value(p:u64,data:[u8])->u64 = "vm_auth_value";
+    fn size(p:u64,id:u64)->u64 = "vm_auth_size";
+    fn copy(p:u64,id:u64,mut out:[u8])->u64 = "vm_auth_copy";
+    fn method(p:u64,op:[u8],a:u64,b:u64,c:u64,d:u64)->u64 = "vm_auth_method";
+    fn srp(p:u64,version:u64,user:u64,pass:u64,salt:u64,modulus:u64,ephemeral:u64)->u64 = "vm_auth_srp";
+}
+
+fn pgp(p:u64,op:str,a:u64,b:u64,c:u64)->u64 needs {CryptoBridge} {
+    CryptoBridge.method(p,op,a,b,c,0)
+}
+fn pgp4(p:u64,op:str,a:u64,b:u64,c:u64,d:u64)->u64 needs {CryptoBridge} {
+    CryptoBridge.method(p,op,a,b,c,d)
+}
+fn pgp_value(p:u64,data:[u8])->u64 needs {CryptoBridge} {
+    CryptoBridge.value(p,data)
+}
+fn pgp_len(p:u64,id:u64)->u64 needs {CryptoBridge} {
+    if id==0 {0} else {CryptoBridge.size(p,id)}
+}
+fn pgp_decode(p:u64,encoded:str)->u64 needs {CryptoBridge} {
+    let data=std.enc.base64_decode_vec(encoded,.Standard) ?? return 0
+    defer data.zeroize()
+    pgp_value(p,data.view_of())
+}
+fn pgp_bytes(p:u64,id:u64)->std.bytes.Bytes needs {CryptoBridge} {
+    let n=pgp_len(p,id)
+    if n==0 || n>18000000 {return std.bytes.Bytes.new()}
+    let out=std.bytes.Bytes.zeroed(n)
+    if CryptoBridge.copy(p,id,mut out.slice_mut(0,n))!=n {out.zeroize();return std.bytes.Bytes.new()}
+    out
+}
+fn pgp_text(p:u64,id:u64)->str needs {CryptoBridge} {
+    let bytes=pgp_bytes(p,id)
+    defer bytes.zeroize()
+    bytes.to_str() ?? ""
+}
+fn pgp_b64(p:u64,id:u64)->str needs {CryptoBridge} {
+    if id==0 {return ""}
+    pgp_text(p,pgp(p,"base64",id,0,0))
+}
+fn pgp_unlock(p:u64,armor:str,pass:u64)->u64 needs {CryptoBridge} {
+    if armor=="" || pgp_len(p,pass)==0 {return 0}
+    let key=pgp(p,"key",pgp_value(p,armor),0,0)
+    if key==0 {return 0}
+    let unlocked=pgp(p,"unlock",key,pass,0)
+    if unlocked==0 {return 0}
+    pgp(p,"ring",unlocked,0,0)
+}
+
+priv fn authentication_packet(p:u64,op:str,r:std.json.DocNode)->str needs {CryptoBridge} {
+    let password=provider_string(r,"Password")
+    let salt=provider_string(r,"Salt")
+    if password=="" || salt=="" {return ""}
+    let pass=pgp_value(p,password)
+    if op=="derive" {
+        let decoded=pgp_decode(p,salt)
+        if pgp_len(p,decoded)!=16 {return ""}
+        return pgp_text(p,pgp(p,"mailbox",pass,decoded,0))
+    }
+    let version=unsigned_arg(r,"Version",0)
+    let user=provider_string(r,"Username")
+    let modulus=provider_string(r,"Modulus")
+    let ephemeral=provider_string(r,"ServerEphemeral")
+    if (version!=3 && version!=4) || user=="" || modulus=="" || ephemeral=="" {return ""}
+    let auth=CryptoBridge.srp(p,version,pgp_value(p,user),pass,pgp_value(p,salt),pgp_value(p,modulus),pgp_value(p,ephemeral))
+    if auth==0 {return ""}
+    let proofs=pgp(p,"proofs",auth,2048,0)
+    if proofs==0 {return ""}
+    let client=pgp_b64(p,pgp(p,"client_proof",proofs,0,0))
+    let value=pgp_b64(p,pgp(p,"client_ephemeral",proofs,0,0))
+    let server=pgp_b64(p,pgp(p,"server_proof",proofs,0,0))
+    if client=="" || value=="" || server=="" {return ""}
+    "{\"ClientProof\":\"$client\",\"ClientEphemeral\":\"$value\",\"Expected\":\"$server\"}"
+}
+
+priv fn packet_result(p:u64,r:std.json.DocNode)->u64 needs {CryptoBridge} {
+    let op=provider_string(r,"op")
+    let data=provider_string(r,"Data")
+    if op=="derive" || op=="proof" {return pgp_value(p,authentication_packet(p,op,r))}
+    if op=="pgp_packets" {return pgp_value(p,packet_ops(p,data))}
+    if op=="pgp_stream" {return pgp_value(p,packet_stream(p,r,data))}
+    if op=="pgp_batch" {return pgp_value(p,packet_batch(p,data))}
+    let secret=provider_string(r,"Secret64")
+    let pass=provider_string(r,"Passphrase")
+    if secret!="" && pass!="" {return 0}
+    let code=if secret=="" {pgp_value(p,pass)} else {pgp_decode(p,secret)}
+    let ring=pgp_unlock(p,provider_string(r,"PrivateKey"),code)
+    if ring==0 {return 0}
+    if op=="unlock" {return pgp_value(p,"ok")}
+    if op=="pgp_rewrap" || op=="pgp_countersign" {return pgp_value(p,packet_context(p,ring,op,r))}
+    if op=="pgp_sign" || op=="pgp_check" {return pgp_value(p,packet_detached(p,ring,data,op=="pgp_sign"))}
+    let message=0u64
+    if op=="split" {
+        let key=pgp_decode(p,provider_string(r,"Packet"))
+        let body=pgp_decode(p,data)
+        if pgp_len(p,key)==0 || body==0 {return 0}
+        message=pgp(p,"join",key,body,0)
+    } else if op=="decrypt" || op=="verify" || op=="secret" {
+        message=pgp(p,"message",pgp_value(p,data),0,0)
+    } else {return 0}
+    if message==0 {return 0}
+    let plain=pgp(p,"decrypt",ring,message,0)
+    if plain==0 {return 0}
+    if op=="verify" || op=="secret" {
+        let signature=pgp(p,"signature",pgp_value(p,provider_string(r,"Signature")),0,0)
+        if signature==0 || pgp(p,"verify",ring,plain,signature)!=1 {return 0}
+    }
+    let binary=pgp(p,"binary",plain,0,0)
+    if op=="secret" {return pgp(p,"base64",binary,0,0)}
+    binary
+}
+
+fn vault_bytes(json:str,limit:u64)->std.bytes.Bytes needs {CryptoBridge} {
+    if limit==0 || limit>8388608 || json.len()>8388608 {return std.bytes.Bytes.new()}
+    let doc=obj(json)
+    if doc.is_empty() || !doc.root().is_object() {return std.bytes.Bytes.new()}
+    let p=CryptoBridge.create()
+    if p==0 {return std.bytes.Bytes.new()}
+    defer CryptoBridge.drop(p)
+    let id=packet_result(p,doc.root())
+    if id==0 || pgp_len(p,id)>limit {return std.bytes.Bytes.new()}
+    pgp_bytes(p,id)
+}
+
+fn vault_call(json:str,limit:u64)->str needs {CryptoBridge} {
+    let out=vault_bytes(json,limit)
+    defer out.zeroize()
+    out.to_str() ?? ""
+}

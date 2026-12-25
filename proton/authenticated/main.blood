@@ -1,6 +1,6 @@
 namespace proton
 pub fn main() -> u8 needs { std.sys.Process, std.sys.Clock, std.os.Libc, std.sys.Env, std.sys.Random, std.sys.Stdio } {
-    provide { CryptoBridge, SnapshotCrypto, SnapshotIO.Local, SessionIO.Local, ProtonIO, HttpSession, PrivateOwner, InviteDB, InviteIO.Local } {
+    provide { CryptoBridge, SnapshotIO.Local, SessionIO.Local, ProtonIO, HttpSession, PrivateOwner, InviteDB, InviteIO.Local } {
         let args=std.os.args()
         if args.len()==1 && args[0]=="--family-join" { return family_receiver() ?? 3 }
         let login=args.len()==1 && (args[0]=="--login" || args[0]=="--renew-login")
