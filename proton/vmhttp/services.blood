@@ -1,6 +1,6 @@
 namespace vmhttp
 
-priv fn credential(value:[u8],limit:u64) -> bool {
+fn credential(value:[u8],limit:u64) -> bool {
     if value.len()==0 || value.len()>limit {return false}
     for c in value {if c<33 || c>126 {return false}}
     true

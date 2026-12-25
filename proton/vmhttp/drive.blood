@@ -1,0 +1,70 @@
+namespace vmhttp
+
+priv fn storage_url(raw:str)->Option<(str,str)> {
+    if !raw.starts_with("https://") || raw.len()>8192 || raw.contains("#") || raw.contains("\\") {return .None}
+    let data=std.bytes.of_str(raw)
+    let end=8u64
+    while end<raw.len() && data[end]!='/' && data[end]!='?' {end+=1}
+    let name=raw[8..end].clone()
+    if name.ends_with(":443") {name=name[0..name.len()-4].clone()}
+    let lower=std.text.ascii_lower_str(name)
+    if lower.len()>253 || !(lower.ends_with(".proton.me") || lower.ends_with(".protonmail.ch") ||
+                             lower.ends_with(".protonusercontent.com")) {return .None}
+    for label in lower.split(".") {
+        if label.is_empty() || label.len()>63 || label.starts_with("-") || label.ends_with("-") {return .None}
+        for c in std.bytes.of_str(label) {
+            if c!='-' && !std.text.is_ascii_alnum(c) {return .None}
+        }
+    }
+    let path=raw[end..raw.len()].clone()
+    if !path.starts_with("/") {path="/$path"}
+    .Some((move name,move path))
+}
+
+// Never mix the per-block token with API bearer credentials. The caller
+// passes a relative Drive route for account calls, an HTTPS URL for blocks.
+@export("vm_proton_drive")
+pub fn drive(uid:[u8],token:[u8],method:[u8],target:[u8],body:[u8],mut out:[u8],mut meta:[u64],
+             mut state:[u64])->i32 needs {Tls,Resolver,std.os.Libc} {
+    if state.len()!=6 || state[4]!=0 || !credential(token,8192) || !credential(target,8192) {return 0}
+    let dest=std.text.from_utf8_slice(target) ?? return 0
+    let headers=std.bytes.Bytes.with_capacity(9216)
+    defer {clear_bytes(mut headers)}
+    headers.push_str("User-Agent: VultiMail/0.1\r\n")
+    if uid.len()!=0 {
+        if !credential(uid,512) || !dest.starts_with("/drive/") || body.len()>1048576 {return 0}
+        headers.push_str("Authorization: Bearer ")
+        headers.push_bytes(token)
+        headers.push_str("\r\nx-pm-uid: ")
+        headers.push_bytes(uid)
+        headers.push_str("\r\nAccept: application/vnd.protonmail.v1+json\r\nContent-Type: application/json\r\nx-pm-appversion: Other\r\n")
+        return exchange("mail.proton.me","/api$dest",method,headers.view_of(),body,mut out,mut meta,8,25,mut state)
+    }
+    let (host,path)=storage_url(dest) ?? return 0
+    headers.push_str("pm-storage-token: ")
+    headers.push_bytes(token)
+    headers.push_str("\r\n")
+    if body.len()==0 {
+        if !std.slice.eq(method,b"GET") {return 0}
+        return exchange(host,path,method,headers.view_of(),body,mut out,mut meta,8,25,mut state)
+    }
+    if !std.slice.eq(method,b"POST") || body.len()>4259840 {return 0}
+    let random=[0u8;32]
+    if Tls.entropy(mut random,32)!=1 {return 0}
+    let boundary=std.enc.hex_32(random)
+    headers.push_str("Content-Type: multipart/form-data; boundary=$boundary\r\n")
+    let data=std.bytes.Bytes.with_capacity(body.len()+384)
+    defer {clear_bytes(mut data)}
+    data.push_str("--$boundary\r\nContent-Disposition: form-data; name=\"Block\"; filename=\"blob\"\r\nContent-Type: application/octet-stream\r\n\r\n")
+    data.push_bytes(body)
+    data.push_str("\r\n--$boundary--\r\n")
+    exchange(host,path,method,headers.view_of(),data.view_of(),mut out,mut meta,8,25,mut state)
+}
+
+test "Drive storage isolation and explicit HTTPS port" {
+    assert storage_url("https://cdn.proton.me:443/path?token=value")==.Some(("cdn.proton.me","/path?token=value"))
+    for raw in ["https://user@cdn.proton.me/x","https://cdn.proton.me:80/x","https://cdn.proton.me.evil.invalid/x",
+                "https://cdn.proton.me\\@attacker.invalid/x","http://cdn.proton.me/x","https://proton.me/x","https://cdn.proton.me/#a"] {
+        assert storage_url(raw).is_none()
+    }
+}

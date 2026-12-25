@@ -1,0 +1,31 @@
+namespace proton
+
+// Only linked into the isolated fixture owner. File names are digests of
+// exact synthetic requests. A transition marker selects the listing after
+// a captured write without changing the input fixture.
+fn drive_transport(uid:str,token:str,method:str,target:str,body:[u8],mut data:std.bytes.Bytes,mut _state:[u64])->u64 needs {ProtonIO,std.os.Libc,std.sys.Env} {
+    if uid=="" {
+        if token!="fixture-block" {return 0}
+    } else if uid!="fixture-uid" || (token!="fixture-access" && token!="fixture-rotated") {return 0}
+    let path=std.sys.Env.var("VULTIMAIL_MOCK_DIR") ?? return 0
+    let .Some(dir)=owner_directory(path) else {return 0}
+    defer dir.close_quiet()
+    let digest=std.enc.hex_32(std.crypto.sha256(std.bytes.of_str("$method $target")))
+    let name="drive-$digest"
+    if body.len()>0 || method=="DELETE" {
+        let flags=std.os.O_WRONLY|std.os.O_CREAT|std.os.O_EXCL|std.os.o_nofollow()|std.os.O_CLOEXEC
+        let fd=dir.open_at_bytes(std.bytes.of_str("$name.request"),flags,0o600) ?? return 0
+        let ok=try {std.os.write_all(fd,body)?; true} catch {_=>false}
+        std.os.close(move fd) ?? return 0
+        if !ok {return 0}
+    }
+    let trigger=read_owner_file(dir,"$name.after",65).to_str() ?? ""
+    if trigger.len()==64 {
+        for c in std.bytes.of_str(trigger) {
+            if !std.text.is_ascii_digit(c) && !(c>='a' && c<='f') && !(c>='A' && c<='F') {return 0}
+        }
+        if std.os.exists("$path/drive-$trigger.request") ?? false {name="$name.changed"}
+    }
+    data=read_owner_file(dir,name,8388609)
+    if data.len()>0 {200} else {0}
+}

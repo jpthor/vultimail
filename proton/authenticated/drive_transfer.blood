@@ -1,16 +1,22 @@
 namespace proton
 
 // The storage capability is a separate origin and cannot carry account
-// credentials. The Go binding independently parses and checks the full URL.
-fn drive_block(row: std.json.DocNode, block: str) -> str needs { Vault } {
+// credentials. The TLS layer independently parses and checks the full URL.
+fn drive_block(row: std.json.DocNode, block: str) -> str needs { ProtonCurl } {
     let url=provider_string(row,"BareURL")
     let token=provider_string(row,"Token")
     if !url.starts_with("https://") || url.len()>8192 || token=="" || token.len()>8192 {return ""}
     let host=url[8..url.len()].clone().split("/")[0].split(":")[0]
     if !storage_host(host) {return ""}
     let method=if block=="" {"GET"} else {"POST"}
-    let req="{\"Method\":\"$method\",\"Storage\":${quoted(url)},\"Token\":${quoted(token)},\"Block\":${quoted(block)}}"
-    vault_call("{\"op\":\"drive_http\",\"Data\":${quoted(req)}}",if block=="" {5700000} else {32})
+    if !verification_token(token) || url.contains("#") || url.contains("\\") {return ""}
+    let bytes=std.enc.base64_decode_vec(block,.Standard) ?? return ""
+    if bytes.len()>4259840 || (block!="" && bytes.is_empty()) {return ""}
+    let data=std.bytes.Bytes.new()
+    let code=ProtonCurl.drive("",token,method,url,bytes.view_of(),mut data)
+    if block!="" {return if code>=200 && code<300 {"ok"} else {""}}
+    if code!=200 || data.len()==0 || data.len()>4259840 {return ""}
+    std.enc.base64_str(data.view_of(),.Standard)
 }
 
 fn drive_download(mut a: Account, parent: DriveNode, row: DriveRow) -> str needs { Vault, ProtonCurl, std.sys.Random } {

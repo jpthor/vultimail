@@ -45,6 +45,15 @@ int main(int argc,char **argv) {
     if(vm_auth_mail_upload(B("uid"),B("fixture"),B(body),buf,65536)!=3 || memcmp(buf,"yes",3)) return 5;
     if(vm_proton_invite(B("https://family.example.invalid:8443"),B("signed-proof"),buf,65)!=11 || memcmp(buf,"family-test",11)) return 15;
     uint64_t res[3]={0};
+    const uint8_t block[]={0,1,2,255,0};
+    uint64_t status[3]={0};
+    if(vm_proton_drive(NULL,0,B("block"),B("POST"),B("https://storage.proton.me/object?x=1"),
+       block,sizeof(block),buf,2,status,3,state,6)!=1 || status[0]!=200 || status[1]!=sizeof(block) ||
+       FINISH(buf,5)!=5 || memcmp(buf,block,5) || FINISH(buf,5)!=0) return 16;
+    if(vm_proton_drive(NULL,0,B("block"),B("GET"),B("https://storage.proton.me/object?x=1"),
+       NULL,0,buf,64,status,3,state,6)!=1 || status[0]!=200 || status[1]!=sizeof(block) || memcmp(buf,block,5)) return 17;
+    if(vm_proton_drive(B("uid"),B("owner"),B("DELETE"),B("/drive/v2/shares/S/members/M"),
+       NULL,0,buf,64,status,3,state,6)!=1 || status[0]!=200 || status[1]!=sizeof(block) || memcmp(buf,block,5)) return 18;
     if(vmhttp_exchange(B("wrong.invalid"),B("/"),B("GET"),NULL,0,NULL,0,buf,8,res,3,2,3)!=0) return 6;
     if(vmhttp_exchange(B("mail.proton.me"),B("/redirect"),B("GET"),NULL,0,NULL,0,buf,8,res,3,2,3)!=0) return 7;
     if(vmhttp_exchange(B("mail.proton.me"),B("/large"),B("GET"),NULL,0,NULL,0,buf,64,res,3,2,3)!=0) return 8;

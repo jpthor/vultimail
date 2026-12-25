@@ -1,6 +1,7 @@
 package fixture
 
 import (
+	"bytes"
 	"compress/gzip"
 	"compress/zlib"
 	"crypto/tls"
@@ -20,7 +21,7 @@ import (
 func TestExchange(t *testing.T) {
 	tmp := t.TempDir()
 	crt, key := filepath.Join(tmp, "cert.pem"), filepath.Join(tmp, "key.pem")
-	cmd := exec.Command("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=mail.proton.me", "-addext", "subjectAltName=DNS:mail.proton.me,DNS:app.simplelogin.io,DNS:family.example.invalid", "-keyout", key, "-out", crt)
+	cmd := exec.Command("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=mail.proton.me", "-addext", "subjectAltName=DNS:mail.proton.me,DNS:app.simplelogin.io,DNS:family.example.invalid,DNS:storage.proton.me", "-keyout", key, "-out", crt)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("%v %s", err, out)
 	}
@@ -36,6 +37,30 @@ func TestExchange(t *testing.T) {
 		}
 		b, _ := io.ReadAll(r.Body)
 		switch r.URL.Path {
+		case "/object":
+			if r.Host != "storage.proton.me" || r.Header.Get("Authorization") != "" || r.Header.Get("X-Pm-Uid") != "" || r.Header.Get("pm-storage-token") != "block" || r.RequestURI != "/object?x=1" {
+				t.Error("storage credential isolation")
+			}
+			block := []byte{0, 1, 2, 255, 0}
+			if r.Method == "POST" {
+				r.Body = io.NopCloser(bytes.NewReader(b))
+				f, h, err := r.FormFile("Block")
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				defer f.Close()
+				raw, err := io.ReadAll(f)
+				if err != nil || h.Filename != "blob" || !bytes.Equal(raw, block) {
+					t.Error("block encoding")
+				}
+			}
+			w.Write(block)
+		case "/api/drive/v2/shares/S/members/M":
+			if r.Host != "mail.proton.me" || r.Method != "DELETE" || r.Header.Get("Authorization") != "Bearer owner" || r.Header.Get("X-Pm-Uid") != "uid" || r.Header.Get("pm-storage-token") != "" {
+				t.Error("owner token isolation")
+			}
+			w.Write([]byte{0, 1, 2, 255, 0})
 		case "/api/auth/v4":
 			if r.Method != "POST" || r.Header.Get("X-Pm-Human-Verification-Token") != "proof" ||
 				r.Header.Get("X-Pm-Human-Verification-Token-Type") != "captcha" || string(b) != "{}" {

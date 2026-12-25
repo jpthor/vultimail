@@ -15,31 +15,6 @@ import (
 	pgp "github.com/ProtonMail/gopenpgp/v2/crypto"
 )
 
-func TestDriveBoundary(t *testing.T) {
-	for _, body := range []string{`{"LinkIDs":[]}`, `{"LinkIDs":["one","two"]}`, `{"LinkIDs":[".."]}`, `{"LinkIDs":["one"],"all":true}`} {
-		if singleLink.MatchString(body) {
-			t.Fatal("invalid deletion scope")
-		}
-	}
-	if driveVolumeDelete.MatchString("/drive/v2/volumes/V/trash") || driveVolumeDelete.MatchString("/drive/v2/volumes/../trash/delete_multiple") {
-		t.Fatal("invalid volume route")
-	}
-	if !driveStorageAllowed("https://cdn.proton.me:443/path?token=value") {
-		t.Fatal("trusted HTTPS storage refused")
-	}
-	for _, url := range []string{"https://user@cdn.proton.me/x", "https://cdn.proton.me:80/x", "https://cdn.proton.me.evil.invalid/x", "https://cdn.proton.me\\@attacker.invalid/x", "http://cdn.proton.me/x", "https://proton.me/x", "https://cdn.proton.me/#a"} {
-		data := driveJSON(driveWire{Storage: url, Token: "fixture-block", Method: "GET"})
-		if driveStorageAllowed(url) || driveHTTP(&Request{Data: string(data)}) != nil {
-			t.Fatal("untrusted storage URL accepted")
-		}
-	}
-	for _, path := range []string{"/drive/shares/../links/a", "/drive/shares/S/files?x", "/drive/shares/S/folders/1/children?Page=0&PageSize=100&foo=bar", "/drive/shares/S/links/abc?foo", "/mail/v4/messages"} {
-		if driveRead.MatchString(path) || drivePost.MatchString(path) || drivePut.MatchString(path) {
-			t.Fatal("untrusted route accepted")
-		}
-	}
-}
-
 // Generate ephemeral OpenPGP material only for the isolated Drive fixtures.
 func TestDriveFixture(t *testing.T) {
 	dir := os.Getenv("VM_DRIVE_FIXTURE")

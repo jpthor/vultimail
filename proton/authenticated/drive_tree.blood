@@ -19,10 +19,8 @@ fn drive_rpc(kind: str, fields: str) -> str needs { Vault } {
 
 fn drive_api(mut a: Account, path: str, method: str, body: str) -> str needs { Vault, ProtonCurl, std.sys.Random } {
     if a.failed || a.drive_root=="" || !path.starts_with("/drive/") { return "" }
-    let extra = if body=="" { "" } else { ",\"Body\":$body" }
     for attempt in 0..2 {
-        let req = "{\"Method\":${quoted(method)},\"Route\":${quoted(path)},\"UID\":${quoted(a.uid)},\"Token\":${quoted(a.access)}$extra}"
-        let raw = vault_call("{\"op\":\"drive_http\",\"Data\":${quoted(req)}}",8388608)
+        let raw=drive_json_request(a.uid,a.access,method,path,body)
         if raw=="unauthorized" && method=="GET" && attempt==0 && rotate(mut a) { continue }
         let doc = obj(raw)
         if doc.is_empty() { return "" }

@@ -1,0 +1,88 @@
+namespace proton
+
+// Requests reaching this boundary have already been resolved against the
+// selected share. Check method, route, query and deletion scope together.
+priv fn drive_page(raw:str,prefix:str,suffix:str)->bool {
+    if !raw.starts_with(prefix) || !raw.ends_with(suffix) || raw.len()<=prefix.len()+suffix.len() {return false}
+    let n=raw[prefix.len()..raw.len()-suffix.len()]
+    return n.len()<=3 && http_decimal(n,999)
+}
+
+priv fn drive_single_link(body:str)->bool {
+    let start="{\"LinkIDs\":[\""
+    let end="\"]}"
+    body.len()>start.len()+end.len() && body.starts_with(start) && body.ends_with(end) &&
+        valid_handle(body[start.len()..body.len()-end.len()])
+}
+
+fn drive_route_ok(method:str,path:str,body:str)->bool {
+    if path.len()>8192 || !path.starts_with("/drive/") || body.len()>1048576 {return false}
+    let read=method=="GET"
+    let post=method=="POST"
+    let put=method=="PUT"
+    let remove=method=="DELETE"
+    if read || remove {
+        if body!="" {return false}
+    } else if (!post && !put) || !body.starts_with("{") || obj(body).is_empty() {return false}
+    if path=="/drive/shares" {return read}
+    if path=="/drive/blocks" {return post}
+    let p=path.split("/")
+    if p.len()<4 {return false}
+    if p[2]=="v2" {
+        if p.len()<6 || !valid_handle(p[4]) {return false}
+        if p[3]=="volumes" {
+            return post && ((p.len()==6 && p[5]=="trash_multiple") ||
+                (p.len()==7 && p[5]=="trash" && p[6]=="delete_multiple")) && drive_single_link(body)
+        }
+        if p[3]!="shares" || (p[5]!="members" && p[5]!="invitations" && p[5]!="external-invitations") {return false}
+        if p.len()==6 {return read || (post && p[5]!="members")}
+        return p.len()==7 && (put || remove) && valid_handle(p[6])
+    }
+    if p[2]!="shares" || !valid_handle(p[3]) {return false}
+    if p.len()==4 {return read}
+    if p.len()==5 {return (read && p[4]=="urls") || (post && (p[4]=="files" || p[4]=="folders"))}
+    if !valid_handle(p[5]) {return false}
+    if p[4]=="links" {
+        if p.len()==6 {return read}
+        if p.len()==7 {return put && (p[6]=="rename" || p[6]=="move")}
+        return read && p.len()==9 && p[6]=="revisions" && valid_handle(p[7]) && p[8]=="verification"
+    }
+    if p[4]=="folders" && p.len()==7 {
+        return (post && (p[6]=="trash_multiple" || p[6]=="delete_multiple") && drive_single_link(body)) ||
+            (read && drive_page(p[6],"children?Page=","&PageSize=100"))
+    }
+    if p[4]!="files" || p.len()!=8 || p[6]!="revisions" {return false}
+    if put {return valid_handle(p[7])}
+    let parts=p[7].split("?")
+    read && parts.len()==2 && valid_handle(parts[0]) && drive_page(parts[1],"FromBlockIndex=","&PageSize=50")
+}
+
+fn drive_json_request(uid:str,token:str,method:str,path:str,body:str)->str needs {ProtonCurl} {
+    if !valid_handle(uid) || !verification_token(token) || !drive_route_ok(method,path,body) {return ""}
+    let data=std.bytes.Bytes.new()
+    let code=ProtonCurl.drive(uid,token,method,path,body,mut data)
+    if code==401 && method=="GET" {return "unauthorized"}
+    if method=="POST" && (path.ends_with("/delete_multiple") || path.starts_with("/drive/v2/volumes/")) && code>=400 && code<=599 {
+        return "{\"Code\":0,\"HTTP\":$code}"
+    }
+    if code<200 || code>=300 {return ""}
+    let result=data.to_str() ?? return ""
+    if result.contains(token) {return ""}
+    result
+}
+
+test "Drive API accepts reviewed operations and rejects path or deletion scope expansion" {
+    assert drive_route_ok("GET","/drive/shares/S/folders/F/children?Page=0&PageSize=100","")
+    assert drive_route_ok("GET","/drive/shares/S/files/F/revisions/R?FromBlockIndex=1&PageSize=50","")
+    assert drive_route_ok("POST","/drive/v2/volumes/V/trash/delete_multiple",r#"{"LinkIDs":["one"]}"#)
+    for body in [r#"{"LinkIDs":[]}"#,r#"{"LinkIDs":["one","two"]}"#,r#"{"LinkIDs":[".."]}"#,r#"{"LinkIDs":["one"],"all":true}"#] {
+        assert !drive_route_ok("POST","/drive/v2/volumes/V/trash/delete_multiple",body)
+    }
+    for path in ["/drive/v2/volumes/V/trash","/drive/v2/volumes/../trash/delete_multiple","/drive/shares/../links/a",
+                 "/drive/shares/S/files?x","/drive/shares/S/folders/1/children?Page=0&PageSize=100&foo=bar",
+                 "/drive/shares/S/links/abc?foo","/mail/v4/messages"] {
+        assert !drive_route_ok("GET",path,"")
+        assert !drive_route_ok("POST",path,r#"{"LinkIDs":["one"]}"#)
+        assert !drive_route_ok("PUT",path,"{}")
+    }
+}

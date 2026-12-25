@@ -3,6 +3,7 @@ namespace vmhttp
 // Direct OpenSSL 3 ABI. A connection belongs to one caller until a complete
 // bodyless API read hands it back to the owner's private idle slot.
 extern service Tls {
+    fn entropy(@ptr mut out:[u8],n:i32)->i32 = "RAND_bytes";
     fn method()->u64 = "TLS_client_method";
     fn context(method:u64)->u64 = "SSL_CTX_new";
     fn drop_context(ctx:u64) = "SSL_CTX_free";
@@ -251,13 +252,4 @@ pub fn vmhttp_exchange(host:[u8],path:[u8],verb:[u8],headers:[u8],body:[u8],mut 
                        connect_seconds:i32,total_seconds:i32)->i32 needs {Tls,Resolver,std.os.Libc} {
     let no_cache=[0u64;1]
     exchange(host,path,verb,headers,body,mut out,mut meta,connect_seconds,total_seconds,mut no_cache)
-}
-
-// The client owns all six words until drop_state. A larger response is
-// retrieved exactly once through finish, including binary Drive payloads.
-@export("vmhttp_drive")
-pub fn drive(host:[u8],path:[u8],verb:[u8],headers:[u8],body:[u8],mut out:[u8],mut meta:[u64],
-             mut state:[u64])->i32 needs {Tls,Resolver,std.os.Libc} {
-    if state.len()!=6 || state[4]!=0 {return 0}
-    exchange(host,path,verb,headers,body,mut out,mut meta,8,25,mut state)
 }

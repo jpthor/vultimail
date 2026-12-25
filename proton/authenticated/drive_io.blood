@@ -1,0 +1,12 @@
+namespace proton
+
+fn drive_transport(uid:str,token:str,method:str,target:str,body:[u8],mut data:std.bytes.Bytes,mut state:[u64])->u64 needs {ProtonIO,std.os.Libc,std.sys.Env} {
+    let meta=[0u64;3]
+    data.resize(16384,0)
+    let rc=ProtonIO.drive(uid,token,method,target,body,mut data.slice_mut(0,16384),mut meta,mut state)
+    if rc!=1 || meta[1]>8388608 {return 0}
+    let overflow=meta[1]>data.len()
+    data.resize(meta[1],0)
+    if overflow && ProtonIO.finish(mut data.slice_mut(0,meta[1]),mut state)!=meta[1] {return 0}
+    meta[0]
+}
