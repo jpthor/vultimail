@@ -20,8 +20,6 @@ layer InviteIO.Local: InviteIO needs {InviteDB,std.sys.Env,std.os.Libc,std.sys.R
         let origin=provider_string(cfg.root(),"origin")
         if !member_origin(origin) || provider_string(cfg.root(),"sender")!=provider_string(req.root(),"Sender") {return ""}
         if action!="settings" && provider_string(req.root(),"Origin")!=origin {return ""}
-        if InviteDB.enter()!=0 {return ""}
-        defer InviteDB.leave()
         let response=invitation_transaction("$root/dav-invitations.sqlite",action,origin,req.root())
         if action!="deliver" || response=="" {return response}
         let label=post_member(root,origin,response)
@@ -59,27 +57,21 @@ fn member_origin(origin:str) -> bool {
     port>0 && port<=65535
 }
 
-priv fn invite_info(origin:str,seed:std.bytes.Bytes,now:u64) -> str {
-    if seed.len()!=32 {return ""}
-    let public=std.enc.hex_32(std.crypto.ed25519_public_slice(seed.view_of()))
-    "{\"enabled\":true,\"origin\":${quoted(origin)},\"now\":$now,\"public_key\":\"$public\"}"
-}
-
 priv fn invitation_transaction(path:str,action:str,origin:str,req:std.json.DocNode) -> str
     needs {InviteDB,std.os.Libc,std.sys.Random,std.sys.Clock} {
+    let now=(std.time.wall_ns()/1000000000).to_u64()
+    if action=="settings" {
+        let public=ledger_public(path)
+        if public=="" {return ""}
+        return "{\"enabled\":true,\"origin\":${quoted(origin)},\"now\":$now,\"public_key\":\"$public\"}"
+    }
+    if InviteDB.enter()!=0 {return ""}
+    defer InviteDB.leave()
     let seed=std.bytes.Bytes.zeroed(32)
     defer seed.zeroize()
-    let now=(std.time.wall_ns()/1000000000).to_u64()
-    if action=="settings" && private_ledger(path) && InviteDB.seed(std.bytes.of_str(path),mut seed.slice_mut(0,32)) {
-        return invite_info(origin,seed,now)
-    }
     let db=ledger_open(path) ?? return ""
     defer {let _=InviteDB.close(db)}
     if !ledger_issuer(db,mut seed) {return ""}
-    if action=="settings" {
-        if !ledger_exec(db,"COMMIT",[]) {return ""}
-        return invite_info(origin,seed,now)
-    }
     let owner=provider_string(req,"Owner")
     let sender=provider_string(req,"Sender")
     let address=provider_string(req,"Address")

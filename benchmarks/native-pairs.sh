@@ -10,6 +10,23 @@ export GOWORK=off
 # Keep test sources out of each build and measure the issuer lookup used by each revision.
 for side in before after; do
     root=${!side}
+    if [[ -f $root/proton/authenticated/member_store.blood ]]; then
+        stage="$tmp/$side-source"
+        mkdir "$stage"
+        cp "$root/proton/authenticated/member_store.blood" "$here/current-db.blood" "$root/proton/build/libvmdb.a" "$stage/"
+        cat >"$stage/package.blood" <<'MANIFEST'
+Package {
+    name: "proton"
+    entry: "proton.main"
+    ffi: .Some {value:Ffi {
+        symbols: ["bsqlite_*","vmdb_thread_*"]
+        common: Link {lib_dirs:["."], libs:["vmdb","m"]}
+    }}
+}
+MANIFEST
+        (cd "$stage" && blood check && BLOOD_CPU=generic blood build --release -o "$tmp/$side") >&2
+        continue
+    fi
     driver=native-db.go.txt
     if grep -q '^func currentIssuer(' "$root/proton/crypto/dav_invite.go"; then driver=current-db.go.txt; fi
     printf '{"Replace":{"%s/proton/crypto/perf_test.go":"%s/%s"}}' "$root" "$here" "$driver" >"$tmp/$side.json"

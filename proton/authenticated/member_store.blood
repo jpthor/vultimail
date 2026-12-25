@@ -103,3 +103,20 @@ fn ledger_issuer(db:u64,mut seed:std.bytes.Bytes) -> bool needs {InviteDB,std.sy
     let ok=InviteDB.bind_blob(insert[0],1,seed.view_of())==1 && InviteDB.step(insert[0])==101
     InviteDB.finish(insert[0])==1 && ok
 }
+
+// Reopen on every lookup so rotation by another process is immediately visible.
+// Only bootstrap needs the writer lock. Under that lock recheck for a seed.
+fn ledger_public(path:str) -> str needs {InviteDB,std.os.Libc,std.sys.Random} {
+    if InviteDB.enter()!=0 {return ""}
+    defer InviteDB.leave()
+    let seed=std.bytes.Bytes.zeroed(32)
+    defer seed.zeroize()
+    if !private_ledger(path) {return ""}
+    if !InviteDB.seed(std.bytes.of_str(path),mut seed.slice_mut(0,32)) {
+        let db=ledger_open(path) ?? return ""
+        defer {let _=InviteDB.close(db)}
+        if !ledger_issuer(db,mut seed) || !ledger_exec(db,"COMMIT",[]) {return ""}
+    }
+    if seed.len()!=32 {return ""}
+    std.enc.hex_32(std.crypto.ed25519_public_slice(seed.view_of()))
+}
