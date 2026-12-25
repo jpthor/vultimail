@@ -50,7 +50,7 @@ fn drive_download(mut a: Account, parent: DriveNode, row: DriveRow) -> str needs
             if encrypted=="" {return ""}
             let hash=provider_string(block,"Hash")
             if !drive_hash_matches(encrypted,hash) {return ""}
-            let raw=drive_rpc("download","\"Node\":$node,\"Packet\":${quoted(packet)},\"Hash\":${quoted(hash)},\"Block\":${quoted(encrypted)}")
+            let raw=drive_rpc("open_packet","\"Node\":$node,\"Packet\":${quoted(packet)},\"Hash\":${quoted(hash)},\"Block\":${quoted(encrypted)}")
             if !raw.starts_with("\"") {return ""}
             size+=raw.len()
             if size>7000000 {return ""}
@@ -96,10 +96,10 @@ fn drive_store_in(mut a: Account,parent: DriveNode,name: str,encoded: str,mime: 
     let base="/drive/shares/${parent.share}"
     let draft=obj(drive_new(parent,name,"file"))
     if draft.is_empty(){return "null"}
-    let .Some(payload)=draft.root().get("Payload") else {return "null"}
-    let .Some(node)=draft.root().get("Node") else {return "null"}
-    let .Some(session)=draft.root().get("Session") else {return "null"}
-    let fields=payload.encode()
+    let packet=provider_string(draft.root(),"ContentKeyPacket")
+    let node=drive_child_key(parent,draft.root())
+    if node=="" || packet=="" {return "null"}
+    let fields=draft.root().encode()
     if !fields.starts_with("{") {return "null"}
     let body="{\"ParentLinkID\":${quoted(parent.id)},\"SignatureAddress\":${quoted(parent.email)},\"MIMEType\":${quoted(mime)},${fields[1..fields.len()]}"
     let created=obj(drive_api(mut a,"$base/files","POST",body))
@@ -111,28 +111,21 @@ fn drive_store_in(mut a: Account,parent: DriveNode,name: str,encoded: str,mime: 
     let verify=obj(drive_api(mut a,"$base/links/$id/revisions/$rev/verification","GET",""))
     if verify.is_empty() {return "null"}
     let code=provider_string(verify.root(),"VerificationCode")
-    let data=obj(drive_rpc("blocks","\"Block\":${quoted(encoded)},\"Code\":${quoted(code)},\"Node\":${node.encode()},\"Signer\":${parent.signer},\"Session\":${session.encode()}"))
-    if data.is_empty() {return "null"}
-    let .Some(info)=data.root().get("Info") else {return "null"}
-    let .Some(blocks)=data.root().get("Blocks") else {return "null"}
-    if !blocks.is_array() || blocks.len()==0 || blocks.len()>2 || info.len()!=blocks.len() {return "null"}
-    let sig=provider_string(data.root(),"Signature")
-    if sig=="" {return "null"}
-    let register="{\"AddressID\":${quoted(parent.address_id)},\"ShareID\":${quoted(parent.share)},\"LinkID\":\"$id\",\"RevisionID\":\"$rev\",\"BlockList\":${info.encode()}}"
+    let .Some(data)=drive_seal_blocks(encoded,code,node,parent.signer,packet) else {return "null"}
+    let register="{\"AddressID\":${quoted(parent.address_id)},\"ShareID\":${quoted(parent.share)},\"LinkID\":\"$id\",\"RevisionID\":\"$rev\",\"BlockList\":${data.info}}"
     let upload=obj(drive_api(mut a,"/drive/blocks","POST",register))
     if upload.is_empty() {return "null"}
     let .Some(links)=upload.root().get("UploadLinks") else {return "null"}
-    if !links.is_array() || links.len()!=blocks.len() {return "null"}
+    if !links.is_array() || links.len()!=data.encrypted.len() {return "null"}
     let tokens: Vec<str> = []
     for i in 0..links.len() {
         let .Some(link)=links.at(i) else {return "null"}
-        let .Some(block)=blocks.at(i) else {return "null"}
-        let .Some(cipher)=block.as_str() else {return "null"}
+        let cipher=data.encrypted[i]
         if cipher=="" || drive_block(link,cipher)!="ok" {return "null"}
         let token=provider_string(link,"Token")
         tokens.push("{\"Index\":${i+1},\"Token\":${quoted(token)}}")
     }
-    let commit="{\"BlockList\":[${std.text.join(tokens,",")}],\"State\":1,\"ManifestSignature\":${quoted(sig)},\"SignatureAddress\":${quoted(parent.email)}}"
+    let commit="{\"BlockList\":[${std.text.join(tokens,",")}],\"State\":1,\"ManifestSignature\":${quoted(data.signature)},\"SignatureAddress\":${quoted(parent.email)}}"
     if !drive_success(drive_api(mut a,"$base/files/$id/revisions/$rev","PUT",commit),id) {return "null"}
     r#"{"created":true}"#
 }

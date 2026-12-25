@@ -139,10 +139,6 @@ test "Drive checks the acknowledged link and rejects embedded errors" {
     assert !drive_success(r#"{"Code":1001,"Responses":[{"Error":"failed","Response":{"Code":1000}}]}"#,"link")
 }
 
-fn drive_new(folder: DriveNode, name: str, kind: str) -> str needs { Vault } {
-    if folder.hash_key=="" || !drive_filename(name) {return ""}
-    drive_rpc(kind,"\"Node\":${folder.key},\"Signer\":${folder.signer},\"Name\":${quoted(name)},\"Data\":${quoted(folder.hash_key)}")
-}
 
 fn drive_change(mut a: Account, op: str, args: std.json.DocNode) -> str needs { Vault, ProtonCurl, std.sys.Random } {
     let creating=op=="create_folder"

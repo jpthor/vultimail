@@ -9,8 +9,8 @@ import (
 
 // Rewrap only the passphrase session key of a share signed by this account.
 // The share's private key, session key, and plaintext never leave this bridge.
-func driveInvitation(owner *pgp.KeyRing, q *driveArgs) []byte {
-	if q.Name == "" || len(q.Name) > 254 || strings.ContainsAny(q.Name, "|\r\n") {
+func pgpSignedRewrap(owner *pgp.KeyRing, q *driveArgs) []byte {
+	if q.Context == "" || len(q.Context) > 128 || len(q.Name) > 255 || strings.ContainsAny(q.Name, "\r\n") {
 		return nil
 	}
 	message, err := pgp.NewPGPMessageFromArmored(q.Data)
@@ -36,17 +36,17 @@ func driveInvitation(owner *pgp.KeyRing, q *driveArgs) []byte {
 		return nil
 	}
 
-	if q.External {
+	if q.Name != "" {
 		if q.Public != "" {
 			return nil
 		}
-		payload := []byte(q.Name + "|" + base64.StdEncoding.EncodeToString(session.Key))
+		payload := []byte(q.Name + base64.StdEncoding.EncodeToString(session.Key))
 		defer clear(payload)
-		signed, err := owner.SignDetachedWithContext(pgp.NewPlainMessage(payload), pgp.NewSigningContext("drive.share-member.external-invitation", true))
+		signed, err := owner.SignDetachedWithContext(pgp.NewPlainMessage(payload), pgp.NewSigningContext(q.Context, true))
 		if err != nil {
 			return nil
 		}
-		return driveJSON(map[string]any{"ExternalInvitationSignature": signed.GetBinary()})
+		return driveJSON(map[string]any{"Signature": signed.GetBinary()})
 	}
 	if !strings.HasPrefix(q.Public, "-----BEGIN PGP PUBLIC KEY BLOCK-----") {
 		return nil
@@ -63,9 +63,9 @@ func driveInvitation(owner *pgp.KeyRing, q *driveArgs) []byte {
 	if err != nil {
 		return nil
 	}
-	signed, err := owner.SignDetachedWithContext(pgp.NewPlainMessage(packet), pgp.NewSigningContext("drive.share-member.inviter", true))
+	signed, err := owner.SignDetachedWithContext(pgp.NewPlainMessage(packet), pgp.NewSigningContext(q.Context, true))
 	if err != nil {
 		return nil
 	}
-	return driveJSON(map[string]any{"KeyPacket": packet, "KeyPacketSignature": signed.GetBinary()})
+	return driveJSON(map[string]any{"Packet": packet, "Signature": signed.GetBinary()})
 }

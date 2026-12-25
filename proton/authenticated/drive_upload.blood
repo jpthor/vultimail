@@ -1,0 +1,106 @@
+namespace proton
+
+// Construct the provider payload in the owner. The OpenPGP bridge returns
+// only locked armor and encrypted packets. Uploads reopen the wrapped key
+// as for a download instead of retaining the plaintext session key.
+fn drive_new(folder:DriveNode,name:str,kind:str)->str needs {Vault} {
+    if folder.hash_key=="" || !drive_filename(name) || name.len()>2048 {return ""}
+    if kind!="rename" && kind!="file" && kind!="folder" {return ""}
+    let encoded_secret=drive_unseal(folder.key,folder.hash_key)
+    defer std.text.zeroize(mut encoded_secret)
+    let secret=std.enc.base64_decode_vec(encoded_secret,.Standard) ?? return ""
+    defer secret.zeroize()
+    if secret.is_empty() {return ""}
+    let hash=std.enc.hex_32(std.crypto.hmac_sha256(secret.view_of(),std.bytes.of_str(name)))
+    let keys="\"Node\":${folder.key},\"Signer\":${folder.signer}"
+    let box=drive_rpc("signed_envelope","$keys,\"Data\":${quoted(name)}")
+    if box=="" {return ""}
+    let fields="\"Name\":${quoted(box)},\"Hash\":\"$hash\""
+    if kind=="rename" {return "{$fields}"}
+    let mode=if kind=="folder" {"key_with_secret"} else {"key_with_session"}
+    let bundle_doc=obj(drive_rpc(mode,"$keys,\"Name\":\"Drive\",\"Data\":\"drive@example.invalid\""))
+    if bundle_doc.is_empty() {return ""}
+    let bundle_key=bundle_doc.root()
+    let key=provider_string(bundle_key,"Key")
+    let wrapped=provider_string(bundle_key,"Wrapped")
+    let signature=provider_string(bundle_key,"Signature")
+    if key=="" || wrapped=="" || signature=="" {return ""}
+    let common="$fields,\"NodeKey\":${quoted(key)},\"NodePassphrase\":${quoted(wrapped)},\"NodePassphraseSignature\":${quoted(signature)}"
+    if kind=="folder" {
+        let cipher=provider_string(bundle_key,"Ciphertext")
+        if cipher=="" {return ""}
+        return "{$common,\"NodeHashKey\":${quoted(cipher)}}"
+    }
+    let packet=provider_string(bundle_key,"Packet")
+    let signed_packet=provider_string(bundle_key,"PacketSignature")
+    if packet=="" || signed_packet=="" {return ""}
+    "{$common,\"ContentKeyPacket\":${quoted(packet)},\"ContentKeyPacketSignature\":${quoted(signed_packet)}}"
+}
+
+struct DriveBlocks {
+    encrypted:Vec<str>,
+    info:str,
+    signature:str,
+}
+
+fn drive_verifier(challenge:[u8],cipher:[u8])->str {
+    if challenge.len()==0 || challenge.len()>1024 || cipher.len()==0 {return ""}
+    let token=std.bytes.Bytes.with_capacity(challenge.len())
+    for i in 0..challenge.len() {
+        let mask=if i<cipher.len() {cipher[i]} else {0u8}
+        token.push_byte(challenge[i]^mask)
+    }
+    std.enc.base64_str(token.view_of(),.Standard)
+}
+
+fn drive_span(length:u64,offset:u64)->u64 {
+    if length>5242880 || offset>=length {return 0}
+    std.num.min(length-offset,4194304u64)
+}
+
+fn drive_seal_blocks(encoded:str,challenge:str,node:str,signer:str,packet:str)->Option<DriveBlocks> needs {Vault} {
+    let code=std.enc.base64_decode_vec(challenge,.Standard) ?? return .None
+    if code.is_empty() || code.len()>1024 || packet=="" || node=="" {return .None}
+    let bytes=std.enc.base64_decode_vec(encoded,.Standard) ?? return .None
+    defer bytes.zeroize()
+    if bytes.is_empty() || bytes.len()>5242880 {return .None}
+    let offset=0u64
+    let hashes=std.bytes.Bytes.with_capacity(64)
+    let blocks:Vec<str>=[]
+    let info:Vec<str>=[]
+    while offset<bytes.len() {
+        let size=drive_span(bytes.len(),offset)
+        if size==0 {return .None}
+        let part=std.enc.base64_str(bytes.view_of()[offset..offset+size],.Standard)
+        defer std.text.zeroize(mut part)
+        let sealed=obj(drive_rpc("seal_packet","\"Node\":$node,\"Signer\":$signer,\"Packet\":${quoted(packet)},\"Block\":\"$part\""))
+        if sealed.is_empty() {return .None}
+        let signature=provider_string(sealed.root(),"Signature")
+        let cipher=provider_string(sealed.root(),"Ciphertext")
+        let block=std.enc.base64_decode_vec(cipher,.Standard) ?? return .None
+        if signature=="" || block.is_empty() || block.len()>4259840 {return .None}
+        let digest=std.crypto.sha256(block.view_of())
+        hashes.push_bytes(digest)
+        let hash=std.enc.base64_str(digest,.Standard)
+        let token=drive_verifier(code.view_of(),block.view_of())
+        if token=="" {return .None}
+        blocks.push(move cipher)
+        info.push("{\"Index\":${blocks.len()},\"Size\":${block.len()},\"EncSignature\":${quoted(signature)},\"Hash\":\"$hash\",\"Verifier\":{\"Token\":\"$token\"}}")
+        offset+=size
+    }
+    let manifest=std.enc.base64_str(hashes.view_of(),.Standard)
+    let signed=drive_rpc("sign","\"Node\":$signer,\"Block\":\"$manifest\"")
+    if signed=="" {return .None}
+    .Some(DriveBlocks {encrypted:move blocks,info:"[${std.text.join(info,",")}]",signature:move signed})
+}
+
+test "Drive upload blocks are ordered, bounded and preserve challenge tails" {
+    assert drive_span(0,0)==0
+    assert drive_span(4194304,0)==4194304
+    assert drive_span(4194305,4194304)==1
+    assert drive_span(5242880,4194304)==1048576
+    assert drive_span(5242881,0)==0
+    assert drive_verifier(b"abc",b"ABC")=="ICAg"
+    assert drive_verifier(b"abc",b"A")=="IGJj"
+    assert drive_verifier(b"",b"cipher")==""
+}

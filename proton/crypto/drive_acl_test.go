@@ -175,16 +175,16 @@ func TestDriveInvitationSigning(t *testing.T) {
 	defer owner.ClearPrivateParams()
 	defer member.ClearPrivateParams()
 	secret := []byte("synthetic-share-pass")
-	q := driveArgs{Name: "member@example.invalid", Public: fixture[string](t)(recipient.GetArmoredPublicKey()), Data: driveWrap(owner, secret, nil), Hash: driveSign(owner, secret)}
-	var packet struct{ KeyPacket, KeyPacketSignature []byte }
-	if json.Unmarshal(driveInvitation(owner, &q), &packet) != nil {
+	q := driveArgs{Context: "drive.share-member.inviter", Public: fixture[string](t)(recipient.GetArmoredPublicKey()), Data: driveWrap(owner, secret, nil), Hash: driveSign(owner, secret)}
+	var packet struct{ Packet, Signature []byte }
+	if json.Unmarshal(pgpSignedRewrap(owner, &q), &packet) != nil {
 		t.Fatal("failed to sign invitation")
 	}
 	context := pgp.NewVerificationContext("drive.share-member.inviter", true, 0)
-	if err := owner.VerifyDetachedWithContext(pgp.NewPlainMessage(packet.KeyPacket), pgp.NewPGPSignature(packet.KeyPacketSignature), pgp.GetUnixTime(), context); err != nil {
+	if err := owner.VerifyDetachedWithContext(pgp.NewPlainMessage(packet.Packet), pgp.NewPGPSignature(packet.Signature), pgp.GetUnixTime(), context); err != nil {
 		t.Fatal(err)
 	}
-	sk := fixture[*pgp.SessionKey](t)(member.DecryptSessionKey(packet.KeyPacket))
+	sk := fixture[*pgp.SessionKey](t)(member.DecryptSessionKey(packet.Packet))
 	defer sk.Clear()
 	msg := fixture[*pgp.PGPMessage](t)(pgp.NewPGPMessageFromArmored(q.Data))
 	split := fixture[*pgp.PGPSplitMessage](t)(msg.SplitMessage())
@@ -192,7 +192,7 @@ func TestDriveInvitationSigning(t *testing.T) {
 		t.Fatal("wrong share passphrase")
 	}
 	q.Hash = driveSign(member, secret)
-	if driveInvitation(owner, &q) != nil {
+	if pgpSignedRewrap(owner, &q) != nil {
 		t.Fatal("untrusted passphrase signature accepted")
 	}
 }

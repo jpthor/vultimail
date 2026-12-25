@@ -90,12 +90,21 @@ priv fn drive_invitation(mut a:Account,node:DriveNode,meta:std.json.DocNode,emai
     let pass=provider_string(meta,"Passphrase")
     let sig=provider_string(meta,"PassphraseSignature")
     if pass=="" || sig=="" {return .None}
-    let payload=drive_rpc("invite","\"Node\":${node.signer},\"Data\":${quoted(pass)},\"Hash\":${quoted(sig)},\"Name\":${quoted(email)},\"Public\":${quoted(armor)},\"External\":$external")
-    if payload.len()<3 {return .None}
+    if email=="" || email.len()>254 || email.contains("|") || email.contains("\r") || email.contains("\n") {return .None}
+    let context=if external {"drive.share-member.external-invitation"} else {"drive.share-member.inviter"}
+    let prefix=if external {"$email|"} else {""}
+    let signed=obj(drive_rpc("signed_rewrap","\"Node\":${node.signer},\"Data\":${quoted(pass)},\"Hash\":${quoted(sig)},\"Name\":${quoted(prefix)},\"Public\":${quoted(armor)},\"Context\":${quoted(context)}"))
+    if signed.is_empty() {return .None}
+    let signature=provider_string(signed.root(),"Signature")
+    let packet=provider_string(signed.root(),"Packet")
+    if signature=="" || external!=(packet=="") {return .None}
+    let payload=if external {"\"ExternalInvitationSignature\":${quoted(signature)}"} else {
+        "\"KeyPacket\":${quoted(packet)},\"KeyPacketSignature\":${quoted(signature)}"
+    }
     let inviter=if external {"\"InviterAddressID\":${quoted(node.address_id)}"} else {"\"InviterEmail\":${quoted(node.email)}"}
     let name=if external {"ExternalInvitation"} else {"Invitation"}
     let kind=if external {"external-invitations"} else {"invitations"}
-    let body="{\"$name\":{$inviter,\"InviteeEmail\":${quoted(email)},\"Permissions\":$mask,${payload[1..payload.len()]},\"EmailDetails\":{}}"
+    let body="{\"$name\":{$inviter,\"InviteeEmail\":${quoted(email)},\"Permissions\":$mask,$payload},\"EmailDetails\":{}}"
     .Some(DriveInvitation {kind:kind.clone(),body:move body,digest:fixture_digest(armor)})
 }
 

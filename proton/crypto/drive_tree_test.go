@@ -318,3 +318,75 @@ func TestDriveTree(t *testing.T) {
 		t.Fatal("replacement parent")
 	}
 }
+
+// A request one byte past the 4 MiB boundary must produce two uploads.
+// Check the actual wire bytes independently of the Blood manifest builder.
+func TestDriveUploadManifest(t *testing.T) {
+	dir, write, call := startDriveFixture(t, record{"drive_root": "/", "drive_grants": []string{"tree", "upload", "download", "file_edit", "tree_write"}})
+	key := func(route string) string { return fmt.Sprintf("drive-%x", sha256.Sum256([]byte(route))) }
+	request := func(route string) []byte {
+		return fixture[[]byte](t)(os.ReadFile(filepath.Join(dir, key(route)+".request")))
+	}
+	const create = "POST /drive/shares/S/files"
+	const blocks = "POST /drive/blocks"
+	const commit = "PUT /drive/shares/S/files/N/revisions/W"
+	challenge := []byte("check")
+	write(key(create), record{"Code": 1000, "File": record{"ID": "N", "RevisionID": "W"}})
+	write(key("GET /drive/shares/S/links/N/revisions/W/verification"), record{"Code": 1000, "VerificationCode": challenge})
+	destinations := []string{"https://cdn.proton.me/first", "https://cdn.proton.me/second"}
+	var links []record
+	for _, dest := range destinations {
+		links = append(links, record{"BareURL": dest, "Token": "fixture-block"})
+		write(key("POST "+dest), record{"Code": 1000})
+	}
+	write(key(blocks), record{"Code": 1000, "UploadLinks": links})
+	write(key(commit), record{"Code": 1000})
+	if call("upload_file", record{"path": "two.dat", "content": strings.Repeat("x", 4<<20) + "y"})["created"] != true {
+		t.Fatal("multi-part upload")
+	}
+	var registration struct {
+		BlockList []struct {
+			Index, Size  int
+			Hash         []byte
+			EncSignature string
+			Verifier     struct{ Token []byte }
+		}
+	}
+	if json.Unmarshal(request(blocks), &registration) != nil || len(registration.BlockList) != 2 {
+		t.Fatal("missing registration")
+	}
+	var digests []byte
+	for i, dest := range destinations {
+		body := request("POST " + dest)
+		info := registration.BlockList[i]
+		sum := sha256.Sum256(body)
+		digests = append(digests, sum[:]...)
+		if len(body) < len(challenge) || info.Index != i+1 || info.Size != len(body) || info.EncSignature == "" || !bytes.Equal(info.Hash, sum[:]) {
+			t.Fatal("bad block metadata")
+		}
+		check := bytes.Clone(challenge)
+		for j := range check {
+			check[j] ^= body[j]
+		}
+		if !bytes.Equal(info.Verifier.Token, check) {
+			t.Fatal("bad challenge response")
+		}
+	}
+	var signed struct{ ManifestSignature string }
+	if json.Unmarshal(request(commit), &signed) != nil {
+		t.Fatal("invalid finalization")
+	}
+	var addresses struct {
+		Addresses []struct{ Keys []struct{ PrivateKey string } }
+	}
+	if json.Unmarshal(fixture[[]byte](t)(os.ReadFile(filepath.Join(dir, "addresses.json"))), &addresses) != nil {
+		t.Fatal("fixture signer")
+	}
+	signer := fixture[*pgp.Key](t)(pgp.NewKeyFromArmored(addresses.Addresses[0].Keys[0].PrivateKey))
+	public := fixture[*pgp.Key](t)(pgp.NewKeyFromArmored(fixture[string](t)(signer.GetArmoredPublicKey())))
+	ring := fixture[*pgp.KeyRing](t)(pgp.NewKeyRing(public))
+	signature := fixture[*pgp.PGPSignature](t)(pgp.NewPGPSignatureFromArmored(signed.ManifestSignature))
+	if err := ring.VerifyDetached(pgp.NewPlainMessage(digests), signature, pgp.GetUnixTime()); err != nil {
+		t.Fatalf("invalid ordered manifest signature: %v", err)
+	}
+}

@@ -145,7 +145,7 @@ fn drive_children(mut a: Account, folder: DriveNode) -> Option<Vec<DriveRow>> ne
             if unsigned_arg(link,"State",0)!=1 {continue}
             encrypted.push(provider_string(link,"Name"))
         }
-        let decoded=drive_rpc("names","\"Node\":${folder.key},\"Names\":${std.json.encode(encrypted)}")
+        let decoded=drive_rpc("open_many","\"Node\":${folder.key},\"Names\":${std.json.encode(encrypted)}")
         let titles=std.json.decode<Vec<str>>(decoded) ?? return .None
         if titles.len()!=encrypted.len() {return .None}
         let index=0u64
