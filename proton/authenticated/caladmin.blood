@@ -193,6 +193,9 @@ fn caladmin(mut a:Account,op:str,args:std.json.DocNode) -> str needs {Vault,Prot
     let .Some(view)=caladmin_inspect(mut a,now) else {return "null"}
     if op=="calendar_access" {return view.details.clone()}
     if op=="manage_calendar_share" {
+        if token=="" && provider_string(args,"action")=="invite" && caladmin_self(a,provider_string(args,"recipient"),false)!="" {
+            return r#"{"request_error":"calendar-self"}"#
+        }
         let .Some(change)=caladmin_share(mut a,view,args,now) else {return "null"}
         return caladmin_commit(mut a,op,prior,token,change)
     }

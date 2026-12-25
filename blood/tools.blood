@@ -141,6 +141,12 @@ fn dispatch(scope: Scope, path: Endpoints, name: str, input: std.json.DocNode) -
             scope.grants.contains("send") || scope.grants.contains("attachments")
         if !metadata_only(obj, handles) { return "" }
     }
+    if op=="invite_dav_member" && string_field(obj,"request_error")=="dav-disabled" {
+        return "DAV invitations are disabled for this sender. No invitation was sent."
+    }
+    if op=="manage_calendar_share" && string_field(obj,"request_error")=="calendar-self" {
+        return "The recipient belongs to this Proton account. Calendar sharing requires a separate account."
+    }
     if op=="read_attachment" && obj.get("attachment_error").is_some() {
         return "Unsupported attachment type. Read plain text, CSV or calendar files only."
     }

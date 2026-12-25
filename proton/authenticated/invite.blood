@@ -100,6 +100,7 @@ fn dav_invite(mut a:Account,op:str,args:std.json.DocNode) -> str needs {Vault,Pr
     let cfg=obj(invite_state("settings",base))
     if cfg.is_empty() {return "null"}
     if !provider_bool(cfg.root(),"enabled") {
+        if op=="invite_dav_member" {return r#"{"request_error":"dav-disabled"}"#}
         if op=="dav_invitation_info" && owner_fields(args,["sender"]) {return r#"{"enabled":false}"#}
         return "null"
     }

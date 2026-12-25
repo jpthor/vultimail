@@ -837,7 +837,6 @@ func TestStandaloneDAV(t *testing.T) {
 			"account_identity": digest(name), "calendar_identity": cal, "start": "20261224T000000Z", "end": "20261225T000000Z",
 			"devices":   []row{{"label": "phone", "scope": "calendar", "authorization_sha256": digest(header[name])}},
 			"calendars": []row{{"alias": "default", "title": name + " calendar", "identity": cal, "color": "112233"}}}
-		save(name)
 	}
 	must(os.WriteFile(site, []byte(toml), 0600))
 	command := func(args ...string) *exec.Cmd {
@@ -849,6 +848,13 @@ func TestStandaloneDAV(t *testing.T) {
 	must(err)
 	if !strings.Contains(string(checked), "Users = 2, max_parallel = 1.") {
 		t.Fatal("missing standalone summary")
+	}
+	output, err := command("serve").CombinedOutput()
+	if exit, ok := err.(*exec.ExitError); !ok || exit.ExitCode() != 3 || !strings.Contains(string(output), "no matching enrolled accounts") || strings.Contains(string(output), "@") {
+		t.Fatal("expected safe enrollment diagnostic", err, string(output))
+	}
+	for _, name := range names {
+		save(name)
 	}
 	must(reserve.Close())
 	receiverPort := "5241"

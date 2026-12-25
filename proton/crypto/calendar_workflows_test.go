@@ -40,7 +40,7 @@ func TestCalendarWorkflows(t *testing.T) {
 		t.Fatal(get)
 	}
 	reply := record{"event_id": handle, "attendee": sender, "snapshot": get["snapshot"], "response": "accepted"}
-	if r := call("rsvp_event", reply); r["verified"] != true {
+	if r := call("rsvp_event", reply); r["verified"] != true || r["verification_scope"] != "attendee_calendar" || r["organizer_delivery_verified"] != false {
 		t.Fatal("idempotent RSVP", r)
 	}
 	member["Status"] = 2
@@ -56,7 +56,7 @@ func TestCalendarWorkflows(t *testing.T) {
 	write("rsvp.json", record{"Code": 1000})
 	member["Status"] = 3
 	write("post_rsvp.json", record{"Code": 1000, "Event": event})
-	if r := call("rsvp_event", reply); r["verified"] != true || r["response"] != "ACCEPTED" {
+	if r := call("rsvp_event", reply); r["verified"] != true || r["verification_scope"] != "attendee_calendar" || r["organizer_delivery_verified"] != false || r["response"] != "ACCEPTED" {
 		t.Fatal("RSVP not verified", r)
 	}
 	var change record

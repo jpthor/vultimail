@@ -114,7 +114,11 @@ fn serve_site(args:Vec<str>) -> u8 needs {std.tasks.Tasks,std.sys.Random,std.sys
         if op=="enroll" && user.calendars.is_empty() {commands.push("--contacts-only")}
         return manage_devices(dir,commands)?
     }
-    if !serve || family.gateways.is_empty() {return 3}
+    if !serve {return 3}
+    if family.gateways.is_empty() {
+        std.sys.Stdio.write_out("DAV not started. Found no matching enrolled accounts. Complete native DAV-only owner enrollment and check the tenant configuration before switching services.\n")?
+        return 3
+    }
     site_locks(mut family,0)?
 }
 

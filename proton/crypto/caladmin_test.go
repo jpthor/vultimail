@@ -106,6 +106,9 @@ func TestCalendarAdmin(t *testing.T) {
 		t.Fatal("wrong colour")
 	}
 	share := "manage_calendar_share"
+	if call(share, record{"calendar": "default", "action": "invite", "access": "view", "recipient": owner})["request_error"] != "calendar-self" {
+		t.Fatal("missing self-invite diagnostic")
+	}
 	req := record{"action": "change", "access": "edit", "calendar": "default", "recipient": "other@example.invalid"}
 	review := call(share, req)
 	req["confirmation"] = review["confirmation"]

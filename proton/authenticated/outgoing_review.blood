@@ -104,7 +104,8 @@ fn reviewed_send(mut a: Account, op: str, args: std.json.DocNode) -> str needs {
     if token=="" {
         let nonce=owner_nonce() ?? { return "null" }
         a.mail_review=RuleReview { token:nonce.clone(),snapshot:move snapshot,until:std.perf.now_ns()+300000000000 }
-        return "{\"requires_confirmation\":true,\"confirmation\":\"$nonce\",\"expires_in\":300,${details[1..details.len()]}"
+        let limit=if delayed {r#""cancellation_available_in_mcp":false,"#} else {""}
+        return "{$limit\"requires_confirmation\":true,\"confirmation\":\"$nonce\",\"expires_in\":300,${details[1..details.len()]}"
     }
     if !review_valid(prior,std.perf.now_ns(),token,snapshot) { return "null" }
     let preview=obj(details)

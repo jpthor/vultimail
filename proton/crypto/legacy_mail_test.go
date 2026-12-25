@@ -81,7 +81,7 @@ func TestDraftAndScheduleReview(t *testing.T) {
 			params["timezone"] = "Asia/Dubai"
 			for _, change := range []record{{"body": "changed"}, {"recipients": []string{"other@example.invalid"}}, {"timezone": "UTC", "send_at": "2039-07-02T05:00:00Z"}} {
 				review := call("schedule_email", params)
-				if review["requires_confirmation"] != true || review["delivery_time"] != float64(2193195600) {
+				if review["requires_confirmation"] != true || review["delivery_time"] != float64(2193195600) || review["cancellation_available_in_mcp"] != false {
 					t.Fatal(review)
 				}
 				altered := maps.Clone(params)

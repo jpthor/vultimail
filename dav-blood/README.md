@@ -213,7 +213,10 @@ inline calendar arrays and the optional `[invitations]` table. Other TOML
 syntax can fail validation. Use 1–16 users, up to eight named calendars
 per user and distinct lowercase HTTPS origins for DAV and browser setup.
 `check` validates the TOML offline. It does not establish that any account
-is enrolled.
+is enrolled. With no matching enrolled accounts, `serve` exits with status 3
+and neither the DAV listener nor the browser setup site starts. Keep the
+existing service running until native enrollment is complete. Verify the
+new server on a separate loopback port before switching the proxy.
 
 Each user needs a separate 0700 subdirectory of the state root, named by
 their label. Use [dedicated DAV-only owners](../proton/ENROLLMENT.md#dedicated-dav-only-owners-for-a-family)

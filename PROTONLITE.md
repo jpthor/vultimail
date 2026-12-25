@@ -38,6 +38,10 @@ Use disposable records. The default wizard grants access to all six system folde
 
 The fully enabled native registry includes every original MCP tool name. Inputs and storage semantics differ. Use the schemas discovered on the active server. The SDK uses unofficial APIs and offline tests do not verify the live provider. Contact and event snapshots, file revisions and source labels narrow write races. Client-side reads cannot guarantee server-side atomicity.
 
+Scheduled mail cannot be canceled through MCP. Check the recipient and delivery time before confirming. To cancel a queued message, use the owner's Proton Mail client.
+
+An RSVP verifies the attendee status on the selected Proton calendar only. It does not verify delivery of a reply or a change on the organizer's calendar. Calendar sharing requires a separate recipient account. Another address on the same Proton account is ineligible.
+
 For reversible smoke tests, skip creating mail folders, labels and contact groups. MCP supports creating or editing them but has no deletion operation for them. `create_folder` targets Drive. `save_folder` targets mail. `organize_email` cannot move messages directly to Sent or Drafts. Deleting a message moves it to Trash. Never empty Trash to clean up individual test drafts.
 
 `read_attachment` accepts plain text, CSV and calendar data. If Proton reports a generic binary MIME type, the filename must end in `.txt`, `.csv` or `.ics`. The decrypted bytes must be valid UTF-8 without NUL characters.

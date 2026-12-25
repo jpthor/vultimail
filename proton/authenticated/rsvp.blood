@@ -107,7 +107,7 @@ fn respond_event(mut a:Account,args:std.json.DocNode) -> str needs {std.sys.Cloc
             let series=read_series(mut a,handle,card) ?? return "null"
             if !std.crypto.ct_eq(reply_snapshot(handle,fixture_digest(series.content),event),snapshot) {return "null"}
         } else if current.id!=prior {return "null"}
-        if current.status==status {return "{\"attendee\":${quoted(attendee)},\"response\":\"$response\",\"verified\":true}"}
+        if current.status==status {return "{\"attendee\":${quoted(attendee)},\"response\":\"$response\",\"verified\":true,\"verification_scope\":\"attendee_calendar\",\"organizer_delivery_verified\":false}"}
         if step!=0 || current.comment {return "null"}
         prior=current.id.clone()
         let body="{\"Status\":$status,\"UpdateTime\":${std.time.wall_ns()/1000000000},\"Comment\":null}"

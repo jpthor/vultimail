@@ -21,6 +21,9 @@ func TestDAVInvite(t *testing.T) {
 	if preview()["enabled"] != false {
 		t.Fatal("unexpected enabled")
 	}
+	if call("invite_dav_member", record{"sender": sender, "address": address})["request_error"] != "dav-disabled" {
+		t.Fatal("missing disabled invitation diagnostic")
+	}
 	for _, url := range []string{"http://host", "https://host:65536", "https://host:0", "https://host/path", "https://x@host", "https://host#x"} {
 		write("dav-invitations.json", record{"sender": sender, "origin": url})
 		if preview() != nil {
