@@ -32,7 +32,7 @@ func noMailMutation(t *testing.T, dir string, operations ...string) {
 }
 
 func TestFilterLifecycle(t *testing.T) {
-	for _, tc := range []string{"replace-delete", "reorder", "failed-check", "unapproved"} {
+	for _, tc := range []string{"disabled", "still-active", "replace-delete", "reorder", "failed-check", "unapproved"} {
 		t.Run(tc, func(t *testing.T) {
 			grants := []string{"filters"}
 			if tc == "unapproved" {
@@ -73,6 +73,37 @@ func TestFilterLifecycle(t *testing.T) {
 			rules := list["filters"].([]any)
 			a, b := rules[0].(record)["filter_id"], rules[1].(record)["filter_id"]
 			switch tc {
+			case "disabled", "still-active":
+				save["enabled"] = false
+				preview := call("save_filter", save)
+				save["confirmation"] = preview["confirmation"]
+				noMailMutation(t, dir, "filter_create", "filter_disable", "filter_update")
+				stage := record{"ID": "staged", "Name": "Route", "Priority": 3, "Status": 1, "Version": 2, "Sieve": "if false { keep; }"}
+				write("filter_create.json", record{"Code": 1000, "Filter": stage})
+				if tc == "disabled" {
+					stage["Status"] = 0
+				}
+				write("filters_paused.json", record{"Code": 1000, "Filters": []record{first, second, stage}})
+				stage["Sieve"] = preview["after"].(record)["sieve"]
+				write("filter_update.json", record{"Code": 1000, "Filter": stage})
+				got := call("save_filter", save)
+				if mailRecord(t, dir, "filter_create.request")["Sieve"] != "if false { keep; }" {
+					t.Fatal("created active routing script")
+				}
+				if _, err := os.Stat(dir + "/filter_disable.request"); err != nil {
+					t.Fatal(err)
+				}
+				if tc == "still-active" {
+					noMailMutation(t, dir, "filter_update")
+					if got["write_error"] != "filter-state" {
+						t.Fatal(got)
+					}
+				} else if got["saved"] != true || got["filter"].(record)["enabled"] != false || mailRecord(t, dir, "filter_update.request")["Sieve"] != stage["Sieve"] {
+					t.Fatal(got)
+				}
+				if call("save_filter", save) != nil {
+					t.Fatal("replay")
+				}
 			case "replace-delete":
 				save["filter_id"] = a
 				replacement := maps.Clone(first)
@@ -336,5 +367,30 @@ func TestFolderCountsAndBindings(t *testing.T) {
 	write("folders.json", record{"Code": 1000, "Labels": []record{folder, replaced}})
 	if call("list_folders", record{}) != nil {
 		t.Fatal("ambiguous folder mapping")
+	}
+}
+
+func TestCalendarKeySwitch(t *testing.T) {
+	dir, write, call := startDriveFixture(t, record{"calendar_id": "fixture-calendar", "calendars": record{"calendar-1": "other"}, "worker_calendar": true, "worker_event_edit": true}, func(dir string) { t.Setenv("VM_RECORD_FIXTURE", dir); TestRecordFixture(t) })
+	write("calendars.json", record{"Code": 1000, "Calendars": []record{{"ID": "fixture-calendar"}, {"ID": "other"}}})
+	event := mailRecord(t, dir, "event.json")["Event"].(record)
+	event["UID"] = "e1"
+	event["StartTime"], event["EndTime"] = 1798106400, 1798110000
+	boot := mailRecord(t, dir, "bootstrap.json")
+	for _, id := range []string{"fixture-calendar", "other", "fixture-calendar"} {
+		alias := "default"
+		if id == "other" {
+			alias = "calendar-1"
+		}
+		event["CalendarID"] = id
+		boot["CalendarID"] = id
+		boot["Keys"].([]any)[0].(record)["CalendarID"] = id
+		write("bootstrap.json", boot)
+		write("events.json", record{"Code": 1000, "Events": []record{event}})
+		write("event.json", record{"Code": 1000, "Event": event})
+		page := call("search_events", record{"calendar": alias, "query": "fixture", "start": "20261224T100000Z", "end": "20261224T110000Z", "offset": 0})
+		if page == nil || len(page["items"].([]any)) != 1 {
+			t.Fatal(alias, page)
+		}
 	}
 }

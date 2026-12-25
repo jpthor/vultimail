@@ -306,6 +306,7 @@ fn calendar_commit(mut a: Account, args: std.json.DocNode, worker: bool, invitat
         return CAL_LOST
     }
     a.bootstrap = bootstrap.clone()
+    a.bootstrap_calendar = a.calendar.clone()
     let generation = fixture_digest(a.access)
     let id = ""
     let previous = ""

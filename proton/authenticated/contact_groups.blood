@@ -97,7 +97,7 @@ fn contact_index(mut a:Account,duplicates:bool) -> Option<ContactIndex> needs { 
 // Do not begin removals if Proton reports a partial or contradictory add.
 fn group_committed(body:str,chunk:Vec<str>) -> bool {
     let doc=obj(body)
-    if doc.is_empty() || doc.root().get("Error").is_some() {return false}
+    if doc.is_empty() || provider_error_present(doc.root()) {return false}
     let code=unsigned_arg(doc.root(),"Code",0)
     if code!=1000 && code!=1001 {return false}
     let .Some(rows)=doc.root().get("Responses") else {return code==1000}
@@ -105,18 +105,19 @@ fn group_committed(body:str,chunk:Vec<str>) -> bool {
     let seen=Set.new<str>()
     let it=rows.elems()
     while it.next(rows) is .Some(row) {
-        if row.get("Error").is_some() {return false}
+        if provider_error_present(row) {return false}
         if row.get("ID").is_some() {
             let id=provider_string(row,"ID")
             if !chunk.contains(id) || !seen.insert(id.clone()) {return false}
         }
         let .Some(result)=row.get("Response") else {return false}
-        if result.get("Error").is_some() || unsigned_arg(result,"Code",0)!=1000 {return false}
+        if provider_error_present(result) || unsigned_arg(result,"Code",0)!=1000 {return false}
     }
     seen.len()==0 || seen.len()==chunk.len()
 }
 
 test "group replacement checks every addition before removing old members" {
+    assert group_committed(r#"{"Code":1001,"Error":null,"Responses":[{"ID":"a","Error":null,"Response":{"Code":1000,"Error":null}}]}"#,["a"])
     assert group_committed(r#"{"Code":1000}"#,["a"])
     assert group_committed(r#"{"Code":1001,"Responses":[{"ID":"b","Response":{"Code":1000}},{"ID":"a","Response":{"Code":1000}}]}"#,["a","b"])
     assert !group_committed(r#"{"Code":2000,"Responses":[{"Response":{"Code":1000}}]}"#,["a"])

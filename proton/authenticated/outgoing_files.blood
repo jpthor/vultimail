@@ -141,7 +141,11 @@ fn receive_attachment(mut a: Account, op: str, args: std.json.DocNode) -> str ne
     if mime=="" { mime = "application/octet-stream" }
     if text {
         mime = std.text.ascii_lower_str(mime.split(";")[0].trim())
-        if mime!="text/plain" && mime!="text/csv" && mime!="text/calendar" { return "null" }
+        let name = std.text.ascii_lower_str(provider_string(file,"Name"))
+        let generic = mime=="application/octet-stream" && (name.ends_with(".txt") || name.ends_with(".csv") || name.ends_with(".ics"))
+        if !generic && mime!="text/plain" && mime!="text/csv" && mime!="text/calendar" {
+            return r#"{"attachment_error":"unsupported"}"#
+        }
     }
     let name = clean_text(provider_string(file,"Name"),400)
     let data = obj(fetch(mut a,"/mail/v4/attachments/$id"))

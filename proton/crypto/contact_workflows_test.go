@@ -148,6 +148,11 @@ func TestContactWorkflows(t *testing.T) {
 		t.Fatal("expected update")
 	}
 	merged["ID"] = "c1"
+	// A provider may serialize the same detached signature with CRLF.
+	for _, card := range merged["Cards"].([]any) {
+		c := card.(record)
+		c["Signature"] = strings.ReplaceAll(strings.ReplaceAll(c["Signature"].(string), "\r\n", "\n"), "\n", "\r\n") + "\r\n"
+	}
 	write("contact.json", record{"Code": 1000, "Contact": merged})
 	undo := record{"snapshot_id": id}
 	review := call("undo_contact_batch", undo)

@@ -159,6 +159,37 @@ priv fn rule_plan(mut a: Account, rows: std.json.DocNode, op: str, args: std.jso
         check:"{\"Version\":2,\"Sieve\":${quoted(script)}}" })
 }
 
+// Proton can ignore Status on POST. Create an inert rule and verify it
+// is paused before installing any reviewed routing instructions.
+fn stage_paused_rule(mut a:Account,rows:std.json.DocNode,name:str,until:u64) -> str needs {Vault,ProtonCurl,std.sys.Random} {
+    let base="/mail/v4/filters"
+    let inert="if false { keep; }"
+    let body="{\"ID\":\"\",\"Name\":${quoted(name)},\"Status\":0,\"Version\":2,\"Sieve\":${quoted(inert)}}"
+    let created=http_write(a.uid,a.access,"POST",base,body)
+    if !successful(created) {return ""}
+    let doc=obj(created.body)
+    let .Some(row)=doc.root().get("Filter") else {return ""}
+    let id=provider_string(row,"ID")
+    if !rule_id(id) || rows.get(id).is_some() || provider_string(row,"Name")!=name ||
+       provider_string(row,"Sieve")!=inert || std.perf.now_ns()>=until {return ""}
+    let status=unsigned_arg(row,"Status",2)
+    if status>1 {return ""}
+    if status==1 {
+        let pause=http_write(a.uid,a.access,"PUT","$base/$id/disable","")
+        if !successful(pause) {return ""}
+    }
+    let fresh=obj(fetch(mut a,base))
+    if fresh.is_empty() {return ""}
+    let .Some(all)=fresh.root().get("Filters") else {return ""}
+    if !all.is_array() || all.len()>1024 {return ""}
+    let inventory=obj(filter_inventory(all))
+    if inventory.is_empty() {return ""}
+    let .Some(current)=inventory.root().get(id) else {return ""}
+    if unsigned_arg(current,"Status",2)!=0 || provider_string(current,"Name")!=name ||
+       provider_string(current,"Sieve")!=inert {return ""}
+    id
+}
+
 fn filter_action(mut a: Account, op: str, args: std.json.DocNode) -> str needs { Vault, ProtonCurl, std.sys.Random } {
     let mutating = op!="list_filters" && op!="preview_filter_matches"
     let prior = RuleReview { token:a.review.token.clone(),snapshot:a.review.snapshot.clone(),until:a.review.until }
@@ -180,7 +211,7 @@ fn filter_action(mut a: Account, op: str, args: std.json.DocNode) -> str needs {
         if token!="" { return "null" }
         return "{${plan.review},\"requires_confirmation\":false}"
     }
-    let binding_fields: Vec<str> = [a.expected.clone(),op.clone(),inventory,plan.target.clone(),plan.review.clone(),plan.path.clone(),plan.body.clone()]
+    let binding_fields: Vec<str> = [a.expected.clone(),op.clone(),inventory.clone(),plan.target.clone(),plan.review.clone(),plan.path.clone(),plan.body.clone()]
     let state = fixture_digest(std.json.encode(binding_fields))
     if token=="" {
         let nonce=owner_nonce() ?? { return "null" }
@@ -196,13 +227,34 @@ fn filter_action(mut a: Account, op: str, args: std.json.DocNode) -> str needs {
         if check.root().get("Issues") is .Some(issues) && (!issues.is_array() || issues.len()!=0) { return "null" }
     }
     if std.perf.now_ns()>=prior.until { return "null" }
-    let reply=http_write(a.uid,a.access,plan.method,plan.path,plan.body)
+    let staged=op=="save_filter" && plan.method=="POST" && !provider_bool(args,"enabled")
+    let key=""
+    if staged {
+        key=stage_paused_rule(mut a,rows.root(),provider_string(args,"name"),prior.until)
+        if key=="" || std.perf.now_ns()>=prior.until {return write_failure("filter-state",0,"")}
+    }
+    let reply=if staged {
+        let compiled=obj(filter_rule(args))
+        let .Some(payload)=compiled.root().get("payload") else {return write_failure("filter-state",0,"")}
+        http_write(a.uid,a.access,"PUT","/mail/v4/filters/$key",payload.encode())
+    } else {http_write(a.uid,a.access,plan.method,plan.path,plan.body)}
+    if staged && !successful(reply) {return write_failure("filter-state",reply.status,reply.body)}
     if !successful(reply) { return "null" }
     if op=="delete_filter" { return r#"{"deleted":true}"# }
     if op=="manage_filter" { return r#"{"updated":true}"# }
     let result=obj(reply.body)
     let .Some(saved)=result.root().get("Filter") else { return "null" }
     if plan.method=="PUT" && provider_string(saved,"ID")!=rule_key(a,provider_string(args,"filter_id")) { return "null" }
+    let expected=if provider_bool(args,"enabled") {1u64} else {0u64}
+    if staged && provider_string(saved,"ID")==key && unsigned_arg(saved,"Status",2)==1 &&
+       std.perf.now_ns()<prior.until {
+        // A replacement must preserve the pause. Contain an unexpected
+        // activation, but still report the unconfirmed write to the caller.
+        let _=http_write(a.uid,a.access,"PUT","/mail/v4/filters/$key/disable","")
+    }
+    if (staged && provider_string(saved,"ID")!=key) || unsigned_arg(saved,"Status",2)!=expected {
+        return write_failure("filter-state",0,"")
+    }
     let value=describe_rule(mut a,saved)
     if value=="" { return "null" }
     "{\"saved\":true,\"filter\":$value}"

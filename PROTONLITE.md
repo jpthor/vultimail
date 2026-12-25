@@ -38,6 +38,10 @@ Use disposable records. The default wizard grants access to all six system folde
 
 The fully enabled native registry includes every original MCP tool name. Inputs and storage semantics differ. Use the schemas discovered on the active server. The SDK uses unofficial APIs and offline tests do not verify the live provider. Contact and event snapshots, file revisions and source labels narrow write races. Client-side reads cannot guarantee server-side atomicity.
 
+For reversible smoke tests, skip creating mail folders, labels and contact groups. MCP supports creating or editing them but has no deletion operation for them. `create_folder` targets Drive. `save_folder` targets mail. `organize_email` cannot move messages directly to Sent or Drafts. Deleting a message moves it to Trash. Never empty Trash to clean up individual test drafts.
+
+`read_attachment` accepts plain text, CSV and calendar data. If Proton reports a generic binary MIME type, the filename must end in `.txt`, `.csv` or `.ics`. The decrypted bytes must be valid UTF-8 without NUL characters.
+
 Mail copy adds a label to the same message. Plain-text forwards reject bodies over 12,000 characters. EML reconstruction does not preserve original transport headers. The iCalendar editor preserves existing series and supports text edits. Use typed operations for timing and RSVP. Complex new components or ambiguous edits may be refused. Directory copies are bounded to 100 descendants. File transfers are limited to 5 MiB each. Replacing a file moves the old link into Versions and uploads a new link. Inspect both locations if the operation fails. The default operation deadline is 40 seconds. Contact exports allow 120 seconds and batch creates and invitations allow 210 seconds.
 
 The encrypted session is stored under `~/.config/vultimail/protonlite-session.FINGERPRINT.gpg`. Protect backups and the owner's GPG keyring. The SDK depends on a prerelease PGPy13 library. The worker receives a local token and grants. The owner process independently checks authorization.
@@ -72,6 +76,8 @@ Filter access starts **off** for new, existing and headless enrollments, includi
 1. Finish writes, pause managed DAV sync and disconnect MCP clients. Upgrade the **full connector** on the agent host. For a delegated install the administrator runs `sudo ./install-legacy.sh box --owner protonbridge` with the original bot and owner names. Follow the [upgrade guide](CONNECTOR.md#grok-bot-upgrade-with-a-separate-login-owner) for other installations. The standalone VultiDAV droplet needs no change.
 2. As the existing login owner, run `vultimail-setup --filters` privately without sudo. Type `ENABLE` to grant access, or press Enter to cancel. The adapter restarts and checks that it can list filters. Leave the enrollment and phone pairings in place.
 3. Reconnect MCP and check `capabilities` for `filters` under `mail_actions` and all three operations below. Check managed DAV before resuming sync. Run the same private command and type `DISABLE` to revoke access. Existing server rules continue to run.
+
+A confirmed disabled creation first stages an inert rule. The connector checks that Proton has paused it before installing the reviewed script. An interruption may leave the staged rule behind. Inspect the rule and its status before any retry.
 
 Use `list_filters` first. Inspect priority, status and conditions, including existing rules that might already file the same mail. Follow `more` with an increased `offset` (default limit 20, maximum 50). Verify the exact top-level destination with `list_folders`. Obtain approval before creating a missing destination with `save_folder`.
 

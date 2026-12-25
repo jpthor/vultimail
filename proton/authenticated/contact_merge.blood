@@ -47,13 +47,24 @@ struct MergeTask {
 }
 
 fn recovery_digest(raw:str) -> str {
+    recovery_fingerprint(raw,true)
+}
+
+// Only normalize ASCII armor framing. Signed vCard bytes stay exact.
+fn recovery_fingerprint(raw:str,canonical:bool) -> str {
     let doc=obj(raw)
     if doc.is_empty() || !valid_sealed_cards(raw) {return ""}
     let fields:Vec<str>=[]
     let it=doc.root().elems()
     while it.next(doc.root()) is .Some(item) {
-        fields.push(provider_string(item,"Data"))
-        fields.push(provider_string(item,"Signature"))
+        let data=provider_string(item,"Data")
+        let signature=provider_string(item,"Signature")
+        if canonical {
+            if unsigned_arg(item,"Type",0)==3 {data=data.replace("\r\n","\n").trim()}
+            signature=signature.replace("\r\n","\n").trim()
+        }
+        fields.push(move data)
+        fields.push(move signature)
     }
     fixture_digest(std.json.encode(fields))
 }
@@ -169,6 +180,8 @@ fn undo_merges(mut a:Account,prior:RuleReview,token:str,id:str) -> str needs {Va
         let actual=recovery_digest(current.sealed)
         if digest=="" {return "null"}
         let matched=actual!="" && actual==provider_string(row,"after")
+        // Older native snapshots hashed the original armored strings.
+        if !matched && actual!="" {matched=recovery_fingerprint(current.sealed,false)==provider_string(row,"after")}
         if row.get("review").is_some() && actual!="" {
             let fingerprint=vault_call("{\"op\":\"contact_recovery\",\"Expected\":\"legacy-digest\",\"Data\":${quoted(current.sealed)}}",64)
             matched=fingerprint.len()==64 && fingerprint==provider_string(row,"after")

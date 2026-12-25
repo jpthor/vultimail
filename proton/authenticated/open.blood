@@ -71,13 +71,15 @@ fn calendar_secret(a: Account, bootstrap: std.json.DocNode) -> str needs { Vault
 fn open_record(mut a: Account, data: str, event: bool, packet: str) -> str needs { Vault, ProtonCurl, std.sys.Random } {
     if !event { return with_user(a,data,"",false) }
     if packet == "" { return "" }
-    if a.bootstrap.is_empty() {
+    if a.bootstrap.is_empty() || a.bootstrap_calendar!=a.calendar {
         let route = "/calendar/v1/${a.calendar}/bootstrap"
         let value = fetch(mut a,route)
         a.bootstrap = move value
+        a.bootstrap_calendar = a.calendar.clone()
     }
     let doc = obj(a.bootstrap)
     if doc.is_empty() { return "" }
+    if doc.root().get("CalendarID").is_some() && provider_string(doc.root(),"CalendarID")!=a.calendar { return "" }
     let pass = calendar_secret(a,doc.root())
     if pass.is_empty() { return "" }
     let .Some(keys) = doc.root().get("Keys") else { return "" }

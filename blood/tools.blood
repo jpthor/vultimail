@@ -141,6 +141,9 @@ fn dispatch(scope: Scope, path: Endpoints, name: str, input: std.json.DocNode) -
             scope.grants.contains("send") || scope.grants.contains("attachments")
         if !metadata_only(obj, handles) { return "" }
     }
+    if op=="read_attachment" && obj.get("attachment_error").is_some() {
+        return "Unsupported attachment type. Read plain text, CSV or calendar files only."
+    }
     if obj.get("write_error").is_some() { return mutation_error(obj) }
     if obj.get("contact_error").is_some() { return contact_error(op, obj) }
     with_notice(obj)

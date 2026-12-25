@@ -58,6 +58,7 @@ test "untrusted contact diagnostics are sanitized and retain recovery details" {
 
 fn mutation_error(obj:std.json.DocNode) -> str {
     let reason=match string_field(obj,"write_error") {
+        "filter-state" => "filter status or staged rule",
         "calendar-bootstrap" => "calendar bootstrap",
         "calendar-member-or-key" => "calendar membership or key",
         "calendar-validation" => "calendar validation or signing",

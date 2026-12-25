@@ -19,7 +19,10 @@ func TestAttachmentOnly(t *testing.T) {
 		file := record{"ID": "attachment-1", "Name": "note.txt", "MIMEType": "text/plain", "Size": 12, "KeyPackets": split.GetBinaryKeyPacket()}
 		message := record{"ID": "m1", "Time": 1735689600, "Subject": "fixture", "Sender": record{"Address": "author@example.invalid"}, "Unread": 1, "AddressID": "addr", "LabelIDs": []string{"0"}}
 		write("messages.json", record{"Code": 1000, "Messages": []record{message}})
-		message["Attachments"] = []record{file}
+		message["Attachments"] = []record{file,
+			{"ID": "attachment-1", "Name": "note.TXT", "MIMEType": "application/octet-stream", "KeyPackets": split.GetBinaryKeyPacket()},
+			{"ID": "attachment-1", "Name": "note.txt", "MIMEType": "image/png", "KeyPackets": split.GetBinaryKeyPacket()},
+		}
 		message["Body"] = driveWrap(ring, []byte("unapproved body"), nil)
 		write("message.json", record{"Code": 1000, "Message": message})
 	})
@@ -39,6 +42,15 @@ func TestAttachmentOnly(t *testing.T) {
 	if call("read_attachment", req)["body"] != "example text" || call("download_attachment", req)["base64"] != base64.StdEncoding.EncodeToString([]byte("example text")) {
 		t.Fatal("attachment unavailable")
 	}
+	req["number"] = 2
+	if call("read_attachment", req)["body"] != "example text" {
+		t.Fatal("generic .TXT denied")
+	}
+	req["number"] = 3
+	if call("read_attachment", req)["attachment_error"] != "unsupported" {
+		t.Fatal("explicit binary type ignored")
+	}
+	req["number"] = 1
 	req["folder"] = "Sent"
 	if call("read_attachment", req) != nil {
 		t.Fatal("wrong folder accepted")

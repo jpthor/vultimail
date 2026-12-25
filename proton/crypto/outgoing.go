@@ -117,7 +117,7 @@ func outgoing(r *Request) []byte {
 		}
 		if in.Action == "text" {
 			data = bytes.TrimPrefix(data, []byte{0xef, 0xbb, 0xbf})
-			if !utf8.Valid(data) {
+			if !utf8.Valid(data) || bytes.IndexByte(data, 0) >= 0 {
 				return nil
 			}
 			end := 0

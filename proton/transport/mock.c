@@ -80,7 +80,15 @@ uint64_t vm_proton_https(const uint8_t *uid, size_t uid_len,
         }
         else if (contains(route,len,"/core/v4/keys?Email=")) file="keys";
         else if (contains(route,len,"/mail/v4/attachments/")) file="attachment";
-        else if (EQ(route,len,"/mail/v4/filters")) file="filters";
+        else if (EQ(route,len,"/mail/v4/filters")) {
+            file="filters";
+            char path[4096]; struct stat st;
+            int n=snprintf(path,sizeof path,"%s/filter_disable.request",dir);
+            if(n>0 && (size_t)n<sizeof path && !stat(path,&st)) {
+                n=snprintf(path,sizeof path,"%s/filters_paused.json",dir);
+                if(n>0 && (size_t)n<sizeof path && !stat(path,&st)) file="filters_paused";
+            }
+        }
         else if (EQ(route,len,"/auth/v4/2fa")) file = "totp";
         else if (EQ(route,len,"/core/v4/users")) file = "users";
         else if (EQ(route,len,"/core/v4/labels?Type=2")) file="groups";
