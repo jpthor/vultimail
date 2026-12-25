@@ -1,0 +1,7 @@
+namespace vmtools
+
+fn relay_path() -> str needs {std.sys.Env} {
+    let path=std.sys.Env.var_non_empty("VULTIMAIL_TOOLS_RELAY") ?? return ""
+    if path.starts_with("/tmp/") {path} else {""}
+}
+fn tool_wait(_seconds:u64) needs {std.sys.Clock} {}

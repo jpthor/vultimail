@@ -1,6 +1,6 @@
 namespace vmtools
 
-fn backup_binding(mut c:Client,b:BackupArgs) -> Option<Snapshot> needs {ToolIPC,std.os.Libc} {
+fn backup_binding(mut c:Client,b:BackupArgs) -> Option<Snapshot> needs {std.sys.Clock,std.os.Libc} {
     let caps=ipc_object(c.capabilities)
     if caps.is_empty() || caps.root().get("read_only")?.encode()!="false" {return .None}
     let grants=std.json.decode<Vec<str>>(caps.root().get("grants")?.encode()) ?? return .None
@@ -47,7 +47,7 @@ fn backup_pinned(actual:Snapshot,expected:Snapshot) -> bool {
     true
 }
 
-fn backup_read(mut c:Client,path:str,name:str,pin:str) -> Option<str> needs {ToolIPC,std.os.Libc} {
+fn backup_read(mut c:Client,path:str,name:str,pin:str) -> Option<str> needs {std.sys.Clock,std.os.Libc} {
     if path=="" {return .None}
     let tool=if name=="contacts" {"read_contact"} else {"read_event"}
     let arg=if name=="contacts" {""} else {",\"calendar_identity\":\"$pin\""}
@@ -130,7 +130,7 @@ priv fn join_event_windows(first:str,second:str) -> Option<str> {
 
 struct CalendarBackup { bodies:Vec<str>=[], windows:Vec<str>=[] }
 
-fn backup_events(mut c:Client,name:str,pin:str,dates:Vec<str>,capture:bool) -> Option<CalendarBackup> needs {ToolIPC,std.os.Libc} {
+fn backup_events(mut c:Client,name:str,pin:str,dates:Vec<str>,capture:bool) -> Option<CalendarBackup> needs {std.sys.Clock,std.os.Libc} {
     if !date_pair(dates) {return .None}
     let lo=day_ns(dates[0]) ?? return .None
     let hi=day_ns(dates[1]) ?? return .None
@@ -185,7 +185,7 @@ fn backup_events(mut c:Client,name:str,pin:str,dates:Vec<str>,capture:bool) -> O
     .Some(move result)
 }
 
-fn capture_backup(mut c:Client,b:BackupArgs,dates:Vec<str>,expected:Snapshot) -> Option<Snapshot> needs {std.sys.Clock,ToolIPC,std.os.Libc} {
+fn capture_backup(mut c:Client,b:BackupArgs,dates:Vec<str>,expected:Snapshot) -> Option<Snapshot> needs {std.sys.Clock,std.os.Libc} {
     let s=backup_binding(mut c,b) ?? return .None
     if expected.owner!="" && !backup_pinned(s,expected) {return .None}
     s.dates=dates.clone()

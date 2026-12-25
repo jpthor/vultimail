@@ -2,14 +2,17 @@ namespace vmtools
 
 // The old importer fingerprinted the normalized Android 2.1 fields before
 // upgrading to v4. Preserve property order and repeated identical records.
-fn android_uid(props:Vec<str>,mut repeats:Map<str,u64>) -> str needs {ToolIPC} {
+fn android_uid(props:Vec<str>,mut repeats:Map<str,u64>) -> str  {
     let fingerprint=std.enc.hex_32(std.crypto.sha256(std.text.join(props,"\r\n")))
     let index=(repeats.get(fingerprint) ?? 0)+1
     repeats.insert(fingerprint.clone(),index)
     let data=std.bytes.of_str("vultimail:android:$fingerprint:$index")
-    let hash=std.bytes.Bytes.zeroed(20)
-    if ToolIPC.uid(data,mut hash.slice_mut(0,20))!=1 {return ""}
-    let bytes=hash.view_of()
+    // RFC 4122 UUIDv5, URL namespace.
+    let ns:[u8;16]=[0x6b,0xa7,0xb8,0x11,0x9d,0xad,0x11,0xd1,0x80,0xb4,0x00,0xc0,0x4f,0xd4,0x30,0xc8]
+    let sha=std.crypto.Sha1.new()
+    sha.update(ns)
+    sha.update(data)
+    let bytes=sha.finish()
     let variant=bytes[8]/16%4+8
     let digits="0123456789ab"
     let h=std.enc.hex_str(bytes)
@@ -135,7 +138,7 @@ fn android_body(fields:Vec<str>,uid:str) -> Option<str> {
     .Some(move body)
 }
 
-fn android_cards(raw:str) -> Option<Vec<Card>> needs {ToolIPC} {
+fn android_cards(raw:str) -> Option<Vec<Card>>  {
     let rows=raw.replace("\r\n","\n").replace("\r","\n").split("\n")
     let result:Vec<Card>=[]
     let repeats=Map.new<str,u64>()

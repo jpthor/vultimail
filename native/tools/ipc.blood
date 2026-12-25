@@ -1,0 +1,121 @@
+namespace vmtools
+
+@repr(C)
+struct CoreLimit {soft:u64, hard:u64}
+extern service ToolSys {
+    fn uid() -> u32 = "getuid";
+    fn euid() -> u32 = "geteuid";
+    fn limit(resource:i32,limit:CoreLimit) -> i32 = "setrlimit";
+    fn mask(mode:u32) -> u32 = "umask";
+}
+
+fn unprivileged() -> bool needs {ToolSys} {
+    ToolSys.euid()!=0 && ToolSys.euid()==ToolSys.uid()
+}
+
+fn close_raw(fd:i32) -> bool needs {std.os.Libc} {
+    let handle=std.os.from_raw(fd)
+    std.os.close(move handle) ?? return false
+    true
+}
+
+priv fn launch(path:str,child:i32) -> i32 needs {std.sys.ProcSys} {
+    provide {std.sys.ProcSys} {
+        let actions=std.sys.SpawnActions {words:[0;12]}
+        if std.sys.ProcSys.actions_init(mut actions)!=0 {return -1}
+        defer {let _=std.sys.ProcSys.actions_destroy(mut actions)}
+        if std.sys.ProcSys.actions_dup(mut actions,child,0)!=0 ||
+           std.sys.ProcSys.actions_dup(mut actions,child,1)!=0 ||
+           std.sys.ProcSys.actions_open(mut actions,2,"/dev/null",std.os.O_WRONLY,0)!=0 {return -1}
+        let pid=std.sys.SpawnPid {value:0}
+        let rc=std.sys.ProcSys.spawn_attrs(mut pid,path,.Some(actions),.None,[path.clone()],[]) ?? return -1
+        if rc==0 {pid.value} else {-1}
+    }
+}
+
+fn tool_start() -> Option<Client> needs {std.sys.ProcSys,ToolSys,std.sys.Env,std.os.Libc} {
+    if !unprivileged() {return .None}
+    let path=relay_path()
+    if path=="" {return .None}
+    let (a,b)=std.os.unix_pair() ?? return .None
+    let fd=std.os.into_raw(move a)
+    let child=std.os.into_raw(move b)
+    defer {let _=close_raw(child)}
+    let keep=false
+    defer {if !keep {let _=close_raw(fd)}}
+    if fd<=2 || child<=2 {return .None}
+    for n in [fd,child] {
+        let _=std.os.Libc.fcntl(n,std.os.F_SETFD,std.os.FD_CLOEXEC) ?? return .None
+    }
+    std.os.fcntl_nonblocking(fd,true) ?? return .None
+    let pid=launch(path,child)
+    if pid<=0 {return .None}
+    keep=true
+    .Some(Client {fd:fd,pid:pid})
+}
+
+fn tool_close(mut c:Client) needs {std.os.Libc,std.sys.ProcSys} {
+    if c.fd>=0 {let _=close_raw(c.fd);c.fd=-1}
+    if c.pid<=0 {return}
+    provide {std.sys.ProcSys} {
+        let _=std.sys.ProcSys.kill(c.pid,9)
+        let status=std.sys.SpawnStatus {value:0}
+        loop {
+            let _=try {std.sys.ProcSys.wait(c.pid,mut status,0)?}
+                catch {err=>if err.code==std.os.EINTR {continue} else {break}}
+            break
+        }
+    }
+    c.pid=-1
+}
+
+priv fn ready(c:Client,event:i16) -> bool needs {std.os.Libc,std.sys.Clock} {
+    while c.fd>=0 {
+        let now=std.sys.Clock.now()
+        if now>=c.deadline {return false}
+        let batch=std.os.poll_batch(c.fd,event)
+        let timeout=((c.deadline-now+999999)/1000000).to_i32()
+        let r=try {std.os.Libc.poll(mut batch,std.ffi.CNfds.from_u64(1),timeout)?}
+            catch {err=>if err.code==std.os.EINTR {continue} else {return false}}
+        return r>0 && batch.items[0].revents & event!=0
+    }
+    false
+}
+
+fn tool_send(mut c:Client,data:[u8]) -> bool needs {std.os.Libc,std.sys.Clock} {
+    c.deadline=std.sys.Clock.now()+235000000000
+    let fd=std.os.from_raw(c.fd)
+    defer {let _=std.os.into_raw(move fd)}
+    let pos=0u64
+    while pos<data.len() && ready(c,std.os.POLLOUT) {
+        let n=try {std.os.send(fd,data[pos..data.len()])?}
+            catch {err=>if err.code==std.os.EINTR || err.code==std.os.EAGAIN {continue} else {return false}}
+        if n==0 {return false}
+        pos+=n
+    }
+    pos==data.len()
+}
+
+fn tool_read(c:Client,mut out:[u8]) -> u64 needs {std.os.Libc,std.sys.Clock} {
+    while ready(c,std.os.POLLIN) {
+        let n=try {std.os.Libc.read(c.fd,mut out)?}
+            catch {err=>if err.code==std.os.EINTR || err.code==std.os.EAGAIN {continue} else {return 0}}
+        return n.to_u64()
+    }
+    0
+}
+
+test "an expired IPC deadline refuses a ready reply" {
+    provide {std.os.Libc,std.sys.Clock.Live} {
+        let (a,b)=std.os.unix_pair()?
+        defer std.os.close(move a)?
+        defer std.os.close(move b)?
+        assert std.os.send(b,std.bytes.of_str("reply"))?==5
+        let c=Client {fd:a.borrow().raw_fd()}
+        let out=std.bytes.Bytes.zeroed(5)
+        assert tool_read(c,mut out.slice_mut(0,5))==0
+        c.deadline=std.sys.Clock.now()+1000000000
+        assert tool_read(c,mut out.slice_mut(0,5))==5
+        assert (out.to_str() ?? "")=="reply"
+    }
+}

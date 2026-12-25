@@ -1,7 +1,7 @@
 namespace vmtools
 
 pub fn main() -> u8 needs {std.sys.Env,std.os.Libc,std.sys.Process,std.sys.Stdio,std.sys.Clock,std.sys.Random} {
-    provide {ToolIPC,BackupIO} {
+    provide {ToolSys,std.sys.ProcSys} {
         let args=std.os.args()
         if !args.is_empty() {
             let sub:Vec<str>=[]

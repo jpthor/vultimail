@@ -1,0 +1,6 @@
+namespace vmtools
+
+fn relay_path() -> str needs {std.sys.Env} {"/usr/local/bin/vultimail-mcp"}
+fn tool_wait(seconds:u64) needs {std.sys.Clock} {
+    if seconds>0 && seconds<=300 {std.time.sleep(std.time.seconds(seconds.to_i64()))}
+}

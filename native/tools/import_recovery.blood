@@ -82,7 +82,7 @@ fn import_plan(sources:Vec<Card>,current:Vec<Card>,log:BatchLog) -> Option<Vec<u
     .Some(move missing)
 }
 
-fn import_pin(mut c:Client,account:str) -> str needs {ToolIPC,std.os.Libc} {
+fn import_pin(mut c:Client,account:str) -> str needs {std.sys.Clock,std.os.Libc} {
     let .Some(raw)=read_contacts(mut c,"check_contact_account","{\"address\":${std.json.encode(account)}}") else {return ""}
     let doc=ipc_object(raw)
     let .Some(matches)=doc.root().get("matches") else {return ""}
@@ -93,7 +93,7 @@ fn import_pin(mut c:Client,account:str) -> str needs {ToolIPC,std.os.Libc} {
     pin
 }
 
-fn scan_missing(mut c:Client,cards:Vec<Card>,log:BatchLog,account:str,pin:str) -> Option<Vec<u64>> needs {ToolIPC,std.os.Libc} {
+fn scan_missing(mut c:Client,cards:Vec<Card>,log:BatchLog,account:str,pin:str) -> Option<Vec<u64>> needs {std.sys.Clock,std.os.Libc} {
     if pin=="" || import_pin(mut c,account)!=pin {return .None}
     let .Some(current)=verified_contacts(mut c) else {return .None}
     if import_pin(mut c,account)!=pin {return .None}
@@ -118,10 +118,10 @@ fn unresolved(missing:Vec<u64>,group:Vec<u64>,later:Vec<u64>,prior:Vec<u64>) -> 
     .Some(move subset)
 }
 
-fn reconcile(mut c:Client,cards:Vec<Card>,log:BatchLog,account:str,pin:str,group:Vec<u64>,later:Vec<u64>,policy:Recovery) -> Option<Vec<u64>> needs {ToolIPC,std.os.Libc} {
+fn reconcile(mut c:Client,cards:Vec<Card>,log:BatchLog,account:str,pin:str,group:Vec<u64>,later:Vec<u64>,policy:Recovery) -> Option<Vec<u64>> needs {std.sys.Clock,std.os.Libc} {
     let prior=group.clone()
     for scan in 0..4 {
-        let _=ToolIPC.wait([policy.delay,5,10,20][scan])
+        tool_wait([policy.delay,5,10,20][scan])
         let .Some(missing)=scan_missing(mut c,cards,log,account,pin) else {return .None}
         let .Some(next)=unresolved(missing,group,later,prior) else {return .None}
         if next.is_empty() {return .Some(move next)}
@@ -137,7 +137,7 @@ fn reconcile(mut c:Client,cards:Vec<Card>,log:BatchLog,account:str,pin:str,group
     .None
 }
 
-fn commit_import(mut c:Client,cards:Vec<Card>,mut log:BatchLog,account:str,pin:str,batch:Vec<u64>,later:Vec<u64>) -> bool needs {ToolIPC,std.os.Libc} {
+fn commit_import(mut c:Client,cards:Vec<Card>,mut log:BatchLog,account:str,pin:str,batch:Vec<u64>,later:Vec<u64>) -> bool needs {std.sys.Clock,std.os.Libc} {
     let group=batch.clone()
     for attempt in 0..4 {
         if import_pin(mut c,account)!=pin {return false}

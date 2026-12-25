@@ -3,8 +3,7 @@ Package {
     version: "0.1.0"
     entry: "vmtools.main"
     ffi: .Some { value: Ffi {
-        symbols: ["vm_tool_*", "vm_backup_*"]
-        common: Link { c_sources: ["client.c", "backup.c"], libs: ["crypto"] }
+        symbols: ["getuid", "geteuid", "setrlimit", "umask"]
     } }
     test_deps: [Dep { name: "verify", source: .Blood }]
 }

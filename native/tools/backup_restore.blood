@@ -121,7 +121,7 @@ fn recovery_plan(saved:Snapshot,current:Snapshot,digest:str,only:Vec<u64>) -> Op
     .Some(move plan)
 }
 
-fn restore_snapshot(mut c:Client,b:BackupArgs,s:Snapshot,digest:str) -> bool needs {ToolIPC,std.os.Libc,std.sys.Stdio,std.sys.Clock} {
+fn restore_snapshot(mut c:Client,b:BackupArgs,s:Snapshot,digest:str) -> bool needs {ToolSys,std.sys.Env,std.sys.Clock,std.os.Libc,std.sys.Stdio} {
     let now=capture_backup(mut c,b,s.dates,s) ?? return false
     let plan=recovery_plan(s,now,digest,b.only) ?? return false
     std.sys.Stdio.write_out("Create ${plan.items.len()} missing records. Skipped ${plan.skipped} (duplicate ${plan.duplicate}, unchanged ${plan.unchanged}, changed ${plan.changed}, manual ${plan.manual}).\n") ?? return false

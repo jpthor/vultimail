@@ -1,0 +1,117 @@
+namespace vmtools
+
+const BACKUP_HEADER:str="VultiMail backup 1\n"
+const BACKUP_LIMIT:u64=268435456
+
+priv fn backup_filename(path:str) -> bool {
+    path!="" && path.len()<(if std.os.linux() {4078} else {1006}) && !path.contains("\x00")
+}
+
+fn backup_vacant(path:str) -> bool needs {std.os.Libc} {
+    if !backup_filename(path) {return false}
+    let _=try {std.os.lstat(path)?} catch {e=>return e.code==std.os.ENOENT}
+    false
+}
+
+fn backup_directory(path:str) -> bool needs {std.os.Libc} {
+    if !backup_filename(path) {return false}
+    std.os.mkdir(path,448) ?? return false
+    true
+}
+
+// Keep both locks until the entire review or restore completes.
+struct BackupFiles {keyfd:i32=-1, archivefd:i32=-1, key:std.bytes.Bytes}
+fn backup_finish(mut files:BackupFiles) needs {std.os.Libc} {
+    files.key.zeroize()
+    if files.keyfd>=0 {let _=close_raw(files.keyfd)}
+    if files.archivefd>=0 {let _=close_raw(files.archivefd)}
+}
+
+priv fn read_locked(path:str,is_key:bool,mut locked:i32,mut out:std.bytes.Bytes) -> bool needs {ToolSys,std.os.Libc} {
+    if !backup_filename(path) || locked>=0 {return false}
+    let flags=std.os.O_RDONLY | std.os.O_CLOEXEC | std.os.O_NONBLOCK | std.os.o_nofollow()
+    let fd=std.os.Libc.open(path,flags,0) ?? return false
+    locked=fd
+    let st=std.sys.zero_stat()
+    let _=std.os.Libc.fstat(fd,mut st) ?? return false
+    let mode=std.sys.stat_mode(st)
+    if (mode & 0xf000)!=0x8000 || (mode & 63)!=0 || std.sys.stat_uid(st)!=ToolSys.euid() ||
+        std.sys.stat_nlink(st)!=1 {return false}
+    let _=std.os.Libc.flock(fd,std.os.LOCK_EX | std.os.LOCK_NB) ?? return false
+    let size=std.sys.stat_size(st)
+    if size<=0 || size>BACKUP_LIMIT.to_i64() || (is_key && size!=32) {return false}
+    let n=size.to_u64()
+    out.resize(n,0)
+    let pos=0u64
+    while pos<n {
+        let count=try {std.os.Libc.read(fd,mut out.slice_mut(pos,n))?}
+            catch {e=>if e.code==std.os.EINTR {continue} else {return false}}
+        if count<=0 {return false}
+        pos+=count.to_u64()
+    }
+    let last=std.bytes.Bytes.zeroed(1)
+    (std.os.Libc.read(fd,mut last.slice_mut(0,1)) ?? -1)==0
+}
+
+// Create a private sibling, sync and close it before publishing via link(2).
+// A competing writer can win the name but can never be overwritten.
+fn backup_publish(path:str,data:[u8]) -> bool needs {std.os.Libc,std.sys.Random} {
+    if !backup_filename(path) || data.len()==0 || data.len()>BACKUP_LIMIT {return false}
+    let suffix=std.sys.Random.bytes(8) ?? return false
+    let tmp="$path.${std.enc.hex_str(suffix.view_of())}"
+    let flags=std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC
+    let raw=std.os.Libc.open(tmp,flags,384) ?? return false
+    defer std.os.unlink_quiet(tmp)
+    let fd=std.os.from_raw(raw)
+    let ok=write_synced(fd,raw,data)
+    let closed=close_raw(std.os.into_raw(move fd))
+    if !closed || !ok {return false}
+    std.os.link(tmp,path) ?? return false
+    true
+}
+
+priv fn write_synced(fd:std.os.Fd,raw:i32,data:[u8]) -> bool needs {std.os.Libc} {
+    std.os.write_all(fd,data) ?? return false
+    (std.os.Libc.fsync(raw) ?? -1)==0
+}
+
+fn backup_generate(path:str) -> bool needs {std.os.Libc,std.sys.Random} {
+    let key=std.sys.Random.bytes(32) ?? return false
+    defer key.zeroize()
+    backup_publish(path,key.view_of())
+}
+
+fn backup_key(mut files:BackupFiles,path:str) -> bool needs {ToolSys,std.os.Libc} {
+    read_locked(path,true,mut files.keyfd,mut files.key)
+}
+
+fn backup_store(files:BackupFiles,path:str,plain:[u8]) -> bool needs {std.os.Libc,std.sys.Random} {
+    let aad=std.bytes.of_str(BACKUP_HEADER)
+    if files.keyfd<0 || plain.len()==0 || plain.len()>BACKUP_LIMIT-aad.len()-28 {return false}
+    let iv=std.sys.Random.bytes(12) ?? return false
+    let sealed=std.bytes.Bytes.new()
+    std.crypto.aes_gcm_seal(files.key.view_of(),iv.view_of(),aad,plain,mut sealed) ?? return false
+    let archive=std.bytes.Bytes.new()
+    archive.push_bytes(aad)
+    archive.push_bytes(iv.view_of())
+    archive.push_bytes(sealed.view_of())
+    backup_publish(path,archive.view_of())
+}
+
+fn backup_load(mut files:BackupFiles,path:str,mut plain:std.bytes.Bytes) -> Option<str> needs {ToolSys,std.os.Libc} {
+    let archive=std.bytes.Bytes.new()
+    if files.keyfd<0 || !read_locked(path,false,mut files.archivefd,mut archive) {return .None}
+    let n=BACKUP_HEADER.len()
+    if archive.len()<=n+28 || (archive.to_str_range(0,n) ?? "")!=BACKUP_HEADER {return .None}
+    std.crypto.aes_gcm_open(files.key.view_of(),archive.view_range(n,n+12),archive.view_range(0,n),
+        archive.view_range(n+12,archive.len()),mut plain) ?? return .None
+    .Some(std.enc.hex_32(std.crypto.sha256(archive.view_of())))
+}
+
+test "backup destinations reject embedded NUL and preserve room for the private sibling" {
+    assert !backup_filename("")
+    assert !backup_filename("name\x00alias")
+    assert backup_filename("records.vmb")
+    let large=std.bytes.Bytes.zeroed(4096)
+    assert !backup_filename(large.to_str() ?? "")
+}

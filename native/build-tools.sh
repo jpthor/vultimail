@@ -8,22 +8,12 @@ if [[ ${1:-} == --mock ]]; then mock=true; shift; fi
 out=$1
 stage=$(mktemp -d)
 trap 'rm -rf -- "$stage"' EXIT
-cp tools/*.{blood,c,lock} "$stage/"
-cd "$stage"
+cp tools/*.{blood,lock} "$stage/"
 if "$mock"; then
     [[ $out == */vultimail-tools-mock ]]
-    { echo '#define VM_TOOL_FIXTURE 1'; cat client.c; } > mock
-    mv mock client.c
+    cp tools-relay-mock.blood "$stage/relay.blood"
 fi
-if [[ -n ${VM_STATIC_LIBS:-} ]]; then
-    cp "$VM_STATIC_LIBS/libvm_crypto.a" .
-    sed -i 's/libs: \["crypto"\]/libs: ["vm_crypto","dl","pthread"], lib_dirs: ["."]/' package.blood
-elif [[ $(uname -s) == Darwin ]]; then
-    prefix=$(brew --prefix openssl@3)
-    cp -R "$prefix/include/openssl" .
-    cp "$prefix/lib/libcrypto.a" .
-    sed -i '' 's/libs: \["crypto"\]/libs: ["crypto"], include_dirs: ["."], lib_dirs: ["."]/' package.blood
-fi
+cd "$stage"
 blood pkg fetch
 blood check
 if "$mock"; then

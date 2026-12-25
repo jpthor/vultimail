@@ -28,13 +28,13 @@ fn throttle_seconds(text:str) -> Option<u64> {
 }
 
 // Retry only the throttled page. The owner and worker remain free during sleep.
-fn read_contacts(mut c:Client,op:str,args:str) -> Option<str> needs {ToolIPC,std.os.Libc} {
+fn read_contacts(mut c:Client,op:str,args:str) -> Option<str> needs {std.sys.Clock,std.os.Libc} {
     let delay=2u64
     for attempt in 0..6 {
         if call(mut c,op,args) is .Some(reply) {return .Some(move reply)}
         let .Some(wait)=throttle_seconds(c.diagnostic) else {return .None}
         if attempt==5 {return .None}
-        let _=ToolIPC.wait(std.num.max(wait,delay))
+        tool_wait(std.num.max(wait,delay))
         delay*=2
     }
     .None
@@ -42,7 +42,7 @@ fn read_contacts(mut c:Client,op:str,args:str) -> Option<str> needs {ToolIPC,std
 
 struct ContactIndex {ids:Vec<str>,revisions:Map<str,str>,seen:Set<str>}
 
-fn contact_index(mut c:Client) -> Option<ContactIndex> needs {ToolIPC,std.os.Libc} {
+fn contact_index(mut c:Client) -> Option<ContactIndex> needs {std.sys.Clock,std.os.Libc} {
     if !available(c,"contacts") || !c.tools.contains("list_contact_records") || !c.tools.contains("read_contact") {return .None}
     let ids:Vec<str>=[]
     let revisions=Map.new<str,str>()
@@ -72,7 +72,7 @@ fn contact_index(mut c:Client) -> Option<ContactIndex> needs {ToolIPC,std.os.Lib
     .Some(ContactIndex {ids:move ids,revisions:move revisions,seen:move seen})
 }
 
-fn verified_contacts(mut c:Client) -> Option<Vec<Card>> needs {ToolIPC,std.os.Libc} {
+fn verified_contacts(mut c:Client) -> Option<Vec<Card>> needs {std.sys.Clock,std.os.Libc} {
     let .Some(cards)=backup_contacts(mut c) else {return .None}
     if !unique_source_uids(cards) {return .None}
     .Some(move cards)
@@ -88,7 +88,7 @@ fn unique_source_uids(cards:Vec<Card>) -> bool {
 
 // Backups retain every nonempty record under its unique owner handle.
 // Missing and repeated UIDs are recovery exclusions, not export errors.
-fn backup_contacts(mut c:Client) -> Option<Vec<Card>> needs {ToolIPC,std.os.Libc} {
+fn backup_contacts(mut c:Client) -> Option<Vec<Card>> needs {std.sys.Clock,std.os.Libc} {
     let .Some(index)=contact_index(mut c) else {return .None}
     let .Some(cards)=read_inventory(mut c,index) else {return .None}
     let .Some(after)=contact_index(mut c) else {return .None}
@@ -99,7 +99,7 @@ fn backup_contacts(mut c:Client) -> Option<Vec<Card>> needs {ToolIPC,std.os.Libc
     .Some(move cards)
 }
 
-fn read_inventory(mut c:Client,index:ContactIndex) -> Option<Vec<Card>> needs {ToolIPC,std.os.Libc} {
+fn read_inventory(mut c:Client,index:ContactIndex) -> Option<Vec<Card>> needs {std.sys.Clock,std.os.Libc} {
     let total=index.ids.len()
     let by_id=Map.new<str,str>()
     let bytes=0u64

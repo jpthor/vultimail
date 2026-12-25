@@ -47,7 +47,7 @@ fn import_file(fd:std.os.Fd) -> str needs {std.os.Libc} fails {std.os.Errno} {
     buf.to_str() ?? ""
 }
 
-fn import_run(opts:ImportArgs,cards:Vec<Card>) -> bool needs {ToolIPC,std.os.Libc,std.sys.Stdio} {
+fn import_run(opts:ImportArgs,cards:Vec<Card>) -> bool needs {std.sys.ProcSys,ToolSys,std.sys.Env,std.sys.Clock,std.os.Libc,std.sys.Stdio} {
     let .Some(c)=connect() else {return false}
     defer disconnect(mut c)
     if !available(c,"contacts") || !c.tools.contains("create_contacts") {return false}
@@ -82,7 +82,7 @@ fn import_run(opts:ImportArgs,cards:Vec<Card>) -> bool needs {ToolIPC,std.os.Lib
     true
 }
 
-fn import_main(args:Vec<str>) -> u8 needs {ToolIPC,std.os.Libc,std.sys.Stdio} {
+fn import_main(args:Vec<str>) -> u8 needs {std.sys.ProcSys,ToolSys,std.sys.Env,std.sys.Clock,std.os.Libc,std.sys.Stdio} {
     let .Some(opts)=parse_import(args) else {
         std.sys.Stdio.eprintln("Usage: vultimail-tools import /absolute/path.vcf --account EMAIL --expected COUNT --sha256 DIGEST [--offline | --apply [--limit N]] [--batch-size 1-100]")
         return 2
@@ -92,7 +92,7 @@ fn import_main(args:Vec<str>) -> u8 needs {ToolIPC,std.os.Libc,std.sys.Stdio} {
 
 // Keep the advisory lock for the entire preview or apply, including the
 // uncertainty window. A second invocation on the same source must stop.
-fn do_import(opts:ImportArgs) -> u8 needs {ToolIPC,std.os.Libc,std.sys.Stdio} fails {std.os.Errno} {
+fn do_import(opts:ImportArgs) -> u8 needs {std.sys.ProcSys,ToolSys,std.sys.Env,std.sys.Clock,std.os.Libc,std.sys.Stdio} fails {std.os.Errno} {
     let fd=std.os.open(opts.path,std.os.O_RDONLY | std.os.O_CLOEXEC | std.os.o_nofollow() | std.os.O_NONBLOCK,0)?
     defer std.os.close(move fd)?
     let raw=import_file(fd)?
