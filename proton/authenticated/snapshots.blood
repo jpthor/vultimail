@@ -75,6 +75,7 @@ priv fn snapshot_packet(a:Account,data:str,sig:str,seal:bool) -> str needs {Cryp
     while it.next(keys) is .Some(key) {
         if unsigned_arg(key,"Active",1)!=1 || (seal && unsigned_arg(key,"Primary",0)!=1) {continue}
         let private=provider_string(key,"PrivateKey")
+        defer std.text.zeroize(mut private)
         if private=="" {continue}
         if seal {return ""}
     }

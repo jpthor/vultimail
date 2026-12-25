@@ -15,7 +15,9 @@ priv fn stream_size(action:str,n:u64) -> bool {
 priv fn stream_wrap(p:u64,row:std.json.DocNode) -> str needs {CryptoBridge} {
     let public=provider_string(row,"Public")
     if !public.starts_with("-----BEGIN PGP PUBLIC KEY BLOCK-----") {return ""}
-    let token=pgp_decode(p,provider_string(row,"Key"))
+    let session_key=provider_string(row,"Key")
+    defer std.text.zeroize(mut session_key)
+    let token=pgp_decode(p,session_key)
     if token==0 || !stream_size("wrap",pgp_len(p,token)) {return ""}
     let armor=pgp_value(p,public)
     if armor==0 {return ""}
@@ -47,6 +49,9 @@ priv fn stream_ring(p:u64,req:std.json.DocNode) -> u64 needs {CryptoBridge} {
     let armor=provider_string(req,"PrivateKey")
     let secret=provider_string(req,"Secret64")
     let pass=provider_string(req,"Passphrase")
+    defer std.text.zeroize(mut armor)
+    defer std.text.zeroize(mut secret)
+    defer std.text.zeroize(mut pass)
     if armor=="" || (pass=="")==(secret=="") {return 0}
     let password=if secret=="" {pgp_value(p,pass)} else {pgp_decode(p,secret)}
     if password==0 || pgp_len(p,password)==0 {return 0}
@@ -73,6 +78,7 @@ fn packet_stream(p:u64,req:std.json.DocNode,raw:str) -> str needs {CryptoBridge}
     let token=pgp(p,"session_bytes",session,0,0)
     if packet==0 || token==0 || pgp_len(p,token)!=32 {return ""}
     let key=pgp_b64(p,token)
+    defer std.text.zeroize(mut key)
     if key=="" {return ""}
     if text {
         let signed=pgp(p,"seal_signed",session,plain,ring)
