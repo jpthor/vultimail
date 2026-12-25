@@ -123,17 +123,15 @@ fn stage_overrides(mut batch:CalendarBatch, a:Account, auth:str, uid:str, master
             if !solo_event(event,a.calendar,id,true) {return false}
             let parts=cal_component(old.card,uid,a.address,true,0,at) ?? return false
             if !series_matches(event,parts) {return false}
-            let cards=event.get("SharedEvents") ?? return false
-            if !cards.is_array() || cards.len()!=2 {return false}
-            let first=cards.at(0) ?? return false
-            if provider_string(first,"Data")!=parts.timing {return false}
+            let (signed,cards)=shared_blocks(event) ?? return false
+            if signed!=parts.timing {return false}
             if parts.sequence>=next {next=parts.sequence+1}
             if event.get("Color") is .Some(c) && !c.is_null() {
                 if !c.is_str() || c.encode().len()>80 {return false}
                 color=c.encode()
             }
             let packet=provider_string(event,"SharedKeyPacket")
-            previous=",\"Previous\":${cards.encode()},\"Packet\":${quoted(packet)}"
+            previous=",\"Previous\":$cards,\"Packet\":${quoted(packet)}"
             if updates.lookup(at) is .Some(candidate) {
                 let original=old.card.replace("\r\n","\n").replace("\n ","").replace("\n\t","")
                 unchanged=original.trim()==candidate.trim()

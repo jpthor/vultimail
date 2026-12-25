@@ -207,6 +207,8 @@ func TestPlainCalendarWrites(t *testing.T) {
 			event["ID"], event["CalendarID"] = "e1", "fixture-calendar"
 			event["StartTime"], event["EndTime"] = 1798106400, 1798108200
 			event["SharedEvents"] = event["SharedEventContent"]
+			blocks := event["SharedEvents"].([]any)
+			blocks[0], blocks[1] = blocks[1], blocks[0]
 			delete(event, "SharedEventContent")
 			event["AttendeesEvents"] = []record{}
 			event["AttendeesInfo"] = record{"Attendees": []record{}, "MoreAttendees": 0}
@@ -227,7 +229,7 @@ func TestPlainCalendarWrites(t *testing.T) {
 			} {
 				event["AttendeesInfo"] = info
 				save("event.json", record{"Code": 1000, "Event": event})
-				if result := call("update_event", change); result["write_error"] != "calendar-validation" {
+				if result := call("update_event", change); result["write_error"] != "calendar-metadata" {
 					t.Fatal("unsafe attendee metadata", result)
 				}
 				noMailMutation(t, dir, "event_sync")

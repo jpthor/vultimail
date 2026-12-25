@@ -346,7 +346,7 @@ fn calendar_commit(mut a: Account, args: std.json.DocNode, worker: bool, invitat
             if !worker || !valid_invitation_target(event,cal,id) {return CAL_INVALID}
             guest_fields=previous_guests(event,plan) ?? return CAL_INVALID
             guest_record=raw.clone()
-        } else if !solo_event(event,cal,id,false) { return CAL_INVALID }
+        } else if !solo_event(event,cal,id,false) { return calendar_reject(worker,"calendar-metadata") }
         let body = opened_resource(mut a,raw,id,true)
         if body=="" {return CAL_STALE}
         original=body.clone()
@@ -356,26 +356,23 @@ fn calendar_commit(mut a: Account, args: std.json.DocNode, worker: bool, invitat
             if !snapshot.children.is_empty() {return CAL_INVALID}
             body=without_guests(body,plan,true) ?? return CAL_INVALID
         }
-        let .Some(old) = master_parts(body,uid,organizer,true,0) else { return CAL_INVALID }
+        let .Some(old) = master_parts(body,uid,organizer,true,0) else { return calendar_reject(worker,"calendar-component") }
         prior_window=old.window.clone()
         if prior_window.all_day && (invitation.is_some() || !snapshot.children.is_empty()) {return CAL_INVALID}
         if old.timezone!="UTC" && !snapshot.children.is_empty() {return CAL_INVALID}
-        if !series_matches(event,old) { return CAL_INVALID }
+        if !series_matches(event,old) { return calendar_reject(worker,"calendar-series") }
         recurring = old.rule!=""
-        let .Some(cards) = event.get("SharedEvents") else { return CAL_INVALID }
-        if !cards.is_array() || cards.len()!=2 { return CAL_INVALID }
-        let .Some(first) = cards.at(0) else { return CAL_INVALID }
-        let signed=provider_string(first,"Data")
+        let .Some((signed,cards))=shared_blocks(event) else {return calendar_reject(worker,"calendar-blocks")}
         if invitation is .Some(plan) {
             if !invite_timing_matches(signed,old,plan) {return CAL_INVALID}
-        } else if signed!=old.timing {return CAL_INVALID}
+        } else if signed!=old.timing {return calendar_reject(worker,"calendar-timing")}
         sequence = old.sequence+1
         if event.get("Color") is .Some(c) && !c.is_null() {
             if !c.is_str() || c.encode().len()>80 { return CAL_INVALID }
             color = c.encode()
         }
         let packet = provider_string(event,"SharedKeyPacket")
-        previous = ",\"Previous\":${cards.encode()},\"Packet\":${quoted(packet)}"
+        previous = ",\"Previous\":$cards,\"Packet\":${quoted(packet)}"
         prior = fixture_digest(raw)
     }
     let fields = ""
@@ -401,10 +398,10 @@ fn calendar_commit(mut a: Account, args: std.json.DocNode, worker: bool, invitat
     let sealed = seal_event(data)
     let change = ""
     if deleting {
-        if sealed!="verified" { return CAL_INVALID }
+        if sealed!="verified" { return calendar_reject(worker,"calendar-signature") }
         change = "{\"ID\":${quoted(id)},\"DeletionReason\":0}"
     } else {
-        if !sealed.starts_with("{") || !sealed.ends_with("}") { return CAL_INVALID }
+        if !sealed.starts_with("{") || !sealed.ends_with("}") { return calendar_reject(worker,"calendar-signature") }
         let props = sealed[1..sealed.len()-1]
         change = if create {
             "{\"Overwrite\":0,\"Event\":{$props$metadata,\"Permissions\":3,\"IsOrganizer\":1,\"Color\":null,\"Notifications\":null}}"
@@ -633,4 +630,8 @@ test "local exclusions resolve once through daylight changes and stay in the sig
             assert master_parts(card.replace(local,value),"e1","a@example.invalid",false,0).is_none()
         }
     }
+}
+
+priv fn calendar_reject(worker:bool,stage:str) -> str {
+    if worker {write_failure(stage,0,"")} else {CAL_INVALID}
 }

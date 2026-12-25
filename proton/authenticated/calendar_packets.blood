@@ -150,3 +150,24 @@ test "calendar packets reject unbound prior cards and distinguish verify-only de
     assert calendar_packets(raw.replace("3","2")).is_none()
     assert calendar_packets(raw.replace("2","3")).is_none()
 }
+
+// The server may return encrypted details before signed timing.
+// Order by type without changing signed Data or ignoring a block.
+fn shared_blocks(event:std.json.DocNode) -> Option<(str,str)> {
+    let cards=event.get("SharedEvents") ?? return .None
+    if !cards.is_array() || cards.len()!=2 {return .None}
+    let a=cards.at(0) ?? return .None
+    let b=cards.at(1) ?? return .None
+    let x=unsigned_arg(a,"Type",0)
+    let y=unsigned_arg(b,"Type",0)
+    if x==2 && y==3 {return .Some((provider_string(a,"Data"),cards.encode()))}
+    if x==3 && y==2 {return .Some((provider_string(b,"Data"),"[${b.encode()},${a.encode()}]"))}
+    .None
+}
+
+test "calendar block selection rejects repeated or unsigned timing" {
+    let duplicate=obj(r#"{"SharedEvents":[{"Type":2},{"Type":2}]}"#)
+    let clear=obj(r#"{"SharedEvents":[{"Type":3},{"Type":0}]}"#)
+    assert shared_blocks(duplicate.root()) is .None
+    assert shared_blocks(clear.root()) is .None
+}
