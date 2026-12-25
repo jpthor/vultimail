@@ -141,6 +141,9 @@ fn dispatch(scope: Scope, path: Endpoints, name: str, input: std.json.DocNode) -
             scope.grants.contains("send") || scope.grants.contains("attachments")
         if !metadata_only(obj, handles) { return "" }
     }
+    if (op=="calendar_invitation" || op=="bound_calendar") && obj.get("request_error").is_some() {
+        return invitation_error(obj)
+    }
     if op=="invite_dav_member" && string_field(obj,"request_error")=="dav-disabled" {
         return "DAV invitations are disabled for this sender. No invitation was sent."
     }

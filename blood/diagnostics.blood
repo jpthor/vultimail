@@ -114,3 +114,20 @@ test "stale filter confirmation is safe to explain" {
     let msg=mutation_error(doc.root())
     assert msg.contains("superseded") && msg.contains("No change made") && !msg.contains("sensitive")
 }
+
+fn invitation_error(obj:std.json.DocNode) -> str {
+    match string_field(obj,"request_error") {
+        "calendar-organizer" => "Proton did not identify this account as the event organizer. Calendar edit access alone cannot authorize invitations. No change made or invitation sent.",
+        "calendar-target" => "The event metadata, timing or attendee list cannot be verified for invitations. No change made or invitation sent.",
+        "calendar-recipients" => "Unable to verify the invitation recipients or their keys. No change made or invitation sent.",
+        _ => "Invitation request rejected. Check the calendar and event before retrying.",
+    }
+}
+
+test "invitation rejections use fixed messages without provider details" {
+    let doc=std.json.Doc.parse(r#"{"request_error":"calendar-organizer","Error":"private"}"#)?
+    let msg=invitation_error(doc.root())
+    assert msg.contains("event organizer") && !msg.contains("private") && !msg.starts_with("{")
+    let other=std.json.Doc.parse(r#"{"request_error":"private"}"#)?
+    assert !invitation_error(other.root()).contains("private")
+}

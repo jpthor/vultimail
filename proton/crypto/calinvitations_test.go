@@ -15,14 +15,14 @@ import (
 func TestCalendarInvitations(t *testing.T) {
 	const sender = "fixture@example.invalid"
 	const guest = "guest@example.invalid"
-	policy := record{"calendar_id": "fixture-calendar", "worker_calendar": true, "worker_event_create": true, "worker_event_edit": true, "worker_event_delete": true, "grants": []string{"send"}, "senders": []string{sender}}
+	policy := record{"calendar_id": "fixture-calendar", "calendars": record{"calendar-2": "shared-calendar"}, "worker_calendar": true, "worker_event_create": true, "worker_event_edit": true, "worker_event_delete": true, "grants": []string{"send"}, "senders": []string{sender}}
 	dir, save, call := startContactFixture(t, policy, func(write func(string, record), ring *pgp.KeyRing) {
 		pass := []byte("synthetic-pass")
 		k := fixture[*pgp.Key](t)(pgp.GenerateKey("calendar", sender, "x25519", 0))
 		defer k.ClearPrivateParams()
 		locked := fixture[*pgp.Key](t)(k.Lock(pass))
 		write("bootstrap.json", record{"Code": 1000, "CalendarID": "fixture-calendar", "Members": []record{{"AddressID": "addr", "ID": "member"}}, "Keys": []record{{"ID": "k", "PrivateKey": fixture[string](t)(locked.Armor()), "Primary": 1, "Active": 1}}, "Passphrase": record{"MemberPassphrases": []record{{"MemberID": "member", "Passphrase": driveWrap(ring, pass, nil), "Signature": driveSign(ring, pass)}}}})
-		write("calendars.json", record{"Code": 1000, "Calendars": []record{{"ID": "fixture-calendar"}}})
+		write("calendars.json", record{"Code": 1000, "Calendars": []record{{"ID": "fixture-calendar"}, {"ID": "shared-calendar", "Members": []record{{"AddressID": "addr", "Permissions": 112}}}}})
 	})
 	save("canonical.json", record{"Code": 1001, "Responses": []record{{"Email": guest, "Response": record{"Code": 1000, "CanonicalEmail": guest}}}})
 	save("keys.json", record{"Code": 1000, "RecipientType": 2, "Keys": []record{}})
@@ -174,6 +174,71 @@ func TestCalendarInvitations(t *testing.T) {
 	stored = read()["Event"].(record)["SharedEventContent"].([]any)[0].(record)["Data"].(string)
 	if !strings.Contains(stored, "DTSTART;TZID=America/New_York:20240310T033000") {
 		t.Fatal("recurrence lost wall clock")
+	}
+	// Calendar edit permission is separate from authority to invite for an event.
+	boot := mailRecord(t, dir, "bootstrap.json")
+	boot["CalendarID"] = "shared-calendar"
+	boot["Members"].([]any)[0].(record)["Permissions"] = 112
+	save("bootstrap.json", boot)
+	plain := call("create_event", record{"calendar": "calendar-2", "title": "Team sync", "start": "20261224T100000Z", "end": "20261224T110000Z"})
+	if plain["path"] == nil {
+		t.Fatal("shared event create", plain)
+	}
+	shared := read()["Event"].(record)
+	shared["ID"], shared["CalendarID"] = "e1", "shared-calendar"
+	shared["SharedEvents"] = shared["SharedEventContent"]
+	delete(shared, "SharedEventContent")
+	shared["AttendeesInfo"] = record{"Attendees": []record{}, "MoreAttendees": 0}
+	shared["AttendeesEvents"] = []record{}
+	store := func(organizer int) {
+		shared["IsOrganizer"] = organizer
+		save("event.json", record{"Code": 1000, "Event": shared})
+	}
+	store(0)
+	fresh := call("read_event", record{"path": plain["path"]})
+	add := record{"event_id": plain["path"], "sender": sender, "snapshot": fresh["etag"], "attendees": []string{guest}}
+	if denied := submit("update_event", add); denied["request_error"] != "calendar-organizer" || denied["confirmation"] != nil {
+		t.Fatal("non-organizer received ambiguous preview", denied["requires_confirmation"])
+	}
+	clean()
+	store(1)
+	review := submit("update_event", add)
+	if review["confirmation"] == nil || review["preview"].(record)["calendar"] != "calendar-2" {
+		t.Fatal("missing shared preview", review)
+	}
+	add["confirmation"] = review["confirmation"]
+	store(0)
+	if denied := submit("update_event", add); denied["request_error"] != "calendar-organizer" {
+		t.Fatal("missed organizer change", denied)
+	}
+	clean()
+	store(1)
+	if submit("update_event", add) != nil {
+		t.Fatal("replayed confirmation")
+	}
+	delete(add, "confirmation")
+	// A provider rejection after approval must survive the invitation wrapper.
+	save("event_sync.json", record{"Code": 2025, "Error": "private provider text"})
+	add["confirmation"] = submit("update_event", add)["confirmation"]
+	failed := submit("update_event", add)
+	if failed["write_error"] != "calendar-sync" || failed["delivery"] != nil || bytes.Contains(driveJSON(failed), []byte("private provider text")) {
+		t.Fatal("lost sync failure or leaked provider text")
+	}
+	if err := os.Remove(capture); err != nil {
+		t.Fatal(err)
+	}
+	if submit("update_event", add) != nil {
+		t.Fatal("failed confirmation replay")
+	}
+	clean()
+	delete(add, "confirmation")
+	save("event_sync.json", record{"Code": 1001, "Responses": []record{{"Response": record{"Code": 1000, "Event": record{"ID": "e1"}}}}})
+	add["confirmation"] = submit("update_event", add)["confirmation"]
+	if got := submit("update_event", add); got["updated"] != true || got["delivery"] != "submitted" {
+		t.Fatal("adding first attendee failed", got)
+	}
+	if len(read()["Event"].(record)["Attendees"].([]any)) != 1 {
+		t.Fatal("first attendee missing")
 	}
 }
 

@@ -166,12 +166,22 @@ priv fn calendar_page(mut a: Account, lo: i64, hi: i64, offset: u64, limit: u64)
 fn read_resource(mut a: Account, args: std.json.DocNode, event: bool) -> str needs { Vault, ProtonCurl, std.sys.Random } {
     if !owner_fields(args,["path"]) { return "null" }
     let token = provider_string(args,"path")
+    let .Some((id,raw))=resource_bytes(mut a,token,event) else {return "null"}
+    return render_resource(mut a,token,id,raw,event)
+}
+
+fn resource_bytes(mut a:Account,token:str,event:bool) -> Option<(str,str)> needs {Vault,ProtonCurl,std.sys.Random} {
     let parts = (a.handles.get(token) ?? "").split(":")
     let scope = if event { "event-${a.calendar_alias}" } else { "contact" }
-    if parts.len() != 2 || parts[0] != scope || !valid_handle(parts[1]) { return "null" }
+    if parts.len() != 2 || parts[0] != scope || !valid_handle(parts[1]) { return .None }
     let id = parts[1]
     let route = if event { "/calendar/v1/${a.calendar}/events/$id" } else { "/contacts/v4/contacts/$id" }
     let raw = fetch(mut a,route)
+    if raw=="" {return .None}
+    .Some((id.clone(),move raw))
+}
+
+fn render_resource(mut a:Account,token:str,id:str,raw:str,event:bool) -> str needs {Vault,ProtonCurl,std.sys.Random} {
     let content = opened_resource(mut a,raw,id,event)
     if content.is_empty() { return "null" }
     if event {

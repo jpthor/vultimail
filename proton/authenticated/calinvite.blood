@@ -23,6 +23,7 @@ struct InvitePlan {
     sealed:str = "",
     tokens:Vec<str> = [],
     prior_tokens:Vec<str> = [],
+    rejection:str = "",
 }
 
 priv fn invitation_fields(action:str, fields:std.json.DocNode) -> Option<InvitePlan> {
@@ -194,8 +195,16 @@ priv fn prepare_invitation(mut a:Account,mut p:InvitePlan,fields:std.json.DocNod
         if op=="create_event" {p.content=typed_create(args,p.uid) ?? return false}
     } else {
         if !a.worker_event_edit || p.snapshot.len()!=64 {return false}
-        let query=obj("{\"path\":${quoted(p.path)}}")
-        let result=obj(read_resource(mut a,query.root(),true))
+        // Reuse the very same response for authority checks and the preview.
+        // Calendar edit permission alone cannot authorize organizer mail.
+        let (id,record)=resource_bytes(mut a,p.path,true) ?? return false
+        let doc=obj(record)
+        if doc.is_empty() {return false}
+        let event=doc.root().get("Event") ?? return false
+        if provider_string(event,"ID")!=id || provider_string(event,"CalendarID")!=a.calendar {return false}
+        if unsigned_arg(event,"IsOrganizer",0)!=1 {p.rejection="calendar-organizer";return false}
+        if !valid_invitation_target(event,a.calendar,id) {p.rejection="calendar-target";return false}
+        let result=obj(render_resource(mut a,p.path,id,record,true))
         if result.is_empty() || provider_string(result.root(),"etag")!=p.snapshot {return false}
         let full=provider_string(result.root(),"content")
         let existing=without_guests(full,p,true) ?? return false
@@ -204,6 +213,9 @@ priv fn prepare_invitation(mut a:Account,mut p:InvitePlan,fields:std.json.DocNod
         if op=="save_event" && uid!=p.uid {return false}
         p.uid=uid.clone()
         let old=master_parts(existing,uid,p.sender,true,0) ?? return false
+        let .Some((signed,_))=shared_blocks(event) else {p.rejection="calendar-target";return false}
+        if !series_matches(event,old) || !invite_timing_matches(signed,old,p) {p.rejection="calendar-target";return false}
+        if p.previous.is_empty() && previous_guests(event,p).is_none() {p.rejection="calendar-target";return false}
         seq=old.sequence+1
         oldrule=old.rule.clone()
         oldzone=old.timezone.clone()
@@ -312,7 +324,10 @@ fn calendar_invitation(mut a:Account,args:std.json.DocNode) -> str needs {std.os
     if auth is .Some(approved) {p.uid=approved.uid.clone()}
     else if token!="" {return "null"}
     else if p.action=="create_event" {p.uid=owner_nonce() ?? return "null"}
-    if !prepare_invitation(mut a,mut p,fields) {return "null"}
+    if !prepare_invitation(mut a,mut p,fields) {
+        if p.rejection!="" {return "{\"request_error\":${quoted(p.rejection)}}"}
+        return "null"
+    }
     let account=binding(a,false)
     let pin=binding(a,true)
     let bound=invitation_hash(account,pin,fields,p.preview)
@@ -322,12 +337,17 @@ fn calendar_invitation(mut a:Account,args:std.json.DocNode) -> str needs {std.os
         return "{\"requires_confirmation\":true,\"confirmation\":${quoted(confirmation)},\"expires_in\":300,\"preview\":${p.preview}}"
     }
     let .Some(approved)=auth else {return "null"}
-    if !std.crypto.ct_eq(bound,approved.bound) || !resolve_guests(mut a,mut p) ||
+    if !std.crypto.ct_eq(bound,approved.bound) ||
         std.perf.now_ns()>=approved.expires {return "null"}
+    if !resolve_guests(mut a,mut p) {return r#"{"request_error":"calendar-recipients"}"#}
+    if std.perf.now_ns()>=approved.expires {return "null"}
     let change=obj("{\"account_identity\":\"$account\",\"calendar_identity\":\"$pin\",\"uid\":${quoted(p.uid)},\"path\":${quoted(p.path)},\"expected\":${quoted(p.snapshot)},\"content\":${quoted(p.content)}}")
     if change.is_empty() {return "null"}
-    let saved=obj(calendar_commit(mut a,change.root(),true,.Some(p.clone())))
+    let committed=calendar_commit(mut a,change.root(),true,.Some(p.clone()))
+    let saved=obj(committed)
     if saved.is_empty() {return "null"}
+    if saved.root().get("write_error").is_some() {return committed}
+    if saved.root().get("error").is_some() {return calendar_failure(committed)}
     let result="\"deleted\":true"
     if p.action=="delete_event" {
         if !provider_bool(saved.root(),"deleted") {return "null"}

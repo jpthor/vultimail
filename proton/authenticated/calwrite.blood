@@ -303,13 +303,12 @@ fn calendar_commit(mut a: Account, args: std.json.DocNode, worker: bool, invitat
     let cal = a.calendar.clone()
     let bootstrap = fetch(mut a,"/calendar/v1/$cal/bootstrap")
     let doc = obj(bootstrap)
-    let report=worker && invitation.is_none()
     if doc.is_empty() {
-        if report {return write_failure("calendar-bootstrap",0,"")}
+        if worker {return write_failure("calendar-bootstrap",0,"")}
         return CAL_LOST
     }
     let .Some((member,auth)) = cal_keys(a,doc.root()) else {
-        if report {return write_failure("calendar-member-or-key",0,"")}
+        if worker {return write_failure("calendar-member-or-key",0,"")}
         return CAL_LOST
     }
     a.bootstrap = bootstrap.clone()
@@ -422,7 +421,7 @@ fn calendar_commit(mut a: Account, args: std.json.DocNode, worker: bool, invitat
     let body = "{\"MemberID\":${quoted(member)},\"Events\":[${std.text.join(batch.changes,",")}]}"
     let reply = http_write(a.uid,a.access,"PUT","/calendar/v1/$cal/events/sync",body)
     if !cal_accepted(reply,batch.ids) {
-        if report {return write_failure("calendar-sync",reply.status,reply.body)}
+        if worker {return write_failure("calendar-sync",reply.status,reply.body)}
         return CAL_LOST
     }
     if !worker { return r#"{"accepted":true}"# }
@@ -572,9 +571,7 @@ fn calendar_mcp(mut a: Account, args: std.json.DocNode) -> str needs {std.os.Lib
     let change = obj("{\"account_identity\":\"$account\",\"calendar_identity\":\"$pin\",\"uid\":${quoted(uid)},\"path\":${quoted(path)},\"expected\":${quoted(expected)},\"content\":${quoted(content)}}")
     if change.is_empty() { return "null" }
     let result = calendar_commit(mut a,change.root(),true,.None)
-    if result==CAL_INVALID {return write_failure("calendar-validation",0,"")}
-    if result==CAL_STALE {return write_failure("calendar-snapshot",0,"")}
-    if result==CAL_LOST {return write_failure("calendar-state",0,"")}
+    if result==CAL_INVALID || result==CAL_STALE || result==CAL_LOST {return calendar_failure(result)}
     if op=="create_event" || op=="update_event" {
         let saved = obj(result)
         if saved.is_empty() { return "null" }
@@ -634,4 +631,10 @@ test "local exclusions resolve once through daylight changes and stay in the sig
 
 priv fn calendar_reject(worker:bool,stage:str) -> str {
     if worker {write_failure(stage,0,"")} else {CAL_INVALID}
+}
+
+fn calendar_failure(result:str) -> str {
+    if result==CAL_INVALID {return write_failure("calendar-validation",0,"")}
+    if result==CAL_STALE {return write_failure("calendar-snapshot",0,"")}
+    write_failure("calendar-state",0,"")
 }
