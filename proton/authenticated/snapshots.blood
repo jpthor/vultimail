@@ -1,0 +1,173 @@
+namespace proton
+
+extern service SnapshotCrypto {
+    fn signed_packet(key:[u8],pass:[u8],data:[u8],signature:[u8],seal:u64,mut out:[u8]) -> u64 = "vm_auth_signed_packet";
+}
+
+service SnapshotIO {
+    fn access(a:Account,op:str,data:str) -> str;
+}
+
+layer SnapshotIO.Local: SnapshotIO needs {std.os.Libc,std.sys.Clock,std.sys.Random,SnapshotCrypto} {
+    fn access(a:Account,op:str,data:str) -> str {
+        if a.store.dir<0 || a.expected=="" || a.expected.len()>512 {return ""}
+        let base=std.os.DirFd.from_raw(a.store.dir)
+        defer {let _=std.os.DirFd.into_raw(move base)}
+        let store=snapshot_dir(base,"contact-recovery") ?? return ""
+        defer store.close_quiet()
+        let dir=snapshot_dir(store,fixture_digest(snapshot_ascii(quoted(a.expected)))) ?? return ""
+        defer dir.close_quiet()
+        if op=="list" {return snapshot_list(dir)}
+        if op=="load" {return snapshot_read(dir,a,data)}
+        if op!="save" || !data.starts_with("[") || data.len()>6291456 || obj(data).is_empty() {return ""}
+        let nonce=std.enc.hex_str(std.sys.Random.bytes(16) ?? return "")
+        let id="${std.sys.Clock.wall().ns/1000000000}-$nonce"
+        if !snapshot_name(id) {return ""}
+        let plain="{\"Account\":${quoted(a.expected)},\"ID\":\"$id\",\"Records\":$data}"
+        let packet=snapshot_packet(a,plain,"",true)
+        if packet=="" || !snapshot_publish(dir,id,packet) || snapshot_read(dir,a,id)!=data {return ""}
+        id
+    }
+}
+
+priv fn snapshot_dir(base:std.os.DirFd,name:str) -> Option<std.os.DirFd> needs {std.os.Libc} {
+    try {base.mkdir_at_bytes(std.bytes.of_str(name),0o700)?} catch {e=>if e.code!=std.os.EEXIST {return .None}}
+    let uid=std.os.current_euid() ?? return .None
+    let dir=base.open_dir_at_nofollow(name) ?? return .None
+    let ok=try {
+        let st=dir.borrow().fstat()?
+        std.sys.stat_uid(st)==uid && std.sys.stat_mode(st)==0o040700
+    } catch {_=>false}
+    if !ok {dir.close_quiet();return .None}
+    .Some(move dir)
+}
+
+priv fn snapshot_name(id:str) -> bool {
+    if id.len()!=43 {return false}
+    let bytes=std.bytes.of_str(id)
+    if bytes[10]!='-' {return false}
+    for i in 0..43 {
+        if i==10 {continue}
+        let c=bytes[i]
+        if !std.text.is_ascii_digit(c) && !(i>10 && c>='a' && c<='f') {return false}
+    }
+    true
+}
+
+priv fn snapshot_list(dir:std.os.DirFd) -> str needs {std.os.Libc} {
+    let names:Vec<str>=[]
+    let items=dir.list_dir() ?? return ""
+    for entry in items {
+        if !snapshot_name(entry.name) {continue}
+        let st=dir.fstatat(entry.name,std.os.AT_SYMLINK_NOFOLLOW) ?? continue
+        if std.sys.stat_mode(st)&0o170000==0o100000 {names.push(entry.name.clone())}
+    }
+    names.sort()
+    let result:Vec<str>=[]
+    while !names.is_empty() && result.len()<100 {
+        result.push(names.pop() ?? break)
+    }
+    "{\"snapshots\":${std.json.encode(result)}}"
+}
+
+priv fn snapshot_packet(a:Account,data:str,sig:str,seal:bool) -> str needs {SnapshotCrypto} {
+    let doc=obj(a.users)
+    if doc.is_empty() {return ""}
+    let .Some(keys)=doc.root().get("Keys") else {return ""}
+    let it=keys.elems()
+    let limit=if seal {18000000u64} else {8388608u64}
+    let out=std.bytes.Bytes.zeroed(limit)
+    defer out.zeroize()
+    while it.next(keys) is .Some(key) {
+        if unsigned_arg(key,"Active",1)!=1 || (seal && unsigned_arg(key,"Primary",0)!=1) {continue}
+        let private=provider_string(key,"PrivateKey")
+        if private=="" {continue}
+        let n=SnapshotCrypto.signed_packet(private,a.pass,data,sig,if seal {1} else {0},mut out.slice_mut(0,limit))
+        if n>0 && n<=limit {return out.to_str_range(0,n) ?? ""}
+        if seal {return ""}
+    }
+    ""
+}
+
+priv fn snapshot_publish(dir:std.os.DirFd,id:str,sealed:str) -> bool needs {std.os.Libc} {
+    let flags=std.os.O_WRONLY|std.os.O_CREAT|std.os.O_EXCL|std.os.o_nofollow()|std.os.O_CLOEXEC
+    let fd=dir.open_at_bytes(std.bytes.of_str(id),flags,0o600) ?? return false
+    let ok=try {
+        std.os.write_all(fd,std.bytes.of_str(sealed))?
+        std.os.sync(fd)?
+        true
+    } catch {_=>false}
+    std.os.close(move fd) ?? return false
+    if !ok {return false}
+    dir.sync() ?? return false
+    true
+}
+
+priv fn snapshot_read(dir:std.os.DirFd,a:Account,id:str) -> str needs {std.os.Libc,SnapshotCrypto} {
+    if !snapshot_name(id) {return ""}
+    let flags=std.os.O_RDONLY|std.os.o_nofollow()|std.os.O_NONBLOCK|std.os.O_CLOEXEC
+    let fd=dir.open_at_bytes(std.bytes.of_str(id),flags,0) ?? return ""
+    defer std.os.close_quiet(move fd)
+    let st=fd.fstat() ?? return ""
+    let size=std.sys.stat_size(st)
+    if size<=0 || size>18000000 || std.sys.stat_mode(st)!=0o100600 || std.sys.stat_nlink(st)!=1 ||
+       std.sys.stat_uid(st)!=(std.os.current_euid() ?? return "") {return ""}
+    let buf=std.bytes.Bytes.zeroed(size.to_u64()+1)
+    let used=0u64
+    while used<buf.len() {
+        let n=std.os.read(fd,mut buf.slice_mut(used,buf.len())) ?? return ""
+        if n==0 {break}
+        used+=n
+    }
+    if used!=size.to_u64() {return ""}
+    let sealed=buf.to_str_range(0,used) ?? return ""
+    if sealed.starts_with("[") {
+        let pair=std.json.decode<Vec<str>>(sealed) ?? return ""
+        if pair.len()!=2 || pair[1]=="" {return ""}
+        let old=obj(snapshot_packet(a,pair[0],pair[1],false))
+        if old.is_empty() || !old.root().is_array() || old.root().len()!=4 {return ""}
+        let expected=["contact-recovery-v1",a.expected.clone(),id.clone()]
+        for i in 0..3 {
+            let .Some(field)=old.root().at(i) else {return ""}
+            if (field.as_str() ?? "")!=expected[i] {return ""}
+        }
+        let .Some(records)=old.root().at(3) else {return ""}
+        return records.encode()
+    }
+    let doc=obj(snapshot_packet(a,sealed,"",false))
+    if doc.is_empty() || provider_string(doc.root(),"ID")!=id || provider_string(doc.root(),"Account")!=a.expected {return ""}
+    let .Some(records)=doc.root().get("Records") else {return ""}
+    std.text.from_utf8_slice(records.raw_bytes()) ?? ""
+}
+
+priv fn snapshot_ascii(json:str) -> str {
+    let out=std.bytes.Bytes.new()
+    let digits=std.bytes.of_str("0123456789abcdef")
+    for c in std.utf16.utf8_to_utf16(json) {
+        if c<127 {out.push_byte(c.to_u8());continue}
+        out.push_str("\\u")
+        for shift in [12u64,8,4,0] {out.push_byte(digits[(c.to_u64()>>shift)&15])}
+    }
+    out.to_str() ?? ""
+}
+
+fn legacy_fingerprint(raw:str) -> str {
+    if !valid_sealed_cards(raw) {return ""}
+    let doc=obj(raw)
+    let rows:Vec<str>=[]
+    let it=doc.root().elems()
+    while it.next(doc.root()) is .Some(card) {
+        let text=quoted(provider_string(card,"Data"))
+        let sig=quoted(provider_string(card,"Signature"))
+        let kind=unsigned_arg(card,"Type",0)
+        rows.push("{\"Data\":$text,\"Signature\":$sig,\"Type\":$kind}")
+    }
+    fixture_digest(snapshot_ascii("[${std.text.join(rows,",")}]"))
+}
+
+test "recovery uses the original UTF-16 escapes and restricted snapshot names" {
+    assert snapshot_ascii(quoted("é & 🚀"))==r#""\u00e9 & \ud83d\ude80""#
+    assert snapshot_name("1730000000-0123456789abcdef0123456789abcdef")
+    assert !snapshot_name("1730000000-0123456789abcdef0123456789abcde/")
+    assert !snapshot_name("../policy.json")
+}

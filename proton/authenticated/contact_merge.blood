@@ -1,22 +1,5 @@
 namespace proton
 
-fn contact_recovery(a:Account,op:str,data:str) -> str needs {Vault} {
-    let prefix="\"op\":\"contact_recovery\",\"Username\":${quoted(a.expected)},\"Expected\":${quoted(op)}"
-    if op=="list" {return vault_call("{$prefix}",16384)}
-    let doc=obj(a.users)
-    if doc.is_empty() {return ""}
-    let .Some(keys)=doc.root().get("Keys") else {return ""}
-    let it=keys.elems()
-    while it.next(keys) is .Some(key) {
-        if unsigned_arg(key,"Active",1)!=1 || (op=="save" && unsigned_arg(key,"Primary",0)!=1) {continue}
-        let private=provider_string(key,"PrivateKey")
-        if private=="" {continue}
-        let input="{$prefix,\"PrivateKey\":${quoted(private)},\"Passphrase\":${quoted(a.pass)},\"Data\":${quoted(data)}}"
-        let result=vault_call(input,if op=="load" {8388608} else {128})
-        if result!="" || op=="save" {return result}
-    }
-    ""
-}
 
 fn merge_body(target:ContactRecord,source:ContactRecord) -> str {
     let input=obj("{\"target_public\":${quoted(target.public)},\"target_private\":${quoted(target.private)},\"source_public\":${quoted(source.public)},\"source_private\":${quoted(source.private)},\"preview\":false}")
@@ -108,7 +91,7 @@ fn contact_merge(mut a:Account,op:str,args:std.json.DocNode) -> str needs {Vault
     a.contact_review=RuleReview {}
     if op=="merge_contacts" {return merge_single(mut a,args)}
     if op=="list_contact_snapshots" {
-        let files=contact_recovery(a,"list","")
+        let files=SnapshotIO.access(a,"list","")
         return if files=="" {"null"} else {move files}
     }
     let token=provider_string(args,"confirmation")
@@ -151,13 +134,13 @@ fn contact_merge(mut a:Account,op:str,args:std.json.DocNode) -> str needs {Vault
     if token=="" {return contact_prompt(mut a,body,state)}
     if !review_valid(prior,std.perf.now_ns(),token,state) {return "null"}
     if tasks.len()==0 {return "{\"unchanged\":${view.len()},\"results\":[],\"source_preserved\":true}"}
-    let snapshot=contact_recovery(a,"save","[${std.text.join(records,",")}]")
+    let snapshot=SnapshotIO.access(a,"save","[${std.text.join(records,",")}]")
     if snapshot.len()!=43 {return "null"}
     apply_merges(mut a,tasks,snapshot,false,"\"unchanged\":${view.len()-tasks.len()}")
 }
 
 fn undo_merges(mut a:Account,prior:RuleReview,token:str,id:str) -> str needs {Vault,ProtonCurl,std.sys.Random} {
-    let records=contact_recovery(a,"load",id)
+    let records=SnapshotIO.access(a,"load",id)
     let doc=obj(records)
     if doc.is_empty() || !doc.root().is_array() || doc.root().len()<1 || doc.root().len()>10 {return "null"}
     let it=doc.root().elems()
@@ -183,7 +166,7 @@ fn undo_merges(mut a:Account,prior:RuleReview,token:str,id:str) -> str needs {Va
         // Older native snapshots hashed the original armored strings.
         if !matched && actual!="" {matched=recovery_fingerprint(current.sealed,false)==provider_string(row,"after")}
         if row.get("review").is_some() && actual!="" {
-            let fingerprint=vault_call("{\"op\":\"contact_recovery\",\"Expected\":\"legacy-digest\",\"Data\":${quoted(current.sealed)}}",64)
+            let fingerprint=legacy_fingerprint(current.sealed)
             matched=fingerprint.len()==64 && fingerprint==provider_string(row,"after")
         }
         let status=if actual==digest {"already_original"} else if matched {"restore"} else {"conflict"}
