@@ -1,3 +1,5 @@
+//go:build vmfixture
+
 package main
 
 import (

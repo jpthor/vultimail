@@ -23,7 +23,6 @@ type Request struct {
 	Expected, Proof                                           string
 	PrivateKey, Passphrase, Data, Signature, Packet, Secret64 string
 	Session                                                   json.RawMessage
-	PublicCard, PrivateCard                                   string
 }
 
 func operation(r *Request) []byte {
@@ -61,7 +60,7 @@ func operation(r *Request) []byte {
 		if err == nil && len(hashed) >= 31 {
 			return hashed[len(hashed)-31:]
 		}
-	case "pgp_rewrap", "pgp_countersign", "verify_cards", "seal_cards", "unlock", "decrypt", "verify", "split", "secret":
+	case "pgp_rewrap", "pgp_countersign", "pgp_sign", "pgp_check", "unlock", "decrypt", "verify", "split", "secret":
 		return openPacket(r)
 	}
 	return nil
@@ -99,11 +98,8 @@ func openPacket(r *Request) []byte {
 	if r.Op == "pgp_rewrap" || r.Op == "pgp_countersign" {
 		return pgpContext(ring, r)
 	}
-	if r.Op == "verify_cards" {
-		return verifyCards(ring, r.Data)
-	}
-	if r.Op == "seal_cards" {
-		return sealCards(ring, r.PublicCard, r.PrivateCard)
+	if r.Op == "pgp_sign" || r.Op == "pgp_check" {
+		return detachedPackets(ring, r.Data, r.Op == "pgp_sign")
 	}
 	var msg *pgp.PGPMessage
 	if r.Op == "split" {

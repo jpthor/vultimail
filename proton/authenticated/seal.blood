@@ -49,8 +49,28 @@ fn seal_cards(a: Account, public_card: str, private_card: str) -> str needs { Va
         if secret.is_empty() { return "" }
     }
     if secret == "" { return "" }
-    let request = "{\"op\":\"seal_cards\",\"PrivateKey\":${quoted(secret)},\"Passphrase\":${quoted(a.pass)},\"PublicCard\":${quoted(public_card)},\"PrivateCard\":${quoted(private_card)}}"
-    vault_call(request,1048576)
+    let blocks:Vec<str>=[]
+    blocks.push("{\"Data\":${quoted(public_card)},\"Encrypted\":false}")
+    if private_card!="" {blocks.push("{\"Data\":${quoted(private_card)},\"Encrypted\":true}")}
+    let signed=obj(detached_packets("pgp_sign",secret,a.pass,blocks))
+    if signed.is_empty() || !signed.root().is_array() || signed.root().len()!=blocks.len() {return ""}
+    let cards:Vec<str>=[]
+    for i in 0..blocks.len() {
+        let .Some(row)=signed.root().at(i) else {return ""}
+        if provider_bool(row,"Encrypted")!=(i==1) {return ""}
+        let data=provider_string(row,"Data")
+        if (i==0 && data!=public_card) || (i==1 && data==private_card) {return ""}
+        let sig=provider_string(row,"Signature")
+        cards.push("{\"Type\":${2+i},\"Data\":${quoted(data)},\"Signature\":${quoted(sig)}}")
+    }
+    let raw="[${std.text.join(cards,",")}]"
+    if valid_sealed_cards(raw) {raw} else {""}
+}
+
+priv fn detached_packets(op:str,secret:str,pass:str,blocks:Vec<str>) -> str needs {Vault} {
+    let data="[${std.text.join(blocks,",")}]"
+    let request="{\"op\":\"$op\",\"PrivateKey\":${quoted(secret)},\"Passphrase\":${quoted(pass)},\"Data\":${quoted(data)}}"
+    vault_call(request,if op=="pgp_sign" {1048576} else {32})
 }
 
 test "contact seal rejects duplicate IDs and private fields in a public card" {
@@ -85,8 +105,14 @@ fn verify_card_pair(a: Account, raw: str) -> bool needs { Vault } {
         if unsigned_arg(key,"Active",1) != 1 { continue }
         let secret = provider_string(key,"PrivateKey")
         if secret == "" { continue }
-        let request = "{\"op\":\"verify_cards\",\"PrivateKey\":${quoted(secret)},\"Passphrase\":${quoted(a.pass)},\"Data\":${quoted(encoded)}}"
-        if vault_call(request,32) == "ok" { return true }
+        let blocks:Vec<str>=[]
+        for i in 0..cards.len() {
+            let .Some(row)=cards.at(i) else {return false}
+            let data=provider_string(row,"Data")
+            let sig=provider_string(row,"Signature")
+            blocks.push("{\"Encrypted\":${i==1},\"Data\":${quoted(data)},\"Signature\":${quoted(sig)}}")
+        }
+        if detached_packets("pgp_check",secret,a.pass,blocks)=="ok" {return true}
     }
     false
 }
