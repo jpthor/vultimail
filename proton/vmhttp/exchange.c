@@ -126,8 +126,68 @@ static int send_bytes(SSL *ssl,const uint8_t *data,size_t n,int64_t until) {
     }
     return n==0;
 }
-int vm_exchange(const char *host,const char *path,const char *verb,const char *lines,
-                const uint8_t *body,size_t n,uint8_t *out,size_t cap,uint64_t meta[3],
+// Only bodyless reads on the fixed Proton API origin can borrow this
+// socket. One idle connection per process, never shared while in use.
+// No credentials or response bytes are cached here. Never retry writes.
+struct idle_read { SSL *ssl; int64_t born, idle; pid_t pid; };
+static pthread_mutex_t idle_lock=PTHREAD_MUTEX_INITIALIZER;
+static struct idle_read idle;
+
+static void discard_read(SSL *ssl) {
+    if(!ssl) return;
+    int fd=SSL_get_fd(ssl);
+    SSL_free(ssl);
+    if(fd>=0) close(fd);
+}
+static SSL *take_read(int64_t now,int64_t *born) {
+    pthread_mutex_lock(&idle_lock);
+    struct idle_read slot=idle;
+    idle.ssl=NULL;
+    pthread_mutex_unlock(&idle_lock);
+    if(!slot.ssl) return NULL;
+    struct pollfd p={SSL_get_fd(slot.ssl),POLLIN,0};
+    if(slot.pid!=getpid() || now-slot.idle>=10000 || now-slot.born>=60000 ||
+       SSL_has_pending(slot.ssl) || SSL_get_shutdown(slot.ssl) || poll(&p,1,0)!=0) {
+        discard_read(slot.ssl);
+        return NULL;
+    }
+    *born=slot.born;
+    return slot.ssl;
+}
+static void save_read(SSL *ssl,int64_t born) {
+    pthread_mutex_lock(&idle_lock);
+    SSL *prior=idle.ssl;
+    idle=(struct idle_read){ssl,born,millis(),getpid()};
+    pthread_mutex_unlock(&idle_lock);
+    discard_read(prior);
+}
+
+void vm_exchange_free(uint8_t *out,size_t n) {
+    if(out) {OPENSSL_cleanse(out,n);free(out);}
+}
+
+// Size the common path by the received bytes. Compressed responses may
+// expand past that size. Retry only the local decode, never the request.
+static int decode_reply(uint8_t *wire,size_t used,int closed,uint8_t *out,
+                        uint8_t **owned,size_t cap,uint64_t meta[3]) {
+    time_t now=time(NULL);
+    if(!owned) return vmhttp_reply(wire,used,closed,now,out,cap,meta,3);
+    size_t size=used<cap?used:cap;
+    for(;;) {
+        out=malloc(size);
+        if(!out) return 0;
+        if(vmhttp_reply(wire,used,closed,now,out,size,meta,3)) {
+            *owned=out;
+            return 1;
+        }
+        free(out); // Blood copies into out only after validating the whole response.
+        if(size==cap) return 0;
+        size=cap;
+    }
+}
+
+static int exchange_impl(const char *host,const char *path,const char *verb,const char *lines,
+                const uint8_t *body,size_t n,uint8_t *out,uint8_t **owned,size_t cap,uint64_t meta[3],
                 int connect_seconds,int total_seconds) {
     if(!*host || strlen(host)>253 || n>8388608 || cap>8388608 || !cap) return 0;
     if(vmhttp_thread_enter()!=0) return 0;
@@ -141,9 +201,16 @@ int vm_exchange(const char *host,const char *path,const char *verb,const char *l
     sigemptyset(&block);
     sigaddset(&block,SIGPIPE);
     if(pthread_sigmask(SIG_BLOCK,&block,&old)) {vmhttp_thread_leave();return 0;}
+    int persistent=!n && !strcmp(verb,"GET") && !strcmp(host,"mail.proton.me") &&
+                   !strncmp(path,"/api/",5);
+    int64_t born=start;
     size_t len=vmhttp_head((const uint8_t*)verb,strlen(verb),(const uint8_t*)host,strlen(host),
-       (const uint8_t*)path,strlen(path),(const uint8_t*)lines,strlen(lines),n,head,sizeof(head));
+       (const uint8_t*)path,strlen(path),(const uint8_t*)lines,strlen(lines),n,persistent,head,sizeof(head));
     if(!len || len>sizeof(head)) goto done;
+    if(persistent && (ssl=take_read(start,&born))) {
+        fd=SSL_get_fd(ssl);
+        goto connected;
+    }
     ctx=SSL_CTX_new(TLS_client_method());
     if(!ctx || !SSL_CTX_set_min_proto_version(ctx,TLS1_2_VERSION)) goto done;
 #if defined(__linux__) && !defined(VM_TLS_TEST)
@@ -165,6 +232,7 @@ int vm_exchange(const char *host,const char *path,const char *verb,const char *l
         if(!again(ssl,SSL_get_error(ssl,rc),until)) goto done;
     }
     if(SSL_get_verify_result(ssl)!=X509_V_OK || millis()>=until) goto done;
+connected:
     until=start+1000*total_seconds;
     if(!send_bytes(ssl,head,len,until) || !send_bytes(ssl,body,n,until)) goto done;
     const size_t limit=cap+1048576;
@@ -181,13 +249,26 @@ int vm_exchange(const char *host,const char *path,const char *verb,const char *l
         }
         ERR_clear_error();
         int rc=SSL_read(ssl,wire+used,(int)(allocated-used));
-        if(rc>0) {used+=(size_t)rc;continue;}
+        if(rc>0) {
+            used+=(size_t)rc;
+            if(!persistent) continue;
+            uint64_t frame=vmhttp_frame(wire,used,cap);
+            if(!frame) continue;
+            if(frame>2 || !decode_reply(wire,used,0,out,owned,cap,meta)) goto done;
+            result=1;
+            if(frame==2 && !SSL_has_pending(ssl) && !SSL_get_shutdown(ssl)) {
+                save_read(ssl,born);
+                ssl=NULL;
+                fd=-1;
+            }
+            break;
+        }
         int err=SSL_get_error(ssl,rc);
         if(again(ssl,err,until)) continue;
         closed=err==SSL_ERROR_ZERO_RETURN;
         if(!closed && err!=SSL_ERROR_SYSCALL &&
            !(err==SSL_ERROR_SSL && ERR_GET_REASON(ERR_peek_last_error())==SSL_R_UNEXPECTED_EOF_WHILE_READING)) goto done;
-        if(used && vmhttp_reply(wire,used,closed,time(NULL),out,cap,meta,3)) result=1;
+        if(used && decode_reply(wire,used,closed,out,owned,cap,meta)) result=1;
         break;
     }
 done:
@@ -206,4 +287,17 @@ done:
     pthread_sigmask(SIG_SETMASK,&old,NULL);
     vmhttp_thread_leave();
     return result;
+}
+
+int vm_exchange(const char *host,const char *path,const char *verb,const char *lines,
+                const uint8_t *body,size_t n,uint8_t *out,size_t cap,uint64_t meta[3],
+                int connect_seconds,int total_seconds) {
+    return exchange_impl(host,path,verb,lines,body,n,out,NULL,cap,meta,connect_seconds,total_seconds);
+}
+
+int vm_exchange_alloc(const char *host,const char *path,const char *verb,const char *lines,
+                      const uint8_t *body,size_t n,uint8_t **out,size_t cap,uint64_t meta[3],
+                      int connect_seconds,int total_seconds) {
+    *out=NULL;
+    return exchange_impl(host,path,verb,lines,body,n,NULL,out,cap,meta,connect_seconds,total_seconds);
 }

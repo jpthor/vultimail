@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -27,8 +28,10 @@ func TestExchange(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	var mu sync.Mutex
+	var clients []string
 	s := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.TLS == nil || r.TLS.ServerName != r.Host || !r.Close {
+		if r.TLS == nil || r.TLS.ServerName != r.Host || r.Close == (r.Host == "mail.proton.me" && r.Method == "GET" && strings.HasPrefix(r.URL.Path, "/api/")) {
 			t.Error("bad TLS host or connection policy")
 		}
 		b, _ := io.ReadAll(r.Body)
@@ -39,6 +42,22 @@ func TestExchange(t *testing.T) {
 				t.Error("verification headers")
 			}
 			w.Write([]byte("{}"))
+		case "/api/mail/compressed":
+			w.Header().Set("Content-Encoding", "gzip")
+			z := gzip.NewWriter(w)
+			z.Write([]byte(strings.Repeat("z", 4096)))
+			z.Close()
+		case "/api/mail/reuse":
+			mu.Lock()
+			defer mu.Unlock()
+			clients = append(clients, r.RemoteAddr)
+			switch len(clients) {
+			case 1:
+				w.(http.Flusher).Flush()
+			case 3:
+				w.Header().Set("Connection", "close")
+			}
+			w.Write([]byte("ok"))
 		case "/api/mail/test":
 			if r.Method != "GET" || r.Header.Get("Authorization") != "Bearer fixture" || r.Header.Get("X-Pm-Uid") != "uid" {
 				t.Error("mail credentials")
@@ -84,5 +103,10 @@ func TestExchange(t *testing.T) {
 	cmd.Env = append(os.Environ(), "SSL_CERT_FILE="+crt, "HTTPS_PROXY=http://127.0.0.1:1")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("%v %s", err, out)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(clients) != 4 || clients[0] != clients[1] || clients[1] != clients[2] || clients[2] == clients[3] {
+		t.Fatal("expected reuse across chunked and sized replies, then reconnect after close", clients)
 	}
 }

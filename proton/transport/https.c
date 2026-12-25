@@ -45,11 +45,11 @@ uint64_t vm_proton_https(const uint8_t *uid,size_t uid_len,const uint8_t *token,
             (int)hv_len,(const char*)hv);
         n=more>0?n+more:-1;
     }
-    uint8_t *data=malloc(VM_MAX_BODY);
+    uint8_t *data=NULL;
     uint64_t result[3]={0};
     int rc=0;
-    if(data && n>0 && (size_t)n<sizeof(headers))
-        rc=vm_exchange("mail.proton.me",path,verb,headers,body,body_len,data,VM_MAX_BODY,result,10,30);
+    if(n>0 && (size_t)n<sizeof(headers))
+        rc=vm_exchange_alloc("mail.proton.me",path,verb,headers,body,body_len,&data,VM_MAX_BODY,result,10,30);
     erase(headers,sizeof(headers));
     if(rc<0) meta[1]=UINT64_MAX-2;
     if(rc==1) {

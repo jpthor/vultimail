@@ -67,7 +67,7 @@ func TestDriveTLSFixture(t *testing.T) {
 			target = "https://mail.proton.me/api/drive/test"
 		}
 		status, got := driveTransfer(q, target, body)
-		if status != 200 || !bytes.Equal(got, block) {
+		if status != 200 || !bytes.Equal(got, block) || cap(got) > 1024 {
 			t.Fatalf("%s transfer failed (%d)", method, status)
 		}
 	}

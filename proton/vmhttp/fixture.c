@@ -29,6 +29,14 @@ int main(int argc,char **argv) {
     uint64_t meta[]={0,UINT64_MAX};
     if(vm_proton_https(B("uid"),B("fixture"),B("/mail/test"),NULL,0,NULL,0,buf,2,meta,2)!=5 ||
        meta[0]!=429 || meta[1]!=12 || vm_proton_finish(buf,5)!=5 || memcmp(buf,"a\0bcd",5)) return 3;
+    for(int i=0;i<4;i++) {
+        meta[0]=0;
+        if(vm_proton_https(B("uid"),B("fixture"),B("/mail/reuse"),NULL,0,NULL,0,buf,64,meta,2)!=2 ||
+           meta[0]!=200 || memcmp(buf,"ok",2)) return 13;
+    }
+    meta[0]=0;
+    if(vm_proton_https(B("uid"),B("fixture"),B("/mail/compressed"),NULL,0,NULL,0,buf,16,meta,2)!=4096 ||
+       vm_proton_finish(buf,4096)!=4096 || buf[0]!='z' || buf[4095]!='z') return 14;
     meta[0]=0;
     if(vm_proton_https(B("uid"),B("fixture"),B("/mail/test"),NULL,0,B("proof"),buf,64,meta,2)) return 10;
     if(vm_proton_https(NULL,0,NULL,0,B("/auth/v4"),B("{}"),B("bad\r\nheader"),buf,64,meta,2)) return 11;

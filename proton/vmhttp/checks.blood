@@ -62,3 +62,15 @@ test "framing state space is exhausted" {
         if ok {assert meta[0]==200 && meta[1]==s.size}
     }
 }
+
+test "reuse requires one complete self-delimited HTTP 1.1 success" {
+    assert vmhttp.frame(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nab",3)==0
+    assert vmhttp.frame(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc",3)==2
+    assert vmhttp.frame(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabcd",3)==3
+    assert vmhttp.frame(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n0\r\n\r\n",3)==2
+    assert vmhttp.frame(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\nextra\r\n\r\n",3)==3
+    assert vmhttp.frame(b"HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nCONNECTION: Close\r\nContent-Length: 0\r\n\r\n",3)==1
+    assert vmhttp.frame(b"HTTP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n",3)==1
+    assert vmhttp.frame(b"HTTP/1.1 200 OK\r\n\r\nabc",3)==0
+    assert vmhttp.frame(b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",3)==1
+}

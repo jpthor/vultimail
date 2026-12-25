@@ -6,3 +6,9 @@
 int vm_exchange(const char *host,const char *path,const char *verb,const char *lines,
                 const uint8_t *body,size_t n,uint8_t *out,size_t cap,uint64_t meta[3],
                 int connect_seconds,int total_seconds);
+
+// Caller owns *out on success. The limit still applies after decompression.
+int vm_exchange_alloc(const char *host,const char *path,const char *verb,const char *lines,
+                      const uint8_t *body,size_t n,uint8_t **out,size_t cap,uint64_t meta[3],
+                      int connect_seconds,int total_seconds);
+void vm_exchange_free(uint8_t *out,size_t n);

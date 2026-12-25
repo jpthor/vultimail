@@ -53,10 +53,11 @@ func driveTransfer(q driveWire, target string, data []byte) (int, []byte) {
 	defer C.free(unsafe.Pointer(verb))
 	defer C.free(unsafe.Pointer(lines))
 	defer C.memset(unsafe.Pointer(lines), 0, C.size_t(len(headers)))
-	out := make([]byte, 8<<20)
+	var out *C.uint8_t
 	var meta [3]C.uint64_t
-	if C.vm_exchange(host, path, verb, lines, (*C.uint8_t)(unsafe.Pointer(unsafe.SliceData(data))), C.size_t(len(data)), (*C.uint8_t)(unsafe.Pointer(&out[0])), C.size_t(len(out)), &meta[0], 8, 25) != 1 {
+	if C.vm_exchange_alloc(host, path, verb, lines, (*C.uint8_t)(unsafe.Pointer(unsafe.SliceData(data))), C.size_t(len(data)), &out, 8<<20, &meta[0], 8, 25) != 1 {
 		return 0, nil
 	}
-	return int(meta[0]), out[:meta[1]]
+	defer C.vm_exchange_free(out, C.size_t(meta[1]))
+	return int(meta[0]), C.GoBytes(unsafe.Pointer(out), C.int(meta[1]))
 }
