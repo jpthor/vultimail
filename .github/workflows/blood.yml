@@ -41,6 +41,10 @@ jobs:
           echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
       - name: Build from the Python-free native source distribution
         run: |
+          if git ls-files | grep -E '(^deploy/vultidav/|\.(py|pyc|whl|pex|pyz)$)'; then
+            echo 'Legacy deployment or Python artifacts found in the native tree.' >&2
+            exit 1
+          fi
           native/export-source.sh
           test "$(gzip -dc dist/vultimail-native-source.tar.gz | { git get-tar-commit-id; cat >/dev/null; })" = "$GITHUB_SHA"
           tar -xzf dist/vultimail-native-source.tar.gz -C "$RUNNER_TEMP"
@@ -103,36 +107,4 @@ jobs:
         with:
           name: issuer-linux-${{ matrix.arch }}
           path: ${{ runner.temp }}/issuer.csv
-          if-no-files-found: error
-      - name: Measure synthetic workloads against the archived reference
-        if: github.event_name == 'push'
-        run: |
-          sudo apt-get install -y python3-venv
-          base="$RUNNER_TEMP/reference"
-          mkdir "$base"
-          git archive 195265958c3f61767e6c6c63e4c0b947a04f9029 -- requirements.txt requirements-dav.txt requirements-protonlite.txt vendor | tar xf - -C "$base"
-          for env in owner dav; do python3 -m venv "$base/$env"; done
-          pushd "$base"
-          "$base/owner/bin/python" -m pip install --require-hashes --only-binary=:all: -r "$base/requirements.txt" -r "$base/requirements-protonlite.txt"
-          "$base/dav/bin/python" -m pip install --require-hashes --only-binary=:all: -r "$base/requirements-dav.txt"
-          popd
-          "$RUNNER_TEMP/vultimail-source/proton/native.sh"
-          benchmarks/audit-linux.sh "$RUNNER_TEMP/vultimail-source" "$base/owner/bin/python" "$base/dav/bin/python" > "$RUNNER_TEMP/results.jsonl"
-          test "$(wc -l < "$RUNNER_TEMP/results.jsonl")" -eq 9
-          # Isolate the gateway change on this runner. The previous gateway
-          # never requests a lease. Both versions use the same mock owner.
-          old="$RUNNER_TEMP/earlier"
-          mkdir -p "$old/proton/build"
-          git archive 13fd9395a011d34d6097da260ef80bceecc9b871 dav-blood | tar xf - -C "$old"
-          (cd "$old/dav-blood" && blood pkg fetch && blood check && blood test && BLOOD_CPU=generic blood build --release -o davpilot)
-          cp "$RUNNER_TEMP/vultimail-source/proton/build"/vultimail-{sdk,auth-mock} "$old/proton/build/"
-          benchmarks/audit-linux.sh "$old" "$base/owner/bin/python" "$base/dav/bin/python" --gateway > "$RUNNER_TEMP/earlier.jsonl"
-          test "$(wc -l < "$RUNNER_TEMP/earlier.jsonl")" -eq 3
-      - uses: actions/upload-artifact@v4
-        if: github.event_name == 'push'
-        with:
-          name: timings-linux-${{ matrix.arch }}
-          path: |
-            ${{ runner.temp }}/results.jsonl
-            ${{ runner.temp }}/earlier.jsonl
           if-no-files-found: error

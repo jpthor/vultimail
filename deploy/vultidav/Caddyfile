@@ -1,8 +1,0 @@
-# Replace both names together with the matching lowercase HTTPS origins in TOML.
-# Do not enable request logs or tracing. QR setup tickets occur in the DAV path.
-auth.example.org, dav.example.org {
-    header Strict-Transport-Security "max-age=86400"
-    reverse_proxy 127.0.0.1:5232 {
-        header_up Host {host}
-    }
-}

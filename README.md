@@ -39,7 +39,8 @@ preserves the previous Python application and comparison harness. This
 branch includes a [native DAV gateway](dav-blood/README.md) with standalone
 TOML configuration, browser approval and device pairing. The old installers,
 Python maintenance tools and separate web application remain in the reference.
-Historical benchmarks describe the builds named in those reports.
+The [archived benchmark harness](https://github.com/jpthor/vultimail/blob/241f1c5/benchmarks/audit-linux.sh)
+is available for reproducing historical comparisons. Current CI uses native builds only.
 
 ## Optional custom domain
 

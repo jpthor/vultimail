@@ -1,5 +1,7 @@
 # VultiMail Linux ARM64 audit
 
+These historical commands use the [comparison harness from 241f1c5](https://github.com/jpthor/vultimail/blob/241f1c5/benchmarks/audit-linux.sh). Run them from that revision.
+
 [Earlier build](https://github.com/jpthor/vultimail/tree/290ce38) · [Audited build](https://github.com/jpthor/vultimail/tree/ed7a17c) · [Python reference](https://github.com/jpthor/vultimail/tree/1952659)
 
 The release combines the worker, authenticated Proton owner, DAV, SimpleLogin, recovery and import utilities, and installer. The production archive has no Python runtime, scripts or wheels. It uses Blood with Go and C bindings and system dependencies. The historical Python reference ran separately.

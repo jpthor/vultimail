@@ -1,5 +1,7 @@
 # CardDAV contact REPORT performance on Linux
 
+These historical commands use the [comparison harness from 241f1c5](https://github.com/jpthor/vultimail/blob/241f1c5/benchmarks/audit-linux.sh). Run them from that revision.
+
 The [release source](https://github.com/jpthor/vultimail/tree/eb5756b) includes the self-contained relay, QR renderer and static third-party libraries from 7293e3b. [6eadb38](https://github.com/jpthor/vultimail/commit/6eadb38) changes the benchmark harness and workflow only. The comparison uses the [previous gateway](https://github.com/jpthor/vultimail/tree/13fd939) and the [original Python reference](https://github.com/jpthor/vultimail/tree/1952659). All records, credentials and responses were synthetic.
 
 ## Repeated queries
