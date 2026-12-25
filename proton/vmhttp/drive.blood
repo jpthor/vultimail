@@ -26,7 +26,7 @@ priv fn storage_url(raw:str)->Option<(str,str)> {
 @export("vm_proton_drive")
 pub fn drive(uid:[u8],token:[u8],method:[u8],target:[u8],body:[u8],mut out:[u8],mut meta:[u64],
              mut state:[u64])->i32 needs {Tls,Resolver,std.os.Libc} {
-    if state.len()!=6 || state[4]!=0 || !credential(token,8192) || !credential(target,8192) {return 0}
+    if state.len()!=8 || state[4]!=0 || !credential(token,8192) || !credential(target,8192) {return 0}
     let dest=std.text.from_utf8_slice(target) ?? return 0
     let headers=std.bytes.Bytes.with_capacity(9216)
     defer {clear_bytes(mut headers)}

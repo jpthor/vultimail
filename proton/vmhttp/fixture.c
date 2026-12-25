@@ -6,9 +6,9 @@
 static int port;
 uint16_t fixture_port(void) { return (uint16_t)port; }
 #define B(s) (const uint8_t *)s,sizeof(s)-1
-static uint64_t state[6];
-#define PERFORM(...) vm_proton_https(__VA_ARGS__,state,6)
-#define FINISH(buf,n) vm_proton_finish(buf,n,state,6)
+static uint64_t state[8];
+#define PERFORM(...) vm_proton_https(__VA_ARGS__,state,8)
+#define FINISH(buf,n) vm_proton_finish(buf,n,state,8)
 int main(int argc,char **argv) {
     if(argc!=2) return 2;
     port=atoi(argv[1]);
@@ -20,6 +20,11 @@ int main(int argc,char **argv) {
     memset(buf,0,5); meta[0]=0;
     if(PERFORM(B("uid"),B("fixture"),B("/mail/test"),NULL,0,NULL,0,buf,5,meta,2)!=5 ||
        meta[0]!=429 || memcmp(buf,"a\0bcd",5) || FINISH(buf,5)!=0) return 19;
+    for(int i=0;i<6;i++) {
+        meta[0]=0;
+        if(PERFORM(B("uid"),B("fixture"),B("/mail/mixed"),NULL,0,NULL,0,buf,64,meta,2)!=2 ||
+           meta[0]!=200 || memcmp(buf,"ok",2)) return 20;
+    }
     for(int i=0;i<4;i++) {
         meta[0]=0;
         if(PERFORM(B("uid"),B("fixture"),B("/mail/reuse"),NULL,0,NULL,0,buf,64,meta,2)!=2 ||
@@ -40,17 +45,17 @@ int main(int argc,char **argv) {
     const uint8_t block[]={0,1,2,255,0};
     uint64_t status[3]={0};
     if(vm_proton_drive(NULL,0,B("block"),B("POST"),B("https://storage.proton.me/object?x=1"),
-       block,sizeof(block),buf,2,status,3,state,6)!=1 || status[0]!=200 || status[1]!=sizeof(block) ||
+       block,sizeof(block),buf,2,status,3,state,8)!=1 || status[0]!=200 || status[1]!=sizeof(block) ||
        FINISH(buf,5)!=5 || memcmp(buf,block,5) || FINISH(buf,5)!=0) return 16;
     if(vm_proton_drive(NULL,0,B("block"),B("GET"),B("https://storage.proton.me/object?x=1"),
-       NULL,0,buf,64,status,3,state,6)!=1 || status[0]!=200 || status[1]!=sizeof(block) || memcmp(buf,block,5)) return 17;
+       NULL,0,buf,64,status,3,state,8)!=1 || status[0]!=200 || status[1]!=sizeof(block) || memcmp(buf,block,5)) return 17;
     if(vm_proton_drive(B("uid"),B("owner"),B("DELETE"),B("/drive/v2/shares/S/members/M"),
-       NULL,0,buf,64,status,3,state,6)!=1 || status[0]!=200 || status[1]!=sizeof(block) || memcmp(buf,block,5)) return 18;
+       NULL,0,buf,64,status,3,state,8)!=1 || status[0]!=200 || status[1]!=sizeof(block) || memcmp(buf,block,5)) return 18;
     if(vmhttp_exchange(B("wrong.invalid"),B("/"),B("GET"),NULL,0,NULL,0,buf,8,res,3,2,3)!=0) return 6;
     if(vmhttp_exchange(B("mail.proton.me"),B("/redirect"),B("GET"),NULL,0,NULL,0,buf,8,res,3,2,3)!=0) return 7;
     if(vmhttp_exchange(B("mail.proton.me"),B("/large"),B("GET"),NULL,0,NULL,0,buf,64,res,3,2,3)!=0) return 8;
     if(vmhttp_exchange(B("mail.proton.me"),B("/slow"),B("GET"),NULL,0,NULL,0,buf,64,res,3,1,1)!=-1) return 9;
-    vm_proton_drop(state,6);
+    vm_proton_drop(state,8);
     free(buf);
     return 0;
 }

@@ -103,7 +103,41 @@ fn may_reuse(ssl:u64)->bool needs {Tls} {
     Tls.pending(ssl)==0 && Tls.shutdown(ssl)==0
 }
 
-// state holds ssl, born_ms, idle_ms, pid, overflow pointer and length.
+// Measure only completed GETs on an already warm connection. A single slow
+// response or a large transfer is not evidence of a slow path. After two
+// consecutive slow small replies retire the idle socket, at most once a
+// minute. Never retry the just-completed request or discard its overflow.
+fn retire_slow(mut state:[u64],warm:bool,start:u64,end:u64,size:u64)->bool {
+    if !warm || size>65536 || end<start || end-start<250 || end<state[7] {
+        state[6]=0
+        return false
+    }
+    if state[6]==0 {
+        state[6]=1
+        return false
+    }
+    state[6]=0
+    state[7]=end+60000
+    true
+}
+
+test "slow connection retirement requires repeated warm reads and respects cooldown" {
+    let s=[0u64;8]
+    assert !retire_slow(mut s,false,0,800,100)
+    assert !retire_slow(mut s,true,800,1100,100)
+    assert !retire_slow(mut s,true,1100,1200,100)
+    assert !retire_slow(mut s,true,1200,1500,100)
+    assert !retire_slow(mut s,true,1500,2000,65537)
+    assert !retire_slow(mut s,true,2000,2250,100)
+    assert retire_slow(mut s,true,2250,2500,100)
+    assert !retire_slow(mut s,true,2500,3500,100)
+    assert !retire_slow(mut s,true,3500,4500,100)
+    assert !retire_slow(mut s,true,63000,63500,100)
+    assert retire_slow(mut s,true,63500,64000,100)
+}
+
+// State holds SSL, born_ms, idle_ms, pid, overflow pointer and length,
+// a slow-read flag and the earliest allowed retirement time.
 // It is owned exclusively by the client that passed it to this call.
 fn borrow_socket(mut state:[u64],now:u64,mut born:u64)->u64 needs {Tls,std.os.Libc} {
     let ssl=state[0]
@@ -127,7 +161,7 @@ fn clear_bytes(mut bytes:std.bytes.Bytes) needs {Tls} {
 fn decode_response(raw:[u8],closed:bool,mut out:[u8],mut meta:[u64],mut state:[u64])->bool needs {Tls} {
     let now=Tls.wall(0)
     if reply(raw,closed,now,mut out,mut meta) {return true}
-    if state.len()!=6 || out.len()>=8388608 {return false}
+    if state.len()!=8 || out.len()>=8388608 {return false}
     let size=std.num.min(raw.len(),8388608u64)
     loop {
         if size<=out.len() {size=8388608}
@@ -152,7 +186,7 @@ fn decode_response(raw:[u8],closed:bool,mut out:[u8],mut meta:[u64],mut state:[u
 
 @export("vm_proton_finish")
 pub fn finish(mut out:[u8],mut state:[u64])->u64 needs {Tls} {
-    if state.len()!=6 || state[4]==0 {return 0}
+    if state.len()!=8 || state[4]==0 {return 0}
     let ptr=state[4]
     let n=state[5]
     state[4]=0
@@ -165,7 +199,7 @@ pub fn finish(mut out:[u8],mut state:[u64])->u64 needs {Tls} {
 
 @export("vm_proton_drop")
 pub fn drop_state(mut state:[u64]) needs {Tls} {
-    if state.len()!=6 {return}
+    if state.len()!=8 {return}
     let empty=std.bytes.Bytes.new()
     let _=finish(mut empty.slice_mut(0,0),mut state)
     discard(state[0])
@@ -173,7 +207,7 @@ pub fn drop_state(mut state:[u64]) needs {Tls} {
 }
 
 fn receive_response(ssl:u64,until:u64,persistent:bool,mut out:[u8],mut meta:[u64],mut state:[u64])->u64 needs {Tls,std.os.Libc} {
-    let cap=if state.len()==6 {8388608u64} else {out.len()}
+    let cap=if state.len()==8 {8388608u64} else {out.len()}
     let limit=cap+1048576
     let wire=std.bytes.Bytes.zeroed(16384)
     defer {clear_bytes(mut wire)}
@@ -212,7 +246,7 @@ fn exchange(host:[u8],path:[u8],verb:[u8],headers:[u8],body:[u8],mut out:[u8],mu
        meta.len()!=3 || connect_seconds<=0 || total_seconds<connect_seconds || total_seconds>300 {return 0}
     let start=millis()
     let until=start+1000*connect_seconds.to_u64()
-    let persistent=port==443 && state.len()==6 && body.len()==0 && std.slice.eq(verb,b"GET") &&
+    let persistent=port==443 && state.len()==8 && body.len()==0 && std.slice.eq(verb,b"GET") &&
         std.slice.eq(host,b"mail.proton.me") && path.len()>=5 && std.slice.eq(path[0..5],b"/api/")
     let request=std.bytes.Bytes.zeroed(32768)
     defer {clear_bytes(mut request)}
@@ -234,13 +268,14 @@ fn exchange(host:[u8],path:[u8],verb:[u8],headers:[u8],body:[u8],mut out:[u8],mu
     }
     let born=start
     let ssl=if persistent {borrow_socket(mut state,start,mut born)} else {0u64}
+    let warm=ssl!=0
     if ssl==0 {ssl=open_tls(host,until,port)}
     if ssl==0 {return if millis()>=until {-1} else {0}}
     defer {discard(ssl)}
     until=start+1000*total_seconds.to_u64()
     if send_bytes(ssl,request.view_range(0,n),until) && send_bytes(ssl,body,until) {
         let status=receive_response(ssl,until,persistent,mut out,mut meta,mut state)
-        if status==2 && may_reuse(ssl) {
+        if status==2 && persistent && may_reuse(ssl) && !retire_slow(mut state,warm,start,millis(),meta[1]) {
             state[0]=ssl
             state[1]=born
             state[2]=millis()

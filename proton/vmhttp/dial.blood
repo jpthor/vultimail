@@ -76,6 +76,8 @@ fn dial(host:[u8],until:u64,port:u16)->i32 needs {std.os.Libc,Resolver} {
         let timeout=std.os.Timespec {sec:(left/1000).to_i64(),nsec:((left%1000)*1000000).to_i64()}
         let fd=std.os.tcp_connect_addr(addresses[i],.Some(timeout)) ?? continue
         std.os.set_nonblocking(fd) ?? { std.os.close(move fd) ?? (); continue }
+        // Send small API requests immediately, even behind a pending TLS ACK.
+        std.os.set_option(fd,std.os.IPPROTO_TCP,std.os.TCP_NODELAY,1) ?? ()
         return std.os.into_raw(move fd)
     }
     -1

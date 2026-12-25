@@ -19,7 +19,7 @@ service ProtonCurl {
 }
 
 @derive(Copy)
-struct HttpState { words:[u64;6]=[0u64;6] }
+struct HttpState { words:[u64;8]=[0u64;8] }
 
 fn close_session(slot:std.sync.Shared<std.sync.Mutex<HttpState>>) needs {ProtonIO} {
     slot.with_mutex({ s => ProtonIO.drop_session(mut s.words) })
@@ -33,7 +33,7 @@ layer HttpSession: ProtonCurl needs {ProtonIO,std.os.Libc,std.sys.Env} {
     fn drive(uid:str,token:str,method:str,target:str,body:[u8],mut out:std.bytes.Bytes)->u64 {
         let local=slot.with_mutex({ s =>
             let current=s.words
-            s.words=[0u64;6]
+            s.words=[0u64;8]
             current
         })
         let code=drive_transport(uid,token,method,target,body,mut out,mut local)
@@ -55,7 +55,7 @@ layer HttpSession: ProtonCurl needs {ProtonIO,std.os.Libc,std.sys.Env} {
     fn perform(uid:[u8],access:[u8],route:[u8],body:[u8],verification:[u8],mut data:std.bytes.Bytes,mut meta:[u64])->u64 {
         let local=slot.with_mutex({ s =>
             let current=s.words
-            s.words=[0u64;6]
+            s.words=[0u64;8]
             current
         })
         let n=ProtonIO.perform(uid,access,route,body,verification,mut data.slice_mut(0,data.len()),mut meta,mut local)

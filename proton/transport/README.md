@@ -117,3 +117,20 @@ provider can still change between the final check and the network write.
 The mock build alone accepts `VM_CONTACT_CAPTURE=1` to capture synthetic
 requests for assertions in the private test directory. Tests use one
 exclusive file per operation. An existing file prevents a second capture.
+
+## Mixed MCP latency check
+
+The owner enables TCP_NODELAY and keeps one idle API connection. Two
+consecutive successful reads on a reused connection taking at least 250 ms
+each, with at most 64 KiB decoded per read, retire the socket after delivery.
+This can happen once per minute. The next request opens a new connection.
+No request is replayed and no service status or folder count is cached.
+
+From a checkout, run `VULTIMAIL_BLOOD_BIN="$PWD/blood/vultimail" benchmarks/mcp-loopback.sh`
+with a built worker. The benchmark builds a separate mock owner in a
+temporary directory with HTTPS restricted to loopback. It checks calendar
+and contact probes, five calendar listings and five folder listings in each
+of five repetitions. One run uses a steady 30 ms delay. A second run delays
+the first connection by 300 ms per request. The test checks request count,
+connection count and median recovery. It does not predict latency on a
+uniformly slow network or include Drive, SimpleLogin or SSH.

@@ -31,6 +31,7 @@ func TestExchange(t *testing.T) {
 	}
 	var mu sync.Mutex
 	var clients []string
+	var mixed []string
 	s := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.TLS == nil || r.TLS.ServerName != strings.Split(r.Host, ":")[0] || r.Close == (r.Host == "mail.proton.me" && r.Method == "GET" && strings.HasPrefix(r.URL.Path, "/api/")) {
 			t.Error("bad TLS host or connection policy")
@@ -72,6 +73,15 @@ func TestExchange(t *testing.T) {
 			z := gzip.NewWriter(w)
 			z.Write([]byte(strings.Repeat("z", 4096)))
 			z.Close()
+		case "/api/mail/mixed":
+			mu.Lock()
+			mixed = append(mixed, r.RemoteAddr)
+			n := len(mixed)
+			mu.Unlock()
+			if n == 2 || n == 3 {
+				time.Sleep(300 * time.Millisecond)
+			}
+			w.Write([]byte("ok"))
 		case "/api/mail/reuse":
 			mu.Lock()
 			defer mu.Unlock()
@@ -136,6 +146,9 @@ func TestExchange(t *testing.T) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
+	if len(mixed) != 6 || mixed[0] != mixed[1] || mixed[1] != mixed[2] || mixed[2] == mixed[3] || mixed[3] != mixed[4] || mixed[4] != mixed[5] {
+		t.Fatal("expected exactly one rotation after two slow warm GETs, without replay", mixed)
+	}
 	if len(clients) != 4 || clients[0] != clients[1] || clients[1] != clients[2] || clients[2] == clients[3] {
 		t.Fatal("expected reuse across chunked and sized replies, then reconnect after close", clients)
 	}

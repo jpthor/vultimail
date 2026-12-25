@@ -27,7 +27,7 @@ priv fn method(route:str,mode:u64,payload:bool,uid:bool,token:bool,proof:bool)->
 @export("vm_proton_https")
 pub fn proton_https(uid:[u8],token:[u8],route:[u8],body:[u8],proof:[u8],mut out:[u8],mut meta:[u64],
                     mut state:[u64])->u64 needs {Tls,Resolver,std.os.Libc} {
-    if state.len()!=6 {return 0}
+    if state.len()!=8 {return 0}
     let empty=std.bytes.Bytes.new()
     let _=finish(mut empty.slice_mut(0,0),mut state)
     if meta.len()!=2 || !printable(route,2048) || !printable(uid,512) ||

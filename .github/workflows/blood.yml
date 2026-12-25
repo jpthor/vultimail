@@ -53,6 +53,10 @@ jobs:
           ./install.sh --build
           tar -xzf dist/vultimail-native-linux-${{ matrix.arch }}.tar.gz
           ./vultimail-native/offline.sh
+      - name: Benchmark mixed MCP reads over isolated TLS
+        run: |
+          export VULTIMAIL_BLOOD_BIN="$RUNNER_TEMP/vultimail-source/dist/vultimail-blood-linux-${{ matrix.arch }}"
+          benchmarks/mcp-loopback.sh
       - name: Verify installation on a disposable runner
         run: |
           cd "$RUNNER_TEMP/vultimail-source"
