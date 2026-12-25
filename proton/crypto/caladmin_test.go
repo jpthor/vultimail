@@ -11,6 +11,8 @@ import (
 	pgp "github.com/ProtonMail/gopenpgp/v2/crypto"
 )
 
+const calendarContext = "calendar.sharing.invite"
+
 func TestCalendarInvitationContext(t *testing.T) {
 	pair := func(email string) (*pgp.KeyRing, string) {
 		key := fixture[*pgp.Key](t)(pgp.GenerateKey("test", email, "x25519", 0))
@@ -21,34 +23,34 @@ func TestCalendarInvitationContext(t *testing.T) {
 	receiver, to := pair("receiver@example.invalid")
 	text := []byte("fixture calendar passphrase")
 	pass := driveWrap(sender, text, nil)
-	req := Request{Expected: "invite", Data: pass, Signature: driveSign(sender, text), Packet: to}
+	req := Request{Op: "pgp_rewrap", Expected: calendarContext, Data: pass, Signature: driveSign(sender, text), Packet: to}
 	var output struct {
-		Signature           string
-		PassphraseKeyPacket []byte
+		Signature string
+		Packet    []byte
 	}
-	if json.Unmarshal(calendarInvitation(sender, &req), &output) != nil {
+	if json.Unmarshal(pgpContext(sender, &req), &output) != nil {
 		t.Fatal("wrap invitation")
 	}
 	original := fixture[*pgp.PGPMessage](t)(pgp.NewPGPMessageFromArmored(pass))
 	encrypted := fixture[*pgp.PGPSplitMessage](t)(original.SplitMessage())
-	received := pgp.NewPGPSplitMessage(output.PassphraseKeyPacket, encrypted.GetBinaryDataPacket()).GetPGPMessage()
-	incoming := Request{Expected: "accept", Data: fixture[string](t)(received.GetArmored()), Signature: output.Signature, Packet: from}
-	result := calendarInvitation(receiver, &incoming)
+	received := pgp.NewPGPSplitMessage(output.Packet, encrypted.GetBinaryDataPacket()).GetPGPMessage()
+	incoming := Request{Op: "pgp_countersign", Expected: calendarContext, Data: fixture[string](t)(received.GetArmored()), Signature: output.Signature, Packet: from}
+	result := pgpContext(receiver, &incoming)
 	proof := fixture[*pgp.PGPSignature](t)(pgp.NewPGPSignatureFromArmored(string(result)))
 	if receiver.VerifyDetached(pgp.NewPlainMessage(text), proof, pgp.GetUnixTime()) != nil {
 		t.Fatal("failed to accept signed invitation")
 	}
 	incoming.Packet = to
-	if calendarInvitation(receiver, &incoming) != nil {
+	if pgpContext(receiver, &incoming) != nil {
 		t.Fatal("wrong sender accepted")
 	}
 	incoming.Packet = from
-	session := fixture[*pgp.SessionKey](t)(receiver.DecryptSessionKey(output.PassphraseKeyPacket))
+	session := fixture[*pgp.SessionKey](t)(receiver.DecryptSessionKey(output.Packet))
 	defer clear(session.Key)
 	for _, context := range []*pgp.SigningContext{pgp.NewSigningContext("another.context", true), pgp.NewSigningContext(calendarContext, false)} {
 		sig := fixture[*pgp.PGPSignature](t)(sender.SignDetachedWithContext(pgp.NewPlainMessage(session.Key), context))
 		incoming.Signature = fixture[string](t)(sig.GetArmored())
-		if calendarInvitation(receiver, &incoming) != nil {
+		if pgpContext(receiver, &incoming) != nil {
 			t.Fatal("wrong context accepted")
 		}
 	}

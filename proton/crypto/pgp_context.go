@@ -9,11 +9,9 @@ import (
 	pgp "github.com/ProtonMail/gopenpgp/v2/crypto"
 )
 
-const calendarContext = "calendar.sharing.invite"
-
-// Require the calendar context on the authenticated signature. The verifier
+// Require the requested context on the authenticated signature. The verifier
 // checks its value; also enforce the protocol's critical notation flag.
-func calendarCritical(sig *pgp.PGPSignature) bool {
+func criticalContext(sig *pgp.PGPSignature, context string) bool {
 	reader := bytes.NewReader(sig.GetBinary())
 	p, err := packet.Read(reader)
 	signed, ok := p.(*packet.Signature)
@@ -23,7 +21,7 @@ func calendarCritical(sig *pgp.PGPSignature) bool {
 	n := 0
 	for _, note := range signed.Notations {
 		if note.Name == "context@proton.ch" {
-			if !note.IsCritical || string(note.Value) != calendarContext {
+			if !note.IsCritical || string(note.Value) != context {
 				return false
 			}
 			n++
@@ -32,8 +30,11 @@ func calendarCritical(sig *pgp.PGPSignature) bool {
 	return n == 1
 }
 
-// No session keys or clear calendar passphrases cross the vault boundary.
-func calendarInvitation(ring *pgp.KeyRing, r *Request) []byte {
+// No session keys or clear passphrases cross the vault boundary.
+func pgpContext(ring *pgp.KeyRing, r *Request) []byte {
+	if r.Expected == "" || len(r.Expected) > 128 {
+		return nil
+	}
 	message, err := pgp.NewPGPMessageFromArmored(r.Data)
 	if err != nil {
 		return nil
@@ -72,8 +73,8 @@ func calendarInvitation(ring *pgp.KeyRing, r *Request) []byte {
 	}
 	secret := pgp.NewPlainMessage(key.Key)
 	defer clear(secret.GetBinary())
-	switch r.Expected {
-	case "invite":
+	switch r.Op {
+	case "pgp_rewrap":
 		if ring.VerifyDetached(plain, signature, pgp.GetUnixTime()) != nil {
 			return nil
 		}
@@ -81,7 +82,7 @@ func calendarInvitation(ring *pgp.KeyRing, r *Request) []byte {
 		if err != nil {
 			return nil
 		}
-		signed, err := ring.SignDetachedWithContext(secret, pgp.NewSigningContext(calendarContext, true))
+		signed, err := ring.SignDetachedWithContext(secret, pgp.NewSigningContext(r.Expected, true))
 		if err != nil {
 			return nil
 		}
@@ -90,12 +91,12 @@ func calendarInvitation(ring *pgp.KeyRing, r *Request) []byte {
 			return nil
 		}
 		result, _ := json.Marshal(struct {
-			Signature           string
-			PassphraseKeyPacket []byte
+			Signature string
+			Packet    []byte
 		}{armor, wrapped})
 		return result
-	case "accept":
-		if !calendarCritical(signature) || remote.VerifyDetachedWithContext(secret, signature, pgp.GetUnixTime(), pgp.NewVerificationContext(calendarContext, true, 0)) != nil {
+	case "pgp_countersign":
+		if !criticalContext(signature, r.Expected) || remote.VerifyDetachedWithContext(secret, signature, pgp.GetUnixTime(), pgp.NewVerificationContext(r.Expected, true, 0)) != nil {
 			return nil
 		}
 		return []byte(driveSign(ring, plain.GetBinary()))

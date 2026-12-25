@@ -398,7 +398,7 @@ fn calendar_commit(mut a: Account, args: std.json.DocNode, worker: bool, invitat
         }
     }
     let data = "{$auth,\"Delete\":$deleting$previous$fields$guest_fields}"
-    let sealed = vault_call("{\"op\":\"calwrite\",\"Data\":${quoted(data)}}",1048576)
+    let sealed = seal_event(data)
     let change = ""
     if deleting {
         if sealed!="verified" { return CAL_INVALID }

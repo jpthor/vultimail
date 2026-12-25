@@ -152,7 +152,7 @@ fn stage_overrides(mut batch:CalendarBatch, a:Account, auth:str, uid:str, master
             fields=",\"Clear\":${quoted(parts.timing)},\"Private\":${quoted(parts.details)}"
         }
         let request="{$auth,\"Delete\":$deleting$previous$fields}"
-        let sealed=vault_call("{\"op\":\"calwrite\",\"Data\":${quoted(request)}}",1048576)
+        let sealed=seal_event(request)
         if deleting {
             if sealed!="verified" {return false}
             batch.changes.push("{\"ID\":${quoted(id)},\"DeletionReason\":0}")

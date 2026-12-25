@@ -1,0 +1,152 @@
+namespace proton
+
+// Keep event structure and recipient identity out of the cryptographic bridge.
+// The library verifies all prior signatures before producing any new packets.
+// The session key remains inside a single operation and is never exported.
+struct CalendarPackets {
+    request:str,
+    create:bool,
+    deleting:bool,
+    guests:bool,
+    recipients:Vec<str>,
+}
+
+priv fn prior_blocks(row:std.json.DocNode,create:bool,mut blocks:Vec<str>) -> bool {
+    if row.get("Previous").is_some()==create {return false}
+    for field in ["Previous","PreviousAttendees"] {
+        let .Some(cards)=row.get(field) else {continue}
+        let expected=if field=="Previous" {2u64} else {1u64}
+        if create || !cards.is_array() || cards.len()!=expected {return false}
+        let it=cards.elems()
+        while it.next(cards) is .Some(card) {
+            let kind=unsigned_arg(card,"Type",0)
+            if (kind!=2 && kind!=3) || (blocks.len()==0 && kind!=2) || (blocks.len()==1 && kind!=3) {return false}
+            let signature=provider_string(card,"Signature")
+            let data=provider_string(card,"Data")
+            if signature=="" || data=="" {return false}
+            blocks.push("{\"Encrypted\":${kind==3},\"Data\":${quoted(data)},\"Signature\":${quoted(signature)}}")
+        }
+    }
+    true
+}
+
+fn calendar_packets(raw:str) -> Option<CalendarPackets> {
+    if raw.len()>4194304 {return .None}
+    let doc=obj(raw)
+    if doc.is_empty() {return .None}
+    let row=doc.root()
+    let flag=row.get("Delete") ?? return .None
+    let deleting=flag.as_bool() ?? return .None
+    let packet=provider_string(row,"Packet")
+    let create=packet==""
+    if deleting && create {return .None}
+    let previous:Vec<str> = []
+    if !prior_blocks(row,create,mut previous) {return .None}
+    let sign:Vec<str> = []
+    if !deleting {
+        for key in ["Clear","Private","AttendeeCard"] {
+            let value=provider_string(row,key)
+            if value=="" && key=="AttendeeCard" {continue}
+            if value=="" || value.len()>131072 {return .None}
+            let encrypted=key!="Clear"
+            sign.push("{\"Encrypted\":$encrypted,\"Data\":${quoted(value)}}")
+        }
+    }
+    let guests=sign.len()==3
+    let recipients:Vec<str> = []
+    let public:Vec<str> = []
+    if row.get("InvitedKeys") is .Some(keys) {
+        if !guests || !keys.is_array() || keys.len()>25 {return .None}
+        let it=keys.elems()
+        while it.next(keys) is .Some(key) {
+            let email=provider_string(key,"Email")
+            let armor=provider_string(key,"Public")
+            if !address_allowed(email) || recipients.contains(email) || !armor.starts_with("-----BEGIN PGP PUBLIC KEY BLOCK-----") {return .None}
+            recipients.push(move email)
+            public.push(move armor)
+        }
+    }
+    let signer=provider_string(row,"AddressKey")
+    let pass=provider_string(row,"AddressPass")
+    let pass64=provider_string(row,"AddressPass64")
+    let key=provider_string(row,"CalendarKey")
+    let secret=provider_string(row,"CalendarPass")
+    if signer=="" || key=="" || secret=="" || (pass=="")==(pass64=="") {return .None}
+    let request="{\"Key\":${quoted(key)},\"Secret64\":${quoted(secret)},\"Signer\":${quoted(signer)},\"Passphrase\":${quoted(pass)},\"Passphrase64\":${quoted(pass64)},"
+    request.push("\"Packet\":${quoted(packet)},\"Verify\":[${std.text.join(previous,",")}],\"Sign\":[${std.text.join(sign,",")}],\"Wrap\":${std.json.encode(public)}}")
+    .Some(CalendarPackets {request:move request,create,deleting,guests,recipients:move recipients})
+}
+
+fn calendar_envelope(plan:CalendarPackets,raw:str) -> str {
+    if plan.deleting {return if raw=="verified" {"verified"} else {""}}
+    let doc=obj(raw)
+    if doc.is_empty() {return ""}
+    let row=doc.root()
+    let packet=provider_string(row,"Packet")
+    if plan.create!=(packet!="") {return ""}
+    let signed=row.get("Signed") ?? return ""
+    let expected=if plan.guests {3u64} else {2u64}
+    if !signed.is_array() || signed.len()!=expected {return ""}
+    let cards:Vec<str> = []
+    let it=signed.elems()
+    while it.next(signed) is .Some(block) {
+        let flag=block.get("Encrypted") ?? return ""
+        let encrypted=flag.as_bool() ?? return ""
+        if encrypted==cards.is_empty() {return ""}
+        let kind=if encrypted {3u64} else {2u64}
+        let data=provider_string(block,"Data")
+        let sig=provider_string(block,"Signature")
+        if data=="" || sig=="" {return ""}
+        cards.push("{\"Type\":$kind,\"Data\":${quoted(data)},\"Signature\":${quoted(sig)}}")
+    }
+    let envelope="{\"SharedEventContent\":[${cards[0]},${cards[1]}]"
+    if plan.create {envelope.push(",\"SharedKeyPacket\":${quoted(packet)}")}
+    if plan.guests {envelope.push(",\"AttendeesEventContent\":[${cards[2]}]")}
+    if !plan.recipients.is_empty() {
+        let wrapped=row.get("Wrapped") ?? return ""
+        if !wrapped.is_array() || wrapped.len()!=plan.recipients.len() {return ""}
+        let added:Vec<str> = []
+        for i in 0..wrapped.len() {
+            let item=wrapped.at(i) ?? return ""
+            let key=item.as_str() ?? return ""
+            if key=="" {return ""}
+            added.push("{\"Email\":${quoted(plan.recipients[i])},\"AddressKeyPacket\":${quoted(key)}}")
+        }
+        envelope.push(",\"AddedProtonAttendees\":[${std.text.join(added,",")}]")
+    }
+    envelope.push("}")
+    if envelope.len()>1048576 {return ""}
+    move envelope
+}
+
+fn seal_event(raw:str) -> str needs {Vault} {
+    let plan=calendar_packets(raw) ?? return ""
+    let result=vault_call("{\"op\":\"pgp_batch\",\"Data\":${quoted(plan.request)}}",1048576)
+    calendar_envelope(plan,result)
+}
+
+test "calendar packets bind invited addresses to matching ordered wrapped keys" {
+    let sample=r#"{"AddressKey":"signer","AddressPass":"pass","CalendarKey":"key","CalendarPass":"secret","Delete":false,"Clear":"WHEN","Private":"WHAT","AttendeeCard":"WHO","InvitedKeys":[{"Email":"a@example.invalid","Public":"-----BEGIN PGP PUBLIC KEY BLOCK-----"}]}"#
+    let .Some(plan)=calendar_packets(sample) else {assert false;return}
+    assert !plan.request.contains("a@example.invalid")
+    let result=r#"{"Packet":"shared","Signed":[{"Data":"WHEN","Encrypted":false,"Signature":"s1"},{"Data":"cipher","Encrypted":true,"Signature":"s2"},{"Data":"guests","Encrypted":true,"Signature":"s3"}],"Wrapped":["only"]}"#
+    let envelope=calendar_envelope(plan,result)
+    assert envelope.contains(r#""AddedProtonAttendees":[{"Email":"a@example.invalid","AddressKeyPacket":"only"}]"#)
+    assert envelope.contains(r#""SharedKeyPacket":"shared""#)
+    assert !envelope.contains("WHAT") && !envelope.contains("WHO")
+    assert calendar_envelope(plan,result.replace("true","false"))==""
+    assert calendar_envelope(plan,result.replace("only",""))==""
+    assert calendar_packets(sample.replace("WHO","")).is_none()
+    assert calendar_packets(sample.replace("false","true")).is_none()
+}
+
+test "calendar packets reject unbound prior cards and distinguish verify-only deletion" {
+    let raw=r#"{"AddressKey":"signer","AddressPass":"pass","CalendarKey":"key","CalendarPass":"secret","Delete":true,"Packet":"bound","Previous":[{"Type":2,"Data":"a","Signature":"public"},{"Type":3,"Data":"b","Signature":"private"}]}"#
+    let .Some(plan)=calendar_packets(raw) else {assert false;return}
+    assert calendar_envelope(plan,"verified")=="verified"
+    assert calendar_envelope(plan,"{}")==""
+    assert calendar_packets(raw.replace("bound","")).is_none()
+    assert calendar_packets(raw.replace("private","")).is_none()
+    assert calendar_packets(raw.replace("3","2")).is_none()
+    assert calendar_packets(raw.replace("2","3")).is_none()
+}

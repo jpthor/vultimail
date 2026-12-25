@@ -25,7 +25,8 @@ fn caladmin_crypto(a:Account,address:str,action:str,item:std.json.DocNode,public
         while iter.next(keys) is .Some(key) {
             let auth=address_auth(a,key)
             if auth=="" {continue}
-            let input="{\"op\":\"caladmin\",\"Expected\":${quoted(action)},\"Data\":${quoted(pass)},\"Signature\":${quoted(signature)},\"Packet\":${quoted(public)}$auth}"
+            let op=match action {"invite"=>"pgp_rewrap","accept"=>"pgp_countersign",_=>return ""}
+            let input="{\"op\":\"$op\",\"Expected\":\"calendar.sharing.invite\",\"Data\":${quoted(pass)},\"Signature\":${quoted(signature)},\"Packet\":${quoted(public)}$auth}"
             let result=vault_call(input,262144)
             if result!="" {return result}
         }
@@ -50,7 +51,7 @@ fn caladmin_invite(mut a:Account,view:CalendarAdmin,recipient:str,bits:u64,publi
     let proof=obj(caladmin_crypto(a,view.address_id,"invite",row.root(),public))
     if proof.is_empty() {return .None}
     let signature=provider_string(proof.root(),"Signature")
-    let packet=provider_string(proof.root(),"PassphraseKeyPacket")
+    let packet=provider_string(proof.root(),"Packet")
     if signature=="" || packet=="" {return .None}
     let payload="{\"AddressID\":${quoted(view.address_id)},\"Signature\":${quoted(signature)},\"Members\":[{\"Email\":${quoted(recipient)},\"Permissions\":$bits,\"PassphraseKeyPacket\":${quoted(packet)}}]}"
     .Some((move payload,fixture_digest(selected)))

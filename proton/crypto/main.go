@@ -32,10 +32,8 @@ func operation(r *Request) []byte {
 		return davInvite(r)
 	case "outgoing":
 		return outgoing(r)
-	case "calwrite":
-		return calwrite(r.Data)
-	case "drive_http":
-		return driveHTTP(r)
+	case "pgp_batch":
+		return pgpBatch(r.Data)
 	case "drive_crypto":
 		return driveCrypto(r)
 	case "proof":
@@ -65,7 +63,7 @@ func operation(r *Request) []byte {
 		if err == nil && len(hashed) >= 31 {
 			return hashed[len(hashed)-31:]
 		}
-	case "caladmin", "verify_cards", "seal_cards", "unlock", "decrypt", "verify", "split", "secret":
+	case "pgp_rewrap", "pgp_countersign", "verify_cards", "seal_cards", "unlock", "decrypt", "verify", "split", "secret":
 		return openPacket(r)
 	case "dav_owner":
 		return bindDAVOwner(r.Data)
@@ -102,8 +100,8 @@ func openPacket(r *Request) []byte {
 	if err != nil {
 		return nil
 	}
-	if r.Op == "caladmin" {
-		return calendarInvitation(ring, r)
+	if r.Op == "pgp_rewrap" || r.Op == "pgp_countersign" {
+		return pgpContext(ring, r)
 	}
 	if r.Op == "verify_cards" {
 		return verifyCards(ring, r.Data)
