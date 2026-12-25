@@ -6,7 +6,8 @@ bin=${VULTIMAIL_AUTH_MOCK_BIN:-"$PWD/proton/build/vultimail-auth-mock"}
 umask 077
 work=$(mktemp -d /tmp/vm-owner-check.XXXXXXXX)
 trap 'rm -rf -- "$work"' EXIT
-"${CC:-cc}" -std=gnu11 -Wall -Wextra -Werror tests/owner_tty.c proton/authenticated/enroll_io.c -lutil -o "$work/owner-tty"
+(cd proton/authenticated/tty && blood check && blood build ownertty --emit staticlib --rt-prefix ownertty --release -o "$work/libownertty.a")
+"${CC:-cc}" -std=gnu11 -Wall -Wextra -Werror tests/owner_tty.c "$work/libownertty.a" -lm -lpthread -ldl -lutil -o "$work/owner-tty"
 "$work/owner-tty"
 unset VULTIMAIL_AUTH_ENROLL
 export VULTIMAIL_AUTH_DIR="$work/new" VULTIMAIL_MOCK_DIR="$work" VM_ENROLL_FIXTURE=1

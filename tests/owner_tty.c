@@ -41,8 +41,43 @@ static void check(const char *answer, int expected) {
     close(output[0]);
 }
 
+#include <termios.h>
+extern uint64_t vm_auth_secret_line(uint64_t,uint8_t *,size_t);
+
+static void check_secret(const char *input, const char *expected) {
+    int fd;
+    pid_t pid=forkpty(&fd,NULL,NULL,NULL);
+    if(pid<0) exit(10);
+    if(!pid) {
+        alarm(5);
+        struct termios before,after;
+        if(tcgetattr(0,&before)) _exit(1);
+        uint8_t data[64];
+        size_t n=vm_auth_secret_line(0,data,sizeof(data));
+        if(tcgetattr(0,&after) || before.c_lflag!=after.c_lflag) _exit(2);
+        _exit(n==strlen(expected) && !memcmp(data,expected,n)?0:3);
+    }
+    char buf[1024]={0};
+    size_t used=0;
+    while(!strstr(buf,"Proton password: ")) {
+        ssize_t n=read(fd,buf+used,sizeof(buf)-used-1);
+        if(n<=0) exit(11);
+        used+=(size_t)n;
+    }
+    if(write(fd,input,strlen(input))!=(ssize_t)strlen(input)) exit(12);
+    ssize_t n;
+    while((n=read(fd,buf,sizeof(buf)))>0) {
+        for(ssize_t i=0;i<n;i++) if(buf[i]!='\n' && buf[i]!='\r') exit(13);
+    }
+    int status=0;
+    if(waitpid(pid,&status,0)!=pid || status) exit(14);
+    close(fd);
+}
+
 int main(void) {
     alarm(20);
+    check_secret("fixture\xc3\xa9\x7f!\n","fixture!\n");
+    check_secret("cancel\x03","");
     check("YES\n",1);
     check("no\n",0);
     check("YES!\n",0);

@@ -66,12 +66,13 @@ if "$mock"; then
     cp ../build/libvmcryptomock.{a,h} "$stage/"
     libs='"vmcryptomock", "vmdb", "m"'
 else
+    (cd ../authenticated/tty && blood check && blood build ownertty --emit staticlib --rt-prefix ownertty --release -o "$stage/libownertty.a")
     cp https.c "$stage/"
     (cd ../crypto && GOFLAGS= GOWORK=off go build -mod=readonly -buildmode=c-archive -o "$outdir/libvmcrypto.a" .)
     cp ../build/libvmcrypto.{a,h} "$stage/"
     http_dir=../vmhttp
     source "$http_dir/link.sh"
-    libs="\"vmcrypto\", \"vmdb\", $http_libs"
+    libs="\"ownertty\", \"vmcrypto\", \"vmdb\", $http_libs"
 fi
 cat > "$stage/package.blood" <<EOF
 Package {

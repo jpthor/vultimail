@@ -1,0 +1,116 @@
+namespace ownertty
+
+// The supported targets use little-endian termios with 32-bit flags on
+// Linux and 64-bit flags on Darwin. Keep space for both full structures.
+@repr(C)
+struct Attributes { words:[u64;16] }
+@repr(C)
+struct Interest { bits:[u64;16] }
+@repr(C)
+struct Timeout { seconds:u64, micros:u64 }
+extern service Terminal {
+    fn uid() -> u32 = "getuid";
+    fn euid() -> u32 = "geteuid";
+    fn group() -> i32 = "getpgrp";
+    fn foreground(fd:i32) -> i32 = "tcgetpgrp";
+    fn get(fd:i32,mut value:Attributes) -> i32 = "tcgetattr";
+    fn set(fd:i32,when:i32,value:Attributes) -> i32 = "tcsetattr";
+    fn flush(fd:i32,queue:i32) -> i32 = "tcflush";
+    fn now(null:u64) -> i64 = "time";
+    fn wait(count:i32,mut item:Interest,w:u64,e:u64,mut timeout:Timeout) -> i32 = "select";
+}
+
+priv fn hidden(mut t:Attributes) {
+    if std.os.linux() {
+        // c_lflag at 12, c_cc at 17. VTIME=5 and VMIN=6.
+        t.words[1]&=~(0x804bu64<<32)
+        t.words[2]=(t.words[2]&0x0000ffffffffffff)|0x0100000000000000
+    } else {
+        // Darwin c_lflag at 24, c_cc at 32. VMIN=16 and VTIME=17.
+        t.words[3]&=~0x598u64
+        t.words[6]=(t.words[6]&0xffffffffffff0000)|1
+    }
+}
+
+priv fn read_line(fd:i32,prompt:str,mut out:[u8]) -> u64 needs {std.os.Libc} {
+    if (std.os.Libc.write(fd,prompt) ?? -1)!=prompt.len().to_i64() {return 0}
+    let n=0u64
+    while n<out.len() {
+        if (std.os.Libc.read(fd,mut out[n..n+1]) ?? -1)!=1 {return 0}
+        let c=out[n]
+        if c==10 || c==13 {out[n]=10
+            return n+1}
+        if c==127 || c==8 {
+            while n>0 {
+                n-=1
+                if out[n]&0xc0!=0x80 {break}
+            }
+        } else if c<32 {return 0}
+        else {n+=1}
+    }
+    0
+}
+
+@export("vm_auth_secret_line")
+pub fn secret(field:u64,mut out:[u8]) -> u64 needs {Terminal,std.os.Libc} {
+    let prompt=match field {
+        0=>"Proton password: ",
+        1=>"Mailbox password (blank for one-password mode): ",
+        2=>"Authenticator code: ",
+        _=>return 0,
+    }
+    if out.len()==0 {return 0}
+    let fd=std.os.Libc.open("/dev/tty",std.os.O_RDWR|std.os.O_CLOEXEC,0) ?? return 0
+    let handle=std.os.from_raw(fd)
+    defer std.os.close_quiet(move handle)
+    let orig=Attributes {words:[0;16]}
+    if Terminal.foreground(fd)!=Terminal.group() || Terminal.get(fd,mut orig)!=0 {return 0}
+    let t=orig.clone()
+    hidden(mut t)
+    let flush=2i32
+    if Terminal.set(fd,flush,t)!=0 {return 0}
+    let n=read_line(fd,prompt,mut out)
+    let restored=Terminal.set(fd,flush,orig)
+    let _=std.os.Libc.write(fd,"\n") ?? -1
+    if restored==0 {n} else {0}
+}
+
+@export("vm_auth_fixture_input")
+pub fn fixture() -> i32 {0}
+
+// Only the controlling terminal sees the URL and accepts a response.
+@export("vm_auth_human")
+pub fn human(raw:[u8],expires:u64) -> i32 needs {Terminal,std.os.Libc} {
+    if Terminal.euid()==0 || Terminal.euid()!=Terminal.uid() || raw.len()>8192 {return 0}
+    let url=std.text.from_utf8_slice(raw) ?? return 0
+    if !url.starts_with("https://verify.proton.me/") && !url.starts_with("https://verify.proton.me?") &&
+       !url.starts_with("https://verify.proton.me#") {return 0}
+    for c in raw {if c<33 || c>126 || c==92 {return 0}}
+    let now=Terminal.now(0)
+    if now<0 || (expires!=0 && expires<=now.to_u64()) {return -1}
+    let limit=if expires==0 {600u64} else {std.num.min(600,expires-now.to_u64())}
+    let noctty=if std.os.linux() {256i32} else {131072i32}
+    let fd=std.os.Libc.open("/dev/tty",std.os.O_RDWR|std.os.O_CLOEXEC|noctty,0) ?? return 0
+    let handle=std.os.from_raw(fd)
+    defer std.os.close_quiet(move handle)
+    let t=Attributes {words:[0;16]}
+    if Terminal.foreground(fd)!=Terminal.group() || Terminal.get(fd,mut t)!=0 {return 0}
+    let canonical=if std.os.linux() {t.words[1]&(2u64<<32)!=0} else {t.words[3]&0x100!=0}
+    if !canonical || Terminal.flush(fd,if std.os.linux() {0} else {1})!=0 {return 0}
+    std.os.write_all(handle,"Proton requires human verification. Open this link privately. Never share it.\n") ?? return 0
+    std.os.write_all(handle,raw) ?? return 0
+    std.os.write_all(handle,"\nAfter completing verification, type YES and press Enter. Anything else cancels.\n") ?? return 0
+    if fd>=1024 {return 0}
+    let slot=fd.to_u64()/64
+    let bit=1u64<<(fd.to_u64()%64)
+    let item=Interest {bits:[0;16]}
+    item.bits[slot]=bit
+    let timeout=Timeout {seconds:limit,micros:0}
+    let ready=Terminal.wait(fd+1,mut item,0,0,mut timeout)
+    if ready==0 {return -1}
+    if ready!=1 || item.bits[slot]&bit==0 || Terminal.foreground(fd)!=Terminal.group() {return 0}
+    let answer=[0u8;8]
+    if (std.os.Libc.read(fd,mut answer) ?? -1)!=4 || answer[0]!=89 || answer[1]!=69 || answer[2]!=83 || answer[3]!=10 {return 0}
+    let after=Terminal.now(0)
+    if after>=now && (after-now).to_u64()<limit {1} else {-1}
+}

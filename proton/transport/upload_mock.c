@@ -31,3 +31,15 @@ uint64_t vm_auth_mail_upload(const uint8_t *uid,size_t ulen,const uint8_t *token
     }
     return size;
 }
+
+// Fixture builds never open a controlling terminal.
+int32_t vm_auth_fixture_input(void) {return 1;}
+uint64_t vm_auth_secret_line(uint64_t field,uint8_t *out,size_t cap) {
+    (void)field; (void)out; (void)cap;
+    return 0;
+}
+int32_t vm_auth_human(const uint8_t *url,size_t n,uint64_t expires) {
+    const char *mode=getenv("VM_MOCK_HV");
+    return mode && (!strcmp(mode,"confirm") || !strcmp(mode,"users") || !strcmp(mode,"salts")) && n==sizeof("https://verify.proton.me/?fixture")-1 &&
+        !memcmp(url,"https://verify.proton.me/?fixture",n) && !expires;
+}

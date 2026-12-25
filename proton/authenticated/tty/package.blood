@@ -1,0 +1,5 @@
+Package {
+    name: "ownertty"
+    version: "0.1.0"
+    ffi: Ffi { symbols: ["vm_auth_*","getuid","geteuid","tcgetattr","tcsetattr","tcgetpgrp","getpgrp","tcflush","time","select"] }
+}
