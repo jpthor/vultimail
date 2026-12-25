@@ -134,6 +134,11 @@ fn decode_response(raw:[u8],closed:bool,mut out:[u8],mut meta:[u64],mut state:[u
         let decoded=std.bytes.Bytes.zeroed(size)
         defer {clear_bytes(mut decoded)}
         if reply(raw,closed,now,mut decoded.slice_mut(0,size),mut meta) {
+            // Framing also bounds the encoded bytes. A gzip envelope can
+            // exceed out.len() even when its decoded body fits directly.
+            if meta[1]<=out.len() {
+                return std.slice.copy_from(mut out,decoded.view_range(0,meta[1]))==meta[1]
+            }
             let ptr=Tls.duplicate(decoded.view_range(0,meta[1]),c"vmhttp",0)
             if ptr==0 {return false}
             state[4]=ptr

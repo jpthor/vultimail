@@ -16,6 +16,10 @@ int main(int argc,char **argv) {
     uint64_t meta[]={0,UINT64_MAX};
     if(PERFORM(B("uid"),B("fixture"),B("/mail/test"),NULL,0,NULL,0,buf,2,meta,2)!=5 ||
        meta[0]!=429 || meta[1]!=12 || FINISH(buf,5)!=5 || memcmp(buf,"a\0bcd",5)) return 3;
+    // A tiny gzip body is larger on the wire than after decoding.
+    memset(buf,0,5); meta[0]=0;
+    if(PERFORM(B("uid"),B("fixture"),B("/mail/test"),NULL,0,NULL,0,buf,5,meta,2)!=5 ||
+       meta[0]!=429 || memcmp(buf,"a\0bcd",5) || FINISH(buf,5)!=0) return 19;
     for(int i=0;i<4;i++) {
         meta[0]=0;
         if(PERFORM(B("uid"),B("fixture"),B("/mail/reuse"),NULL,0,NULL,0,buf,64,meta,2)!=2 ||
