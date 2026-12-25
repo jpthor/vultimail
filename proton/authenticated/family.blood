@@ -3,7 +3,7 @@ namespace proton
 // The family receiver is a separate process. It has no owner account or
 // access to the invitation signing key, and only creates pending labels.
 priv fn family_call(fields:str) -> str needs {Vault} {
-    vault_call("{\"Op\":\"dav_invite\",\"Data\":\"family\",\"Session\":{$fields}}",16384)
+    InviteIO.family("{$fields}")
 }
 
 priv fn family_claims(data:std.json.DocNode) -> str {

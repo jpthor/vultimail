@@ -3,7 +3,7 @@ namespace proton
 @repr(C)
 struct Overflow { address:u64 }
 
-bundle Vault = { CryptoBridge, SessionIO, SnapshotIO }
+bundle Vault = { InviteIO, CryptoBridge, SessionIO, SnapshotIO }
 
 extern service CryptoBridge {
     fn call(input: [u8], mut output: [u8], limit:u64, mut extra:Overflow) -> u64 = "vm_auth_result";

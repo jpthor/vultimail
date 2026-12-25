@@ -1,0 +1,127 @@
+namespace proton
+
+service InviteIO {
+    fn owner(action:str,scope:str) -> str;
+    fn family(fields:str) -> str;
+}
+
+layer InviteIO.Local: InviteIO needs {InviteDB,std.sys.Env,std.os.Libc,std.sys.Random,std.sys.Clock,ProtonCurl} {
+    fn owner(action:str,scope:str) -> str {
+        let root=std.sys.Env.var("VULTIMAIL_AUTH_DIR") ?? return ""
+        let dir=owner_directory(root) ?? return ""
+        defer dir.close_quiet()
+        let req=obj(scope)
+        if req.is_empty() || provider_string(req.root(),"Owner")=="" || provider_string(req.root(),"Sender")=="" {return ""}
+        let _=try {dir.fstatat("dav-invitations.json",std.os.AT_SYMLINK_NOFOLLOW)?}
+            catch {e=>return if e.code==std.os.ENOENT {r#"{"enabled":false}"#} else {""}}
+        let config=read_owner_file(dir,"dav-invitations.json",1048576)
+        let cfg=obj(config.to_str() ?? return "")
+        if cfg.is_empty() {return ""}
+        let origin=provider_string(cfg.root(),"origin")
+        if !member_origin(origin) || provider_string(cfg.root(),"sender")!=provider_string(req.root(),"Sender") {return ""}
+        if action!="settings" && provider_string(req.root(),"Origin")!=origin {return ""}
+        if InviteDB.enter()!=0 {return ""}
+        defer InviteDB.leave()
+        let response=invitation_transaction("$root/dav-invitations.sqlite",action,origin,req.root())
+        if action!="deliver" || response=="" {return response}
+        let label=post_member(root,origin,response)
+        if !member_label(label) {return ""}
+        "{\"verified\":true,\"account\":${quoted(label)}}"
+    }
+    fn family(fields:str) -> str {
+        if std.sys.Env.var("VULTIMAIL_AUTH_DIR").is_some() {return ""}
+        let root=std.sys.Env.var("VULTIDAV_FAMILY_DIR") ?? return ""
+        let req=obj(fields)
+        if req.is_empty() {return ""}
+        family_storage(root,req.root())
+    }
+}
+
+fn member_label(label:str) -> bool {
+    if label=="" || label.len()>48 || label.byte(0)<'a' || label.byte(0)>'z' {return false}
+    for b in std.bytes.of_str(label) {
+        if !(b>='a' && b<='z') && !std.text.is_ascii_digit(b) && b!='_' && b!='-' {return false}
+    }
+    true
+}
+
+fn member_origin(origin:str) -> bool {
+    if !origin.starts_with("https://") || origin.len()>270 {return false}
+    let fields=origin[8..origin.len()].clone().split(":")
+    if fields.len()>2 || fields[0]=="" {return false}
+    for b in std.bytes.of_str(fields[0]) {
+        if !std.text.is_ascii_alnum(b) && b!='.' && b!='-' {return false}
+    }
+    if fields.len()==1 {return true}
+    if fields[1].len()>5 {return false}
+    for b in std.bytes.of_str(fields[1]) {if !std.text.is_ascii_digit(b) {return false}}
+    let port=std.num.parse_u64(fields[1]) ?? return false
+    port>0 && port<=65535
+}
+
+priv fn invite_info(origin:str,seed:std.bytes.Bytes,now:u64) -> str {
+    if seed.len()!=32 {return ""}
+    let public=std.enc.hex_32(std.crypto.ed25519_public_slice(seed.view_of()))
+    "{\"enabled\":true,\"origin\":${quoted(origin)},\"now\":$now,\"public_key\":\"$public\"}"
+}
+
+priv fn invitation_transaction(path:str,action:str,origin:str,req:std.json.DocNode) -> str
+    needs {InviteDB,std.os.Libc,std.sys.Random,std.sys.Clock} {
+    let seed=std.bytes.Bytes.zeroed(32)
+    defer seed.zeroize()
+    let now=(std.time.wall_ns()/1000000000).to_u64()
+    if action=="settings" && private_ledger(path) && InviteDB.seed(std.bytes.of_str(path),mut seed.slice_mut(0,32)) {
+        return invite_info(origin,seed,now)
+    }
+    let db=ledger_open(path) ?? return ""
+    defer {let _=InviteDB.close(db)}
+    if !ledger_issuer(db,mut seed) {return ""}
+    if action=="settings" {
+        if !ledger_exec(db,"COMMIT",[]) {return ""}
+        return invite_info(origin,seed,now)
+    }
+    let owner=provider_string(req,"Owner")
+    let sender=provider_string(req,"Sender")
+    let address=provider_string(req,"Address")
+    let sent=provider_string(req,"Sent")
+    if address=="" {return ""}
+    let clause=" WHERE owner=? AND sender=? AND origin=? AND address=?"
+    let scope:Vec<str>=[owner.clone(),sender.clone(),origin.clone(),address.clone()]
+    let row=ledger_query(db,"SELECT issued,sent_id,proof,address FROM invites$clause",scope) ?? return ""
+    let issued=0u64
+    let result="\"enabled\":true,\"origin\":${quoted(origin)},\"now\":$now"
+    if !row.is_empty() {
+        if row.len()!=4 {return ""}
+        issued=std.num.parse_u64(row[0]) ?? return ""
+        if issued==0 || issued>now {return ""}
+        result="$result,\"sent_id\":${quoted(row[1])},\"address\":${quoted(row[3])}"
+    }
+    if action=="reserve" {
+        if now-issued>=86400 {
+            if !ledger_exec(db,"DELETE FROM invites WHERE issued<=?",["${now-86400}"]) {return ""}
+            scope.push("$now")
+            if !ledger_exec(db,"INSERT INTO invites(owner,sender,origin,address,issued) VALUES(?,?,?,?,?)",scope) {return ""}
+            result="$result,\"reserved\":true"
+            issued=now
+        }
+    } else if action=="sent" || action=="deliver" {
+        if issued==0 || issued!=unsigned_arg(req,"Issued",0) || sent=="" {return ""}
+        if action=="sent" {
+            if row[1]!="" || !ledger_exec(db,"UPDATE invites SET sent_id=?$clause",[sent,owner,sender,origin.clone(),address]) {return ""}
+            result="$result,\"saved\":true"
+        } else {
+            if now-issued>=86400 || sent!=row[1] || seed.len()!=32 {return ""}
+            let payload="[\"vultidav-join-v1\",${quoted(origin)},${quoted(sender)},${quoted(row[3])},$issued]"
+            let data=std.bytes.of_str(payload)
+            let signature=std.crypto.ed25519_sign_slice(seed.view_of(),data)
+            let proof="${std.enc.hex_str(data)}.${std.enc.hex_str(signature)}"
+            if row[2]!="" && row[2]!=proof {return ""}
+            if row[2]=="" && !ledger_exec(db,"UPDATE invites SET proof=?$clause",[proof.clone(),owner,sender,origin.clone(),address]) {return ""}
+            if !ledger_exec(db,"COMMIT",[]) {return ""}
+            return proof
+        }
+    } else if action!="lookup" {return ""}
+    if !ledger_exec(db,"COMMIT",[]) {return ""}
+    if issued!=0 {result="$result,\"issued\":$issued"}
+    "{$result}"
+}

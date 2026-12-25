@@ -54,7 +54,7 @@ fn session_lock(dir:std.os.DirFd) -> Option<std.os.Fd> needs {std.os.Libc} {
     .Some(move fd)
 }
 
-priv fn read_owner_file(dir:std.os.DirFd,name:str,limit:u64) -> std.bytes.Bytes needs {std.os.Libc} {
+fn read_owner_file(dir:std.os.DirFd,name:str,limit:u64) -> std.bytes.Bytes needs {std.os.Libc} {
     let flags=std.os.O_RDONLY|std.os.o_nofollow()|std.os.O_CLOEXEC|std.os.O_NONBLOCK
     let fd=dir.open_at_bytes(std.bytes.of_str(name),flags,0) ?? return std.bytes.Bytes.new()
     defer std.os.close_quiet(move fd)

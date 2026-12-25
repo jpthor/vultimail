@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"vultimail.local/proton/crypto/internal/interop"
 )
 
 // Exercise both directions through independent engines. Only the test process
@@ -33,9 +34,9 @@ func TestDAVSQLiteCompatibility(t *testing.T) {
 			if err := os.Chmod(path, 0600); err != nil {
 				t.Fatal(err)
 			}
-			open := func() *inviteStore {
+			open := func() *interop.Store {
 				t.Helper()
-				d := openInviteStore(path)
+				d := interop.Open(path)
 				if d == nil {
 					t.Fatal("open existing file")
 				}
@@ -43,26 +44,26 @@ func TestDAVSQLiteCompatibility(t *testing.T) {
 			}
 			func() {
 				d := open()
-				defer d.close()
-				if !d.exec("BEGIN IMMEDIATE") {
+				defer d.Close()
+				if !d.Exec("BEGIN IMMEDIATE") {
 					t.Fatal("begin")
 				}
-				key := d.key()
+				key := d.Key()
 				if key == nil || !bytes.Equal(key.Seed()[:3], []byte{0, 255, 1}) {
 					t.Fatal("issuer changed")
 				}
-				row, ok := d.run("SELECT issued,sent_id,proof,address FROM invites WHERE owner=? AND sender=? AND origin=? AND address=?", "o", "s", "https://example.org", "test@example.org")
+				row, ok := d.Run("SELECT issued,sent_id,proof,address FROM invites WHERE owner=? AND sender=? AND origin=? AND address=?", "o", "s", "https://example.org", "test@example.org")
 				if !ok || strings.Join(row, "|") != "123|||Test@example.org" {
 					t.Fatal("lookup")
 				}
-				if !d.exec("UPDATE invites SET sent_id=? WHERE address=?", "message'1", "TEST@example.org") || !d.exec("COMMIT") {
+				if !d.Exec("UPDATE invites SET sent_id=? WHERE address=?", "message'1", "TEST@example.org") || !d.Exec("COMMIT") {
 					t.Fatal("commit")
 				}
 			}()
 			func() {
 				d := open()
-				defer d.close()
-				if !d.exec("BEGIN IMMEDIATE") || !d.exec("DELETE FROM invites") {
+				defer d.Close()
+				if !d.Exec("BEGIN IMMEDIATE") || !d.Exec("DELETE FROM invites") {
 					t.Fatal("rollback fixture")
 				}
 			}()
@@ -77,11 +78,11 @@ func TestDAVSQLiteCompatibility(t *testing.T) {
 			}
 			func() {
 				d := open()
-				defer d.close()
-				if !d.exec("BEGIN IMMEDIATE") || !d.exec("INSERT INTO members VALUES(?,?,?)", "second", "next@example.org", "https://example.org") || !d.exec("COMMIT") {
+				defer d.Close()
+				if !d.Exec("BEGIN IMMEDIATE") || !d.Exec("INSERT INTO members VALUES(?,?,?)", "second", "next@example.org", "https://example.org") || !d.Exec("COMMIT") {
 					t.Fatal("members commit")
 				}
-				if d.exec("INSERT INTO members VALUES(?,?,?)", "other", "USER@example.org", "https://example.org") {
+				if d.Exec("INSERT INTO members VALUES(?,?,?)", "other", "USER@example.org", "https://example.org") {
 					t.Fatal("NOCASE collision")
 				}
 			}()
@@ -110,12 +111,12 @@ func TestDAVLegacyNames(t *testing.T) {
 		t.Fatal(err)
 	}
 	func() {
-		d := openInviteStore(path)
+		d := interop.Open(path)
 		if d == nil {
 			t.Fatal("open names")
 		}
-		defer d.close()
-		row, ok := d.run("SELECT href FROM names WHERE collection=? AND uid=?", "vulti/contacts", uid)
+		defer d.Close()
+		row, ok := d.Run("SELECT href FROM names WHERE collection=? AND uid=?", "vulti/contacts", uid)
 		if !ok || len(row) != 1 || row[0] != "phone.vcf" {
 			t.Fatal("legacy href")
 		}
@@ -152,9 +153,9 @@ func TestDAVConcurrentWriter(t *testing.T) {
 			if !reader.Scan() || reader.Text() != mode || !reader.Scan() || reader.Text() != "ready" {
 				t.Fatal("lock fixture")
 			}
-			if d := openInviteStore(path); d != nil {
-				defer d.close()
-				if d.exec("BEGIN IMMEDIATE") {
+			if d := interop.Open(path); d != nil {
+				defer d.Close()
+				if d.Exec("BEGIN IMMEDIATE") {
 					t.Fatal("concurrent writer admitted")
 				}
 			}
@@ -167,12 +168,12 @@ func TestIssuerSnapshot(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			dir := t.TempDir()
 			path := filepath.Join(dir, "issuer.sqlite")
-			first := currentIssuer(path)
+			first := interop.CurrentIssuer(path)
 			if first == nil {
 				t.Fatal("bootstrap")
 			}
-			defer keyClearInvite(first)
-			if got := readIssuer(path); !bytes.Equal(got, first) {
+			defer interop.Clear(first)
+			if got := interop.ReadIssuer(path); !bytes.Equal(got, first) {
 				t.Fatal("snapshot mismatch")
 			}
 			// Simulate a rotation through an independent SQLite connection.
@@ -183,15 +184,15 @@ func TestIssuerSnapshot(t *testing.T) {
 				}
 			}
 			run("PRAGMA journal_mode=" + mode + ";UPDATE issuer SET secret=zeroblob(32)")
-			rotated := currentIssuer(path)
+			rotated := interop.CurrentIssuer(path)
 			if rotated == nil || !bytes.Equal(rotated.Seed(), make([]byte, 32)) {
 				t.Fatal("stale key")
 			}
-			defer keyClearInvite(rotated)
+			defer interop.Clear(rotated)
 			if err := os.Chmod(path, 0644); err != nil {
 				t.Fatal(err)
 			}
-			if currentIssuer(path) != nil {
+			if interop.CurrentIssuer(path) != nil {
 				t.Fatal("unsafe permissions")
 			}
 			if err := os.Chmod(path, 0600); err != nil {
@@ -200,11 +201,11 @@ func TestIssuerSnapshot(t *testing.T) {
 			if err := os.Symlink(path, path+".link"); err != nil {
 				t.Fatal(err)
 			}
-			if currentIssuer(path+".link") != nil {
+			if interop.CurrentIssuer(path+".link") != nil {
 				t.Fatal("symlink accepted")
 			}
 			run("UPDATE issuer SET secret=zeroblob(31)")
-			if currentIssuer(path) != nil {
+			if interop.CurrentIssuer(path) != nil {
 				t.Fatal("malformed seed accepted")
 			}
 		})

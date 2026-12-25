@@ -1,7 +1,7 @@
 namespace proton
 
 priv fn invite_state(action:str,scope:str) -> str needs {Vault} {
-    vault_call("{\"Op\":\"dav_invite\",\"Session\":{\"Action\":\"$action\",$scope}}",8192)
+    InviteIO.owner(action,"{$scope}")
 }
 
 // A single RFC-style reference is required. A References chain or matching

@@ -1,0 +1,105 @@
+namespace proton
+
+// These are the stable bindings of the separately linked Blood vmdb package.
+// No dynamic statements, no calls into the owner during an active statement.
+extern service InviteDB {
+    fn enter() -> i32 = "vmdb_thread_enter";
+    fn leave() = "vmdb_thread_leave";
+    fn open(path:[u8],flags:u32,@ptr mut db:[u64]) -> i32 = "bsqlite_open";
+    fn close(db:u64) -> i32 = "bsqlite_close";
+    fn prepare(db:u64,sql:[u8],@ptr mut stmt:[u64]) -> i32 = "bsqlite_prepare";
+    fn finish(stmt:u64) -> i32 = "bsqlite_finalize";
+    fn params(stmt:u64,@ptr mut count:[u32]) -> i32 = "bsqlite_bind_parameter_count";
+    fn bind(stmt:u64,index:u32,value:[u8]) -> i32 = "bsqlite_bind_text";
+    fn bind_blob(stmt:u64,index:u32,value:[u8]) -> i32 = "bsqlite_bind_blob";
+    fn step(stmt:u64) -> i32 = "bsqlite_step";
+    fn columns(stmt:u64,@ptr mut count:[u32]) -> i32 = "bsqlite_column_count";
+    fn kind(stmt:u64,index:u32,@ptr mut kind:[u32]) -> i32 = "bsqlite_column_type";
+    fn integer(stmt:u64,index:u32,@ptr mut value:[i64]) -> i32 = "bsqlite_column_int64";
+    fn text(stmt:u64,index:u32,mut data:[u8],@ptr mut n:[u64]) -> i32 = "bsqlite_column_text";
+    fn blob(stmt:u64,index:u32,mut data:[u8],@ptr mut n:[u64]) -> i32 = "bsqlite_column_blob";
+    fn seed(path:[u8],mut out:[u8]) -> bool = "bsqlite_read_seed";
+}
+
+fn private_ledger(path:str) -> bool needs {std.os.Libc} {
+    let flags=std.os.O_CREAT|std.os.O_RDWR|std.os.o_nofollow()|std.os.O_NONBLOCK|std.os.O_CLOEXEC
+    let fd=std.os.open(path,flags,0o600) ?? return false
+    defer std.os.close_quiet(move fd)
+    let st=fd.fstat() ?? return false
+    std.sys.stat_uid(st)==(std.os.current_euid() ?? return false) &&
+        std.sys.stat_mode(st)==0o100600 && std.sys.stat_nlink(st)==1
+}
+
+fn ledger_open(path:str) -> Option<u64> needs {InviteDB,std.os.Libc} {
+    if !private_ledger(path) {return .None}
+    let db=[0u64]
+    if InviteDB.open(std.bytes.of_str(path),6,mut db)!=1 {return .None}
+    if !ledger_exec(db[0],"BEGIN IMMEDIATE",[]) {
+        let _=InviteDB.close(db[0])
+        return .None
+    }
+    .Some(db[0])
+}
+
+priv fn ledger_row(stmt:u64,args:Vec<str>) -> Option<Vec<str>> needs {InviteDB} {
+    let count=[0u32]
+    if InviteDB.params(stmt,mut count)!=1 || count[0].to_u64()!=args.len() {return .None}
+    for i in 0..args.len() {
+        if args[i].contains("\x00") || InviteDB.bind(stmt,(i+1).to_u32(),std.bytes.of_str(args[i]))!=1 {return .None}
+    }
+    let step=InviteDB.step(stmt)
+    if step==101 {return .Some([])}
+    if step!=100 || InviteDB.columns(stmt,mut count)!=1 || count[0]==0 || count[0]>4 {return .None}
+    let values:Vec<str>=[]
+    for i in 0..count[0].to_u64() {
+        let index=i.to_u32()
+        let kind=[0u32]
+        if InviteDB.kind(stmt,index,mut kind)!=1 {return .None}
+        if kind[0]==5 {values.push("")}
+        else if kind[0]==1 {
+            let value=[0i64]
+            if InviteDB.integer(stmt,index,mut value)!=1 {return .None}
+            values.push("${value[0]}")
+        } else if kind[0]==3 {
+            let buf=std.bytes.Bytes.zeroed(8192)
+            let n=[0u64]
+            if InviteDB.text(stmt,index,mut buf.slice_mut(0,8192),mut n)!=1 || n[0]>8192 {return .None}
+            values.push(buf.to_str_range(0,n[0]) ?? return .None)
+        } else {return .None}
+    }
+    if InviteDB.step(stmt)!=101 {return .None}
+    .Some(move values)
+}
+
+fn ledger_query(db:u64,sql:str,args:Vec<str>) -> Option<Vec<str>> needs {InviteDB} {
+    let stmt=[0u64]
+    if InviteDB.prepare(db,std.bytes.of_str(sql),mut stmt)!=1 {return .None}
+    let result=ledger_row(stmt[0],args)
+    if InviteDB.finish(stmt[0])!=1 {return .None}
+    result
+}
+
+fn ledger_exec(db:u64,sql:str,args:Vec<str>) -> bool needs {InviteDB} {
+    (ledger_query(db,sql,args) ?? return false).is_empty()
+}
+
+// Keep a BLOB as bytes, including zero and non-UTF-8 bytes. Only a missing row
+// permits initialization. Corrupt issuers must never be silently rotated.
+fn ledger_issuer(db:u64,mut seed:std.bytes.Bytes) -> bool needs {InviteDB,std.sys.Random} {
+    if !ledger_exec(db,"CREATE TABLE IF NOT EXISTS issuer (id INTEGER PRIMARY KEY, secret BLOB NOT NULL)",[]) ||
+       !ledger_exec(db,"CREATE TABLE IF NOT EXISTS invites (owner TEXT, sender TEXT, origin TEXT, address TEXT COLLATE NOCASE, issued INTEGER, sent_id TEXT, proof TEXT, PRIMARY KEY(owner, sender, origin, address))",[]) {return false}
+    let stmt=[0u64]
+    if InviteDB.prepare(db,std.bytes.of_str("SELECT secret FROM issuer WHERE id=1"),mut stmt)!=1 {return false}
+    let step=InviteDB.step(stmt[0])
+    let n=[0u64]
+    let found=step==100 && InviteDB.blob(stmt[0],0,mut seed.slice_mut(0,32),mut n)==1 && n[0]==32 && InviteDB.step(stmt[0])==101
+    if InviteDB.finish(stmt[0])!=1 {return false}
+    if step!=101 {return found}
+    let bytes=std.sys.Random.bytes(32) ?? return false
+    defer bytes.zeroize()
+    if std.slice.copy_from(mut seed.slice_mut(0,32),bytes.view_of())!=32 {return false}
+    let insert=[0u64]
+    if InviteDB.prepare(db,std.bytes.of_str("INSERT INTO issuer VALUES(1,?)"),mut insert)!=1 {return false}
+    let ok=InviteDB.bind_blob(insert[0],1,seed.view_of())==1 && InviteDB.step(insert[0])==101
+    InviteDB.finish(insert[0])==1 && ok
+}

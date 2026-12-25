@@ -1,0 +1,111 @@
+namespace proton
+
+struct Members {
+    names:Map<str,str>=Map.new<str,str>(),
+    labels:Map<str,str>=Map.new<str,str>(),
+}
+
+priv fn family_address(raw:str) -> bool {
+    if raw.len()>254 {return false}
+    let parts=raw.split("@")
+    if parts.len()!=2 || parts[0]=="" || parts[1]=="" {return false}
+    for i in 0..2 {
+        for c in std.bytes.of_str(parts[i]) {
+            if !std.text.is_ascii_alnum(c) && c!='.' && c!='-' && !(i==0 && (c=='_' || c=='+')) {return false}
+        }
+    }
+    true
+}
+
+priv fn member_record(mut set:Members,label:str,address:str) -> bool {
+    if !member_label(label) || !family_address(address) {return false}
+    let folded=std.text.ascii_lower_str(address)
+    if (set.names.get(folded) ?? label)!=label {return false}
+    if (set.labels.get(label) ?? folded)!=folded {return false}
+    set.names.insert(folded.clone(),label.clone())
+    set.labels.insert(label.clone(),folded.clone())
+    set.labels.len()<=16
+}
+
+priv fn verify_member(proof:str,key:[u8;32],sender:str,origin:str,hash:str) -> str needs {std.sys.Clock} {
+    if proof.len()>4096 {return ""}
+    let parts=proof.split(".")
+    if parts.len()!=2 || parts[1].len()!=128 {return ""}
+    let data=std.enc.hex_decode_vec(parts[0]) ?? return ""
+    let sig=std.enc.hex_decode_vec(parts[1]) ?? return ""
+    if !(std.crypto.ed25519_verify(key,data,sig) is .Valid) {return ""}
+    let claims=std.json.Doc.parse_bytes(data.view_of()) ?? return ""
+    if !claims.root().is_array() {return ""}
+    let now=std.time.wall_ns()/1000000000
+    "{\"claims\":${claims.root().encode()},\"sender\":${quoted(sender)},\"origin\":${quoted(origin)},\"now\":$now,\"policy\":\"$hash\"}"
+}
+
+fn family_storage(root:str,req:std.json.DocNode) -> str needs {std.sys.Clock,InviteDB,std.os.Libc} {
+    let dir=owner_directory(root) ?? return ""
+    defer dir.close_quiet()
+    let raw=read_owner_file(dir,"family.json",1048576).to_str() ?? return ""
+    let policy=obj(raw)
+    if policy.is_empty() {return ""}
+    let cfg=policy.root()
+    let origin=provider_string(cfg,"origin")
+    let auth=provider_string(cfg,"auth")
+    let sender=provider_string(cfg,"sender")
+    if !member_origin(origin) || (auth!="" && !member_origin(auth)) || !family_address(sender) {return ""}
+    let key=[0u8;32]
+    if (std.enc.hex_decode(provider_string(cfg,"public_key"),mut key) ?? 0)!=32 {return ""}
+    let members=Members {}
+    if cfg.get("accounts") is .Some(accounts) {
+        if !accounts.is_object() || accounts.len()>16 {return ""}
+        let it=accounts.fields()
+        while it.next(accounts) is .Some(pair) {
+            if !member_record(mut members,pair.key_str(),pair.value.as_str() ?? "") {return ""}
+        }
+    }
+    let action=provider_string(req,"Action")
+    let proof=provider_string(req,"Proof")
+    if action=="verify" {
+        return verify_member(proof,key,sender,if auth=="" {origin} else {auth},fixture_digest(raw))
+    }
+    if action!="config" && action!="register" {return ""}
+    if InviteDB.enter()!=0 {return ""}
+    defer InviteDB.leave()
+    let db=ledger_open("$root/.members.sqlite") ?? return ""
+    defer {let _=InviteDB.close(db)}
+    if !ledger_exec(db,"CREATE TABLE IF NOT EXISTS members (label TEXT PRIMARY KEY, address TEXT UNIQUE COLLATE NOCASE, origin TEXT)",[]) {return ""}
+    for i in 0..17 {
+        let row=ledger_query(db,"SELECT label,address,origin FROM members ORDER BY label LIMIT 1 OFFSET ?",["$i"]) ?? return ""
+        if row.is_empty() {break}
+        if row.len()!=3 || row[2]!=origin || !member_record(mut members,row[0],row[1]) {return ""}
+    }
+    if action=="config" {
+        if raw.len()>16384 || !ledger_exec(db,"COMMIT",[]) {return ""}
+        return raw
+    }
+    let address=provider_string(req,"Address")
+    if !std.crypto.ct_eq(proof,fixture_digest(raw)) || !family_address(address) {return ""}
+    let prior=members.names.get(std.text.ascii_lower_str(address)) ?? ""
+    if prior!="" {return prior.clone()}
+    let label=provider_string(req,"Label")
+    if !member_record(mut members,label,address) {return ""}
+    let absent=try {
+        let _=dir.fstatat(label,std.os.AT_SYMLINK_NOFOLLOW)?
+        false
+    } catch {err=>err.code==std.os.ENOENT}
+    if !absent || !ledger_exec(db,"INSERT INTO members VALUES(?,?,?)",[label.clone(),address,origin]) ||
+        !ledger_exec(db,"COMMIT",[]) {return ""}
+    label
+}
+
+test "family pending labels are a bounded, case-insensitive one to one assignment" {
+    let members=Members {}
+    for i in 0..16 {assert member_record(mut members,"family-$i","Person+$i@example.test")}
+    assert member_record(mut members,"family-0","person+0@EXAMPLE.TEST")
+    assert !member_record(mut members,"family-1","Person+0@example.test")
+    assert !member_record(mut members,"family-0","other@example.test")
+    assert !member_record(mut members,"family-16","Person+16@example.test")
+    assert !member_label("../family")
+    assert member_origin("https://host.example:8443")
+    for bad in ["http://host","https://host:0","https://host:65536","https://name@host","https://host/path"] {
+        assert !member_origin(bad)
+    }
+}

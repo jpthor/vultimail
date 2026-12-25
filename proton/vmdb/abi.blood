@@ -67,3 +67,6 @@ pub const ABI_OK: i32 = 1
 pub const ABI_ROW: i32 = 100
 @export("BSQLITE_DONE")
 pub const ABI_DONE: i32 = 101
+
+@export("bsqlite_bind_blob")
+pub fn c_bs_bind_blob(stmt: u64, index: u32, value: [u8]) -> i32 { bsqlite.c_bs_bind_blob(stmt, index, value) }
