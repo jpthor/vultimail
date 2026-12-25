@@ -1,9 +1,8 @@
-// Included only by a go test overlay. The production dialer has no port override.
-#define VM_TLS_TEST
-#include "../vmhttp/exchange.c"
+#include <stdlib.h>
+#include <fcntl.h>
+#include <sys/socket.h>
 #include <arpa/inet.h>
-int fixture_connect(const char *host) {
-    (void)host;
+int fixture_connect(void) {
     struct sockaddr_in a={0};
     a.sin_family=AF_INET;
     a.sin_addr.s_addr=htonl(INADDR_LOOPBACK);

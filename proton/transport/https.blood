@@ -2,10 +2,50 @@ namespace proton
 
 // Private service. Only the owner can supply both the capability and a session.
 // Keep authority, HTTP verbs and token header names out of the request surface.
-extern service ProtonCurl {
-    fn upload_mail(uid: [u8], access: [u8], data: [u8], mut output: [u8]) -> u64 = "vm_auth_mail_upload";
-    fn finish(mut data: [u8]) -> u64 = "vm_proton_finish";
-    fn perform(uid: [u8], access: [u8], route: [u8], body: [u8], verification: [u8], mut data: [u8], mut meta: [u64]) -> u64 = "vm_proton_https";
+extern service ProtonIO {
+    fn upload_mail(uid:[u8],access:[u8],data:[u8],mut output:[u8])->u64 = "vm_auth_mail_upload";
+    fn finish(mut data:[u8],mut state:[u64])->u64 = "vm_proton_finish";
+    fn drop_session(mut state:[u64]) = "vm_proton_drop";
+    fn perform(uid:[u8],access:[u8],route:[u8],body:[u8],verification:[u8],mut data:[u8],mut meta:[u64],mut state:[u64])->u64 = "vm_proton_https";
+}
+
+service ProtonCurl {
+    fn upload_mail(uid:[u8],access:[u8],data:[u8],mut output:[u8])->u64;
+    fn perform(uid:[u8],access:[u8],route:[u8],body:[u8],verification:[u8],mut data:std.bytes.Bytes,mut meta:[u64])->u64;
+}
+
+@derive(Copy)
+struct HttpState { words:[u64;6]=[0u64;6] }
+
+fn close_session(slot:std.sync.Shared<std.sync.Mutex<HttpState>>) needs {ProtonIO} {
+    slot.with_mutex({ s => ProtonIO.drop_session(mut s.words) })
+}
+
+// Each owner has its own bounded idle TLS socket. An overflow handoff and
+// its consuming read keep exclusive ownership, without a retry.
+layer HttpSession: ProtonCurl needs {ProtonIO} {
+    let slot:std.sync.Shared<std.sync.Mutex<HttpState>>=std.sync.Shared.new(std.sync.Mutex.new(HttpState {}))
+    defer close_session(slot)
+    fn upload_mail(uid:[u8],access:[u8],data:[u8],mut output:[u8])->u64 {
+        ProtonIO.upload_mail(uid,access,data,mut output)
+    }
+    fn perform(uid:[u8],access:[u8],route:[u8],body:[u8],verification:[u8],mut data:std.bytes.Bytes,mut meta:[u64])->u64 {
+        let local=slot.with_mutex({ s =>
+            let current=s.words
+            s.words=[0u64;6]
+            current
+        })
+        let n=ProtonIO.perform(uid,access,route,body,verification,mut data.slice_mut(0,data.len()),mut meta,mut local)
+        if n>data.len() && n<=8388608 {
+            data.resize(n,0)
+            if ProtonIO.finish(mut data.slice_mut(0,n),mut local)!=n {n=8388609}
+        }
+        slot.with_mutex({ s =>
+            ProtonIO.drop_session(mut s.words)
+            s.words=local
+        })
+        n
+    }
 }
 
 struct HttpReply {
@@ -179,12 +219,8 @@ fn exchange_with_verification(uid:str,access:str,route:str,body:str,verb:u64,ver
     }
     let data = std.bytes.Bytes.zeroed(16384)
     let meta: [u64; 2] = [verb, std.u64.MAX]
-    let n = ProtonCurl.perform(uid, access, route, body, verification, mut data.slice_mut(0, data.len()), mut meta)
+    let n = ProtonCurl.perform(uid, access, route, body, verification, mut data, mut meta)
     if n > 8388608 { return HttpReply {} }
-    if n > data.len() {
-        data.resize(n, 0)
-        if ProtonCurl.finish(mut data.slice_mut(0, n)) != n { return HttpReply {} }
-    }
     if meta[0] < 100 || meta[0] > 599 || (meta[0] >= 300 && meta[0] < 400) {
         return HttpReply {timed_out:meta[1]==std.u64.MAX-2}
     }

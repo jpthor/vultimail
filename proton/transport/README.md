@@ -1,7 +1,7 @@
 # Authenticated transport
 
 The owner uses Blood HTTP framing and bounded gzip and deflate decoding.
-OpenSSL handles verified TLS. The Go archive
+Blood manages DNS deadlines, sockets and retries around the OpenSSL TLS API. The Go archive
 integrates Proton's SRP and OpenPGP libraries, and connects protected
 session storage to the owner's GPG environment in the real build. No
 Python interpreter is needed to build or run either owner variant.
@@ -21,7 +21,7 @@ proton/transport/build.sh
   binary uses `mock.c` and the `vmfixture` Go tag. Mock data is synthetic
   and its storage is unencrypted. Never use it with real accounts.
 * The second command builds `proton/build/vultimail-auth`. It uses
-  `https.c` and a separate archive. The production binary cannot switch
+  the Blood HTTPS implementation in `proton/vmhttp`. The production binary cannot switch
   to the mock transport or the in-process enrollment peer at runtime.
   Building it does not connect or log in.
 * `--check` exercises response bounds, Go bridge fixtures and Blood tests

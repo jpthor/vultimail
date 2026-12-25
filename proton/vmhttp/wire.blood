@@ -2,7 +2,6 @@ namespace vmhttp
 
 // Pure HTTP framing only. TLS, certificate verification and deadlines stay
 // outside the Blood HTTP client. Never invoke http.Client.Host.
-@export("vmhttp_head")
 pub fn head(verb:[u8], host:[u8], target:[u8], lines:[u8], size:u64, persistent:bool, mut out:[u8]) -> u64 {
     let method:http.Method=match std.text.from_utf8_slice(verb) ?? return 0 {
         "GET"=>.Get, "PUT"=>.Put, "POST"=>.Post, "DELETE"=>.Delete, "PATCH"=>.Patch,
@@ -20,7 +19,6 @@ pub fn head(verb:[u8], host:[u8], target:[u8], lines:[u8], size:u64, persistent:
 
 // 0 waits for more bytes or EOF, 1 finishes and closes, 2 permits reuse,
 // 3 rejects surplus bytes. Never reuse close-delimited or interim replies.
-@export("vmhttp_frame")
 pub fn frame(raw:[u8],limit:u64) -> u64 {
     if limit>8388608 || raw.len()>9437184 {return 3}
     let at=0u64
@@ -73,7 +71,6 @@ fn decode(coding:str,data:[u8],limit:u64) -> Option<Vec<u8>> {
 
 // meta = status, decoded length, Retry-After in seconds. Never treat a
 // truncated TLS stream as a successful close-delimited response.
-@export("vmhttp_reply")
 pub fn reply(raw:[u8],closed:bool,now:i64,mut out:[u8],mut meta:[u64]) -> bool {
     if meta.len()!=3 || out.len()>8388608 || raw.len()>9437184 {return false}
     let at=0u64

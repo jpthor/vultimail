@@ -16,7 +16,7 @@ priv fn alias_route(route:[u8]) -> bool {
 }
 
 @export("vm_alias_fetch")
-pub fn alias_fetch(key:[u8],verb:[u8],route:[u8],body:[u8],mut out:[u8]) -> u64 needs { Tls } {
+pub fn alias_fetch(key:[u8],verb:[u8],route:[u8],body:[u8],mut out:[u8]) -> u64 needs { Tls,Resolver,std.os.Libc } {
     if !credential(key,4096) || !credential(verb,7) || !alias_route(route) ||
        body.len()>65536 || out.len()!=1048576 {return 0}
     let secret=std.text.from_utf8_slice(key) ?? return 0
@@ -41,7 +41,7 @@ priv fn mail_boundary(body:[u8]) -> Option<str> {
 }
 
 @export("vm_auth_mail_upload")
-pub fn mail_upload(uid:[u8],token:[u8],body:[u8],mut out:[u8]) -> u64 needs { Tls } {
+pub fn mail_upload(uid:[u8],token:[u8],body:[u8],mut out:[u8]) -> u64 needs { Tls,Resolver,std.os.Libc } {
     if !credential(uid,512) || !credential(token,8192) || out.len()!=65536 {return 0}
     let boundary=mail_boundary(body) ?? return 0
     let user=std.text.from_utf8_slice(uid) ?? return 0

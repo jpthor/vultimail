@@ -1,0 +1,76 @@
+namespace vmhttp
+
+priv fn printable(data:[u8],limit:u64)->bool {
+    if data.len()>limit {return false}
+    for c in data {if c<=32 || c>=127 {return false}}
+    true
+}
+
+priv fn method(route:str,mode:u64,payload:bool,uid:bool,token:bool,proof:bool)->str {
+    if !route.starts_with("/") || route.contains("\\") || route.contains("#") {return ""}
+    if proof {
+        let login=route=="/auth/v4" && !uid && !token && payload
+        let lookup=(route=="/core/v4/users" || route=="/core/v4/keys/salts") && uid && token && !payload
+        if mode!=0 || (!login && !lookup) {return ""}
+    }
+    if mode!=0 {
+        if !uid || !token {return ""}
+        return match mode {1=>"POST",2=>"PUT",3=>"DELETE",_=>""}
+    }
+    if !payload && route=="/auth/v4" {return if uid && token {"DELETE"} else {""}}
+    if payload && (route.starts_with("/mail/") || route.starts_with("/contacts/v4/contacts/")) {
+        return if uid && token {"PUT"} else {""}
+    }
+    if payload {"POST"} else {"GET"}
+}
+
+@export("vm_proton_https")
+pub fn proton_https(uid:[u8],token:[u8],route:[u8],body:[u8],proof:[u8],mut out:[u8],mut meta:[u64],
+                    mut state:[u64])->u64 needs {Tls,Resolver,std.os.Libc} {
+    if state.len()!=6 {return 0}
+    let empty=std.bytes.Bytes.new()
+    let _=finish(mut empty.slice_mut(0,0),mut state)
+    if meta.len()!=2 || !printable(route,2048) || !printable(uid,512) ||
+       !printable(token,8192) || !printable(proof,8192) {return 0}
+    let suffix=std.text.from_utf8_slice(route) ?? return 0
+    let verb=method(suffix,meta[0],body.len()!=0,uid.len()!=0,token.len()!=0,proof.len()!=0)
+    if verb=="" {return 0}
+    let headers=std.bytes.Bytes.with_capacity(18432)
+    defer {clear_bytes(mut headers)}
+    headers.push_str("Accept: application/vnd.protonmail.v1+json\r\nContent-Type: application/json\r\nx-pm-appversion: Other\r\nUser-Agent: VultiMail/0.1\r\n")
+    if uid.len()!=0 {
+        headers.push_str("x-pm-uid: ")
+        headers.push_bytes(uid)
+        headers.push_str("\r\n")
+    }
+    if token.len()!=0 {
+        headers.push_str("Authorization: Bearer ")
+        headers.push_bytes(token)
+        headers.push_str("\r\n")
+    }
+    if proof.len()!=0 {
+        headers.push_str("x-pm-human-verification-token: ")
+        headers.push_bytes(proof)
+        headers.push_str("\r\nx-pm-human-verification-token-type: captcha\r\n")
+    }
+    if headers.len()>=18432 {return 0}
+    let result=[0u64;3]
+    let rc=exchange("mail.proton.me","/api$suffix",verb,headers.view_of(),body,mut out,mut result,10,30,mut state)
+    if rc<0 {meta[1]=std.u64.MAX-2}
+    if rc!=1 {return 0}
+    meta[0]=result[0]
+    if result[2]!=0 {meta[1]=result[2]}
+    if result[0]==200 && suffix.starts_with("/mail/v4/attachments/") {meta[1]=std.u64.MAX-1}
+    result[1]
+}
+
+test "verification is bound to login or authenticated lookups" {
+    assert !printable("bad\r\nheader",8192)
+    assert method("/auth/v4",0,true,false,false,true)=="POST"
+    assert method("/auth/v4",0,false,true,true,false)=="DELETE"
+    assert method("/auth/v4",0,false,true,true,true)==""
+    assert method("/mail/v4/test",0,true,true,true,false)=="PUT"
+    assert method("/mail/v4/test",0,false,true,true,true)==""
+    assert method("/core/v4/users",0,false,true,true,true)=="GET"
+    assert method("/core/v4/users",3,false,true,true,true)==""
+}

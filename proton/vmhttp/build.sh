@@ -12,15 +12,22 @@ if [[ " $* " == *" --check "* ]]; then
 fi
 blood build vmhttp --emit staticlib --rt-prefix vmhttp --release \
     --emit-header ../build/vmhttp.h -o ../build/libvmhttp.a
-flags=()
-if [[ $(uname -s) == Darwin ]]; then
-    flags+=("-I$(brew --prefix openssl@3)/include" -mmacosx-version-min=15.0)
-fi
-"${CC:-cc}" -std=gnu11 -Wall -Wextra -Werror -O2 -I../build "${flags[@]}" -c exchange.c -o ../build/exchange.o
-ar rcs ../build/libvmhttp.a ../build/exchange.o
 if [[ " $* " == *" --check "* ]]; then
-    if [[ $(uname -s) == Darwin ]]; then flags+=("-L$(brew --prefix openssl@3)/lib"); fi
-    "${CC:-cc}" -std=gnu11 -DVM_TLS_TEST -I. -I../build "${flags[@]}" exchange.c fixture.c \
-        ../build/libvmhttp.a -lssl -lcrypto -lpthread -lm -ldl -o ../build/check-exchange
+    # Only the offline archive may trust the synthetic CA or dial loopback.
+    stage=$(mktemp -d)
+    trap 'rm -rf "$stage"' EXIT
+    cp ./*.blood package.lock "$stage/"
+    sed 's/let fd=dial(host,until)/let fd=Resolver.fixture()/; /fn load_roots(/,/^}/s/if std.os.target() is .Linux/if false/' exchange.blood >"$stage/exchange.blood"
+    sed '/extern service Resolver {/a\
+    fn fixture()->i32 = "fixture_connect";
+' dial.blood >"$stage/dial.blood"
+    sed 's/"vmhttp_\*"/"vmhttp_*", "fixture_connect"/' package.blood >"$stage/package.blood"
+    mkdir -p ../build/fixture
+    outdir=$(cd ../build/fixture && pwd)
+    (cd "$stage"; blood pkg fetch; blood check; blood build vmhttp --emit staticlib --rt-prefix vmhttp --release -o "$outdir/libvmhttp.a")
+    flags=()
+    if [[ $(uname -s) == Darwin ]]; then flags+=("-L$(brew --prefix openssl@3)/lib" -mmacosx-version-min=15.0); fi
+    "${CC:-cc}" -std=gnu11 -I../build "${flags[@]}" fixture.c \
+        "$outdir/libvmhttp.a" -lssl -lcrypto -lpthread -lm -ldl -o ../build/check-exchange
     VM_TEST_EXCHANGE="$PWD/../build/check-exchange" go test -count=1 fixture_test.go
 fi

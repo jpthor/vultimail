@@ -4,7 +4,13 @@
 #include <string.h>
 #include <stdlib.h>
 #include <sys/stat.h>
+#define vm_proton_finish finish_mock
 #include "response.h"
+#undef vm_proton_finish
+uint64_t vm_proton_finish(uint8_t *out,size_t n,uint64_t *state,size_t count) {
+    (void)state; (void)count; return finish_mock(out,n);
+}
+void vm_proton_drop(uint64_t *state,size_t count) { (void)state; (void)count; finish_mock(NULL,0); }
 
 #define EQ(p, n, literal) ((n) == sizeof(literal)-1 && !memcmp(p, literal, n))
 static int contains(const uint8_t *p, size_t n, const char *value) {
@@ -20,8 +26,9 @@ extern uint64_t vm_fixture_enroll(int step, const uint8_t *body, size_t length, 
 uint64_t vm_proton_https(const uint8_t *uid, size_t uid_len,
                          const uint8_t *token, size_t token_len,
                          const uint8_t *route, size_t len, const uint8_t *body, size_t body_len,
-                         const uint8_t *hv, size_t hv_len, uint8_t *out, size_t capacity, uint64_t *meta, size_t slots) {
-    vm_proton_finish(NULL, 0);
+                         const uint8_t *hv, size_t hv_len, uint8_t *out, size_t capacity, uint64_t *meta, size_t slots, uint64_t *state,size_t count) {
+    (void)state; (void)count;
+    finish_mock(NULL,0);
     if (slots != 2 || (hv_len && !EQ(hv,hv_len,"synthetic-verification"))) return 0;
     const char *file = NULL;
     const char *dir = getenv("VULTIMAIL_MOCK_DIR");
@@ -243,7 +250,7 @@ uint64_t vm_proton_https(const uint8_t *uid, size_t uid_len,
     }
     if (ferror(f)) ok = 0;
     fclose(f);
-    if (!ok) { vm_proton_finish(NULL,0); return 0; }
+    if (!ok) { finish_mock(NULL,0); return 0; }
     unsigned status = 200;
     memcpy(path+n,".status",sizeof(".status"));
     f = fopen(path,"r");
@@ -253,7 +260,7 @@ uint64_t vm_proton_https(const uint8_t *uid, size_t uid_len,
         ok = fields >= 1;
         if (fields==2) meta[1]=delay;
         fclose(f);
-        if (!ok) { vm_proton_finish(NULL,0); return 0; }
+        if (!ok) { finish_mock(NULL,0); return 0; }
     }
     meta[0] = status;
     return sink.used;

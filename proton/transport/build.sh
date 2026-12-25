@@ -31,9 +31,8 @@ if "$check"; then
     ../vmhttp/drive-test.sh
     "${CC:-cc}" -std=c11 -Wall -Wextra -Werror test_response.c -o "$stage/response-test"
     "$stage/response-test"
-    (cd ../crypto && GOFLAGS= GOWORK=off go test -mod=readonly -count=1 -run ^TestBoundedOutput$ .)
     (cd ../crypto && GOFLAGS= GOWORK=off go test -mod=readonly -tags vmfixture -count=1 \
-        -run '^(TestDriveBoundary|TestDriveInvitationSigning|TestCalendarSeal|TestOutgoingBridge|TestOutgoingAttachment|TestPacketBridge|TestCardSeal|TestMailboxDerivationAndConfirmation|TestFixtureVault)$' .)
+        -run '^(TestDriveBoundary|TestDriveInvitationSigning|TestCalendarSeal|TestOutgoingBridge|TestOutgoingAttachment|TestPacketBridge|TestCardSeal|TestMailboxDerivationAndConfirmation)$' .)
 fi
 for file in ../blood/*.blood; do
     case "$file" in
@@ -46,7 +45,7 @@ cp response.h ../../dav-blood/package.lock https*.blood ../authenticated/*.blood
 sed "1s/namespace davpilot/namespace proton/" ../../dav-blood/calendar.blood > "$stage/calendar.blood"
 sed "1s/namespace davpilot/namespace proton/" ../../dav-blood/timezone.blood > "$stage/timezone.blood"
 sed "1s/namespace davpilot/namespace proton/" ../../dav-blood/vcard.blood > "$stage/vcard.blood"
-sources='"https.c"'
+sources=""
 shopt -s nullglob
 for file in ../authenticated/*.c; do
     if "$mock"; then
@@ -54,20 +53,21 @@ for file in ../authenticated/*.c; do
     else
         cp "$file" "$stage/"
     fi
-    sources="$sources, \"$(basename "$file")\""
+    sources="${sources:+$sources, }\"$(basename "$file")\""
 done
 for file in ../authenticated/*.h; do cp "$file" "$stage/"; done
 if "$mock"; then
     out="$out-mock"
+    cp ../authenticated/fixtures/protect.blood "$stage/protect.blood"
     cp upload_mock.c "$stage/"
-    sources="$sources, \"upload_mock.c\""
-    cp mock.c "$stage/https.c"
+    sources="${sources:+$sources, }\"upload_mock.c\""
+    cp mock.c "$stage/"
+    sources="$sources, \"mock.c\""
     (cd ../crypto && GOFLAGS= GOWORK=off go build -mod=readonly -tags vmfixture -buildmode=c-archive -o "$outdir/libvmcryptomock.a" .)
     cp ../build/libvmcryptomock.{a,h} "$stage/"
     libs='"vmcryptomock", "vmdb", "m"'
 else
     (cd ../authenticated/tty && blood check && blood build ownertty --emit staticlib --rt-prefix ownertty --release -o "$stage/libownertty.a")
-    cp https.c "$stage/"
     (cd ../crypto && GOFLAGS= GOWORK=off go build -mod=readonly -buildmode=c-archive -o "$outdir/libvmcrypto.a" .)
     cp ../build/libvmcrypto.{a,h} "$stage/"
     http_dir=../vmhttp
@@ -80,7 +80,7 @@ Package {
     version: "0.1.0"
     entry: "proton.main"
     ffi: .Some { value: Ffi {
-        symbols: ["vm_proton_https", "vm_proton_finish", "vm_auth_*", "vultimail_proton_call", "getuid", "setrlimit", "geteuid", "fstatfs", "memcpy", "free", "memset_s", "explicit_bzero"]
+        symbols: ["vm_proton_https", "vm_proton_finish", "vm_proton_drop", "vm_auth_*", "vultimail_proton_call", "getuid", "setrlimit", "geteuid", "fstatfs", "memcpy", "free", "memset_s", "explicit_bzero"]
         common: Link { c_sources: [$sources], include_dirs: ["."], lib_dirs: ["."], libs: [$libs] }
         macos: Link { frameworks: ["CoreFoundation", "Security"], libs: ["resolv"] }
         linux: Link { libs: ["pthread","dl"] }

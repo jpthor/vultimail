@@ -1,0 +1,92 @@
+namespace vmhttp
+
+// A detached resolver owns the far end of this socket pair. On timeout
+// the caller can close its end immediately. No worker borrows caller memory.
+extern service Resolver {
+    @c_symbol("vmhttp_resolver") fn entry() -> std.ffi.CFn<u64>;
+    fn spawn(mut t:u64,attr:u64,cb:std.ffi.CFn<u64>,arg:u64)->i32 = "pthread_create";
+    fn detach(t:u64)->i32 = "pthread_detach";
+}
+
+@c_fn("vmhttp_resolver")
+pub fn resolve(arg:u64) -> u64 {
+    provide { std.os.Libc, std.sys.Dns.Live } {
+        let fd=std.os.from_raw(arg.to_i32())
+        defer { std.os.close(move fd) ?? () }
+        let input=std.bytes.Bytes.zeroed(254)
+        let used=0u64
+        while used<254 {
+            let n=std.os.recv(fd,mut input.slice_mut(used,254)) ?? return 0
+            if n==0 {break}
+            used+=n
+        }
+        if used==0 || used>=254 {return 0}
+        let host=input.to_str_range(0,used) ?? return 0
+        let names=std.sys.Dns.resolve(host) ?? return 0
+        for name in names {
+            std.os.send_all(fd,"$name\n") ?? return 0
+        }
+        0
+    }
+}
+
+fn millis()->u64 { std.perf.now_ns()/1000000 }
+
+fn ready(fd:i32, events:i16, until:u64)->bool needs {std.os.Libc} {
+    loop {
+        let now=millis()
+        if now>=until {return false}
+        let rc=std.os.term_poll(fd,events,(until-now).to_i32())
+        if rc != -std.os.EINTR {return rc>0}
+    }
+}
+
+fn query(host:[u8],until:u64)->Vec<str> needs {std.os.Libc,Resolver} {
+    let (fd,peer)=std.os.unix_pair() ?? return []
+    defer { std.os.close(move fd) ?? () }
+    let worker=0u64
+    let raw=std.os.into_raw(move peer)
+    if Resolver.spawn(mut worker,0,Resolver.entry(),raw.to_u64())!=0 {
+        std.os.close(std.os.from_raw(raw)) ?? ()
+        return []
+    }
+    let _=Resolver.detach(worker)
+    std.os.send_all(fd,host) ?? return []
+    std.os.shutdown_write(fd) ?? return []
+    let input=std.bytes.Bytes.zeroed(8192)
+    let used=0u64
+    while used<8192 && ready(fd.borrow().raw_fd(),std.os.POLLIN,until) {
+        let n=std.os.recv(fd,mut input.slice_mut(used,8192)) ?? return []
+        if n==0 {
+            if used==0 {return []}
+            let list=input.to_str_range(0,used-1) ?? return []
+            return list.split("\n")
+        }
+        used+=n
+    }
+    []
+}
+
+fn dial(host:[u8],until:u64)->i32 needs {std.os.Libc,Resolver} {
+    let addresses=std.sys.SocketAddr.from_dns(query(host,until),443) ?? return -1
+    for i in 0..addresses.len() {
+        let now=millis()
+        if now>=until {break}
+        let left=(until-now)/(if i+1<addresses.len() {2u64} else {1u64})
+        let timeout=std.os.Timespec {sec:(left/1000).to_i64(),nsec:((left%1000)*1000000).to_i64()}
+        let fd=std.os.tcp_connect_addr(addresses[i],.Some(timeout)) ?? continue
+        std.os.set_nonblocking(fd) ?? { std.os.close(move fd) ?? (); continue }
+        return std.os.into_raw(move fd)
+    }
+    -1
+}
+
+test "resolver handoff over a private socket pair" {
+    provide { std.os.Libc, Resolver } {
+        let names=query(b"localhost",millis()+2500)
+        assert !names.is_empty()
+        let addresses=std.sys.SocketAddr.from_dns(names,443)?
+        assert !addresses.is_empty()
+        assert query(b"localhost",millis()).is_empty()
+    }
+}

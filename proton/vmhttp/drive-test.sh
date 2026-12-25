@@ -7,6 +7,7 @@ trap 'rm -f "$file"' EXIT
 root=$(cd ../crypto && pwd -P)
 printf '{"Replace":{"%s/drive_fixture.c":"%s/drive_fixture.c","%s/drive_tls_test.go":"%s/drive_test.go"}}' \
     "$root" "$PWD" "$root" "$PWD" >"$file"
+export CGO_LDFLAGS="-L$PWD/../build/fixture ${CGO_LDFLAGS:-}"
 export CGO_CFLAGS="${CGO_CFLAGS:-} -I$PWD/../build"
 if [[ $(uname -s) == Darwin ]]; then
     prefix=$(brew --prefix openssl@3)

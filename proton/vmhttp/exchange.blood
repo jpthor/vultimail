@@ -1,0 +1,263 @@
+namespace vmhttp
+
+// Direct OpenSSL 3 ABI. A connection belongs to one caller until a complete
+// bodyless API read hands it back to the owner's private idle slot.
+extern service Tls {
+    fn method()->u64 = "TLS_client_method";
+    fn context(method:u64)->u64 = "SSL_CTX_new";
+    fn drop_context(ctx:u64) = "SSL_CTX_free";
+    fn configure(ctx:u64,cmd:i32,value:i64,arg:u64)->i64 = "SSL_CTX_ctrl";
+    fn roots(ctx:u64,file:std.ffi.CStr,dir:u64)->i32 = "SSL_CTX_load_verify_locations";
+    fn default_roots(ctx:u64)->i32 = "SSL_CTX_set_default_verify_paths";
+    fn verify(ctx:u64,mode:i32,callback:u64) = "SSL_CTX_set_verify";
+    fn create(ctx:u64)->u64 = "SSL_new";
+    fn release(ssl:u64) = "SSL_free";
+    fn hostflags(ssl:u64,flags:u32) = "SSL_set_hostflags";
+    fn host(ssl:u64,name:std.ffi.CStr)->i32 = "SSL_set1_host";
+    fn option(ssl:u64,cmd:i32,value:i64,name:std.ffi.CStr)->i64 = "SSL_ctrl";
+    fn bind(ssl:u64,fd:i32)->i32 = "SSL_set_fd";
+    fn socket(ssl:u64)->i32 = "SSL_get_fd";
+    fn connect(ssl:u64)->i32 = "SSL_connect";
+    fn verified(ssl:u64)->i64 = "SSL_get_verify_result";
+    fn pending(ssl:u64)->i32 = "SSL_has_pending";
+    fn shutdown(ssl:u64)->i32 = "SSL_get_shutdown";
+    fn write(ssl:u64,@ptr data:[u8],n:i32)->i32 = "SSL_write";
+    fn read(ssl:u64,@ptr mut data:[u8],n:i32)->i32 = "SSL_read";
+    fn error(ssl:u64,rc:i32)->i32 = "SSL_get_error";
+    fn clear() = "ERR_clear_error";
+    fn last()->u64 = "ERR_peek_last_error";
+    fn close(fd:i32)->i32 = "close";
+    fn getpid()->i32 = "getpid";
+    fn wall(zero:u64)->i64 = "time";
+    fn cleanse(mut bytes:[u8]) = "OPENSSL_cleanse";
+    fn duplicate(data:[u8],file:std.ffi.CStr,line:i32)->u64 = "CRYPTO_memdup";
+    fn copy(@ptr mut out:[u8],address:u64,size:u64)->u64 = "memcpy";
+    fn destroy(address:u64,size:u64,file:std.ffi.CStr,line:i32) = "CRYPTO_clear_free";
+    fn mask(how:i32,@ptr set:[u64],@ptr mut old:[u64])->i32 = "pthread_sigmask";
+    fn wait_signal(@ptr set:[u64],info:u64,timeout:std.os.Timespec)->i32 = "sigtimedwait";
+}
+
+fn discard(ssl:u64) needs {Tls} {
+    if ssl==0 {return}
+    let fd=Tls.socket(ssl)
+    Tls.release(ssl)
+    if fd>=0 {let _=Tls.close(fd)}
+}
+
+fn again(ssl:u64,err:i32,until:u64)->bool needs {Tls,std.os.Libc} {
+    if err!=2 && err!=3 {return false}
+    ready(Tls.socket(ssl),if err==2 {std.os.POLLIN} else {std.os.POLLOUT},until)
+}
+
+fn load_roots(ctx:u64)->bool needs {Tls} {
+    if std.os.target() is .Linux {
+        return Tls.roots(ctx,c"/etc/ssl/certs/ca-certificates.crt",0)==1
+    }
+    Tls.default_roots(ctx)==1
+}
+
+fn open_tls(host:[u8],until:u64)->u64 needs {Tls,std.os.Libc,Resolver} {
+    let ctx=Tls.context(Tls.method())
+    if ctx==0 {return 0}
+    defer Tls.drop_context(ctx)
+    // SSL_CTRL_SET_MIN_PROTO_VERSION, TLS1_2_VERSION.
+    if Tls.configure(ctx,123,0x0303,0)!=1 || !load_roots(ctx) {return 0}
+    Tls.verify(ctx,1,0)
+    let ssl=Tls.create(ctx)
+    if ssl==0 {return 0}
+    let ok=false
+    defer { if !ok {discard(ssl)} }
+    Tls.hostflags(ssl,4)
+    provide {std.mem.Arena} {
+        let name=std.ffi.CStr.from_bytes(host) ?? return 0
+        // Match both the certificate hostname and the SNI name.
+        if Tls.host(ssl,name)!=1 || Tls.option(ssl,55,0,name)!=1 {return 0}
+    }
+    let fd=dial(host,until)
+    if fd<0 {return 0}
+    if Tls.bind(ssl,fd)!=1 {let _=Tls.close(fd);return 0}
+    loop {
+        Tls.clear()
+        let rc=Tls.connect(ssl)
+        if rc==1 {break}
+        if !again(ssl,Tls.error(ssl,rc),until) {return 0}
+    }
+    if Tls.verified(ssl)!=0 || millis()>=until {return 0}
+    ok=true
+    ssl
+}
+
+fn send_bytes(ssl:u64,data:[u8],until:u64)->bool needs {Tls,std.os.Libc} {
+    let pos=0u64
+    while pos<data.len() && millis()<until {
+        Tls.clear()
+        let rc=Tls.write(ssl,data[pos..data.len()],(data.len()-pos).to_i32())
+        if rc>0 {pos+=rc.to_u64()}
+        else if !again(ssl,Tls.error(ssl,rc),until) {return false}
+    }
+    pos==data.len()
+}
+
+fn may_reuse(ssl:u64)->bool needs {Tls} {
+    Tls.pending(ssl)==0 && Tls.shutdown(ssl)==0
+}
+
+// state holds ssl, born_ms, idle_ms, pid, overflow pointer and length.
+// It is owned exclusively by the client that passed it to this call.
+fn borrow_socket(mut state:[u64],now:u64,mut born:u64)->u64 needs {Tls,std.os.Libc} {
+    let ssl=state[0]
+    state[0]=0
+    if ssl==0 {return 0}
+    if state[3]!=Tls.getpid().to_u64() || now<state[2] || now<state[1] ||
+       now-state[2]>=10000 || now-state[1]>=60000 || !may_reuse(ssl) ||
+       std.os.term_poll(Tls.socket(ssl),std.os.POLLIN,0)!=0 {
+        discard(ssl)
+        return 0
+    }
+    born=state[1]
+    ssl
+}
+
+fn clear_bytes(mut bytes:std.bytes.Bytes) needs {Tls} {
+    Tls.cleanse(mut bytes.slice_mut(0,bytes.len()))
+}
+
+// Only replay the local decode on overflow, never the server operation.
+fn decode_response(raw:[u8],closed:bool,mut out:[u8],mut meta:[u64],mut state:[u64])->bool needs {Tls} {
+    let now=Tls.wall(0)
+    if reply(raw,closed,now,mut out,mut meta) {return true}
+    if state.len()!=6 || out.len()>=8388608 {return false}
+    let size=std.num.min(raw.len(),8388608u64)
+    loop {
+        if size<=out.len() {size=8388608}
+        let decoded=std.bytes.Bytes.zeroed(size)
+        defer {clear_bytes(mut decoded)}
+        if reply(raw,closed,now,mut decoded.slice_mut(0,size),mut meta) {
+            let ptr=Tls.duplicate(decoded.view_range(0,meta[1]),c"vmhttp",0)
+            if ptr==0 {return false}
+            state[4]=ptr
+            state[5]=meta[1]
+            return true
+        }
+        if size==8388608 {return false}
+        size=8388608
+    }
+}
+
+@export("vm_proton_finish")
+pub fn finish(mut out:[u8],mut state:[u64])->u64 needs {Tls} {
+    if state.len()!=6 || state[4]==0 {return 0}
+    let ptr=state[4]
+    let n=state[5]
+    state[4]=0
+    state[5]=0
+    defer Tls.destroy(ptr,n,c"vmhttp",0)
+    if out.len()!=n || n==0 {return 0}
+    let _=Tls.copy(mut out,ptr,n)
+    n
+}
+
+@export("vm_proton_drop")
+pub fn drop_state(mut state:[u64]) needs {Tls} {
+    if state.len()!=6 {return}
+    let empty=std.bytes.Bytes.new()
+    let _=finish(mut empty.slice_mut(0,0),mut state)
+    discard(state[0])
+    state[0]=0
+}
+
+fn receive_response(ssl:u64,until:u64,persistent:bool,mut out:[u8],mut meta:[u64],mut state:[u64])->u64 needs {Tls,std.os.Libc} {
+    let cap=if state.len()==6 {8388608u64} else {out.len()}
+    let limit=cap+1048576
+    let wire=std.bytes.Bytes.zeroed(16384)
+    defer {clear_bytes(mut wire)}
+    let used=0u64
+    while millis()<until {
+        if used==wire.len() {
+            if used==limit {return 0}
+            let next=std.bytes.Bytes.zeroed(std.num.min(used*2,limit))
+            let _=std.slice.copy_from(mut next.slice_mut(0,used),wire.view_of())
+            clear_bytes(mut wire)
+            wire=move next
+        }
+        let available=wire.len()-used
+        Tls.clear()
+        let rc=Tls.read(ssl,mut wire.slice_mut(used,wire.len()),available.to_i32())
+        if rc>0 {
+            used+=rc.to_u64()
+            if !persistent {continue}
+            let status=frame(wire.view_range(0,used),cap)
+            if status==0 {continue}
+            if status>2 || !decode_response(wire.view_range(0,used),false,mut out,mut meta,mut state) {return 0}
+            return status
+        }
+        let err=Tls.error(ssl,rc)
+        if again(ssl,err,until) {continue}
+        // A clean close is mandatory for close-delimited messages.
+        if err!=6 && err!=5 && !(err==1 && (Tls.last() & 0x7fffff)==294) {return 0}
+        if used>0 && decode_response(wire.view_range(0,used),err==6,mut out,mut meta,mut state) {return 1}
+        break
+    }
+    0
+}
+fn exchange(host:[u8],path:[u8],verb:[u8],headers:[u8],body:[u8],mut out:[u8],mut meta:[u64],
+            connect_seconds:i32,total_seconds:i32,mut state:[u64])->i32 needs {Tls,Resolver,std.os.Libc} {
+    if host.len()==0 || host.len()>253 || body.len()>8388608 || out.len()==0 || out.len()>8388608 ||
+       meta.len()!=3 || connect_seconds<=0 || total_seconds<connect_seconds || total_seconds>300 {return 0}
+    let start=millis()
+    let until=start+1000*connect_seconds.to_u64()
+    let persistent=state.len()==6 && body.len()==0 && std.slice.eq(verb,b"GET") &&
+        std.slice.eq(host,b"mail.proton.me") && path.len()>=5 && std.slice.eq(path[0..5],b"/api/")
+    let request=std.bytes.Bytes.zeroed(32768)
+    defer {clear_bytes(mut request)}
+    let n=head(verb,host,path,headers,body.len(),persistent,mut request.slice_mut(0,32768))
+    if n==0 {return 0}
+    // Darwin sockets have SO_NOSIGPIPE. Linux OpenSSL writes require a
+    // thread-local mask. Drain only a newly blocked SIGPIPE before restoring.
+    let blocked=[0u64;16]
+    let prior=[0u64;16]
+    blocked[0]=4096
+    if std.os.target() is .Linux {
+        if Tls.mask(0,blocked,mut prior)!=0 {return 0}
+    }
+    defer {
+        if std.os.target() is .Linux {
+            if (prior[0] & 4096)==0 {let _=Tls.wait_signal(blocked,0,std.os.Timespec {sec:0,nsec:0})}
+            let _=Tls.mask(2,prior,mut blocked)
+        }
+    }
+    let born=start
+    let ssl=if persistent {borrow_socket(mut state,start,mut born)} else {0u64}
+    if ssl==0 {ssl=open_tls(host,until)}
+    if ssl==0 {return if millis()>=until {-1} else {0}}
+    defer {discard(ssl)}
+    until=start+1000*total_seconds.to_u64()
+    if send_bytes(ssl,request.view_range(0,n),until) && send_bytes(ssl,body,until) {
+        let status=receive_response(ssl,until,persistent,mut out,mut meta,mut state)
+        if status==2 && may_reuse(ssl) {
+            state[0]=ssl
+            state[1]=born
+            state[2]=millis()
+            state[3]=Tls.getpid().to_u64()
+            ssl=0
+        }
+        if status!=0 {return 1}
+    }
+    if millis()>=until {-1} else {0}
+}
+
+@export("vmhttp_exchange")
+pub fn vmhttp_exchange(host:[u8],path:[u8],verb:[u8],headers:[u8],body:[u8],mut out:[u8],mut meta:[u64],
+                       connect_seconds:i32,total_seconds:i32)->i32 needs {Tls,Resolver,std.os.Libc} {
+    let no_cache=[0u64;1]
+    exchange(host,path,verb,headers,body,mut out,mut meta,connect_seconds,total_seconds,mut no_cache)
+}
+
+// The client owns all six words until drop_state. A larger response is
+// retrieved exactly once through finish, including binary Drive payloads.
+@export("vmhttp_drive")
+pub fn drive(host:[u8],path:[u8],verb:[u8],headers:[u8],body:[u8],mut out:[u8],mut meta:[u64],
+             mut state:[u64])->i32 needs {Tls,Resolver,std.os.Libc} {
+    if state.len()!=6 || state[4]!=0 {return 0}
+    exchange(host,path,verb,headers,body,mut out,mut meta,8,25,mut state)
+}

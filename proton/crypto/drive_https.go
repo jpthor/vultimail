@@ -4,9 +4,7 @@ package main
 
 /*
 #cgo LDFLAGS: -L${SRCDIR}/../build -lvmhttp -lssl -lcrypto -lpthread -ldl
-#include <stdlib.h>
-#include <string.h>
-#include "../vmhttp/exchange.h"
+#include "../build/vmhttp.h"
 */
 import "C"
 import (
@@ -47,17 +45,23 @@ func driveTransfer(q driveWire, target string, data []byte) (int, []byte) {
 			data = b.Bytes()
 		}
 	}
-	host, path, verb, lines := C.CString(u.Hostname()), C.CString(u.RequestURI()), C.CString(q.Method), C.CString(headers)
-	defer C.free(unsafe.Pointer(host))
-	defer C.free(unsafe.Pointer(path))
-	defer C.free(unsafe.Pointer(verb))
-	defer C.free(unsafe.Pointer(lines))
-	defer C.memset(unsafe.Pointer(lines), 0, C.size_t(len(headers)))
-	var out *C.uint8_t
+	host, path := u.Hostname(), u.RequestURI()
+	ptr := func(s string) *C.uint8_t { return (*C.uint8_t)(unsafe.Pointer(unsafe.StringData(s))) }
+	var state [6]C.uint64_t
+	defer C.vm_proton_drop(&state[0], 6)
 	var meta [3]C.uint64_t
-	if C.vm_exchange_alloc(host, path, verb, lines, (*C.uint8_t)(unsafe.Pointer(unsafe.SliceData(data))), C.size_t(len(data)), &out, 8<<20, &meta[0], 8, 25) != 1 {
+	var buf [16384]C.uint8_t
+	if C.vmhttp_drive(ptr(host), C.size_t(len(host)), ptr(path), C.size_t(len(path)), ptr(q.Method), C.size_t(len(q.Method)),
+		ptr(headers), C.size_t(len(headers)), (*C.uint8_t)(unsafe.Pointer(unsafe.SliceData(data))), C.size_t(len(data)),
+		&buf[0], C.size_t(len(buf)), &meta[0], 3, &state[0], 6) != 1 || meta[1] > 8<<20 {
 		return 0, nil
 	}
-	defer C.vm_exchange_free(out, C.size_t(meta[1]))
-	return int(meta[0]), C.GoBytes(unsafe.Pointer(out), C.int(meta[1]))
+	if meta[1] <= C.uint64_t(len(buf)) {
+		return int(meta[0]), C.GoBytes(unsafe.Pointer(&buf[0]), C.int(meta[1]))
+	}
+	out := make([]byte, int(meta[1]))
+	if C.vm_proton_finish((*C.uint8_t)(unsafe.Pointer(&out[0])), C.size_t(len(out)), &state[0], 6) != meta[1] {
+		return 0, nil
+	}
+	return int(meta[0]), out
 }
