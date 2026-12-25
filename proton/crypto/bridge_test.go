@@ -7,8 +7,6 @@ package main
 import (
 	"bytes"
 	"encoding/base64"
-	"os"
-	"path/filepath"
 	"testing"
 
 	srp "github.com/ProtonMail/go-srp"
@@ -97,52 +95,5 @@ func TestMailboxDerivationAndConfirmation(t *testing.T) {
 		if (string(got) == "ok") != (pair[0] != "" && pair[0] == pair[1]) {
 			t.Fatal("bad confirmation decision")
 		}
-	}
-}
-
-func TestFixtureVault(t *testing.T) {
-	if os.Geteuid() == 0 {
-		if operation(&Request{Op: "config"}) != nil {
-			t.Fatal("root process accepted")
-		}
-		t.Skip("owner vault requires an unprivileged process")
-	}
-	dir := t.TempDir()
-	if err := os.Chmod(dir, 0700); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("VULTIMAIL_AUTH_DIR", dir)
-	policy := []byte(`{"Fingerprint":"0000000000000000000000000000000000000000"}`)
-	if err := os.WriteFile(filepath.Join(dir, "policy.json"), policy, 0600); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		if lock != nil {
-			lock.Close()
-		}
-		root, sessionPath, lock = "", "", nil
-	})
-	if !bytes.Equal(operation(&Request{Op: "config"}), policy) {
-		t.Fatal("fixture policy rejected")
-	}
-	load := Request{Op: "load"}
-	if operation(&load) != nil {
-		t.Fatal("new directory had data")
-	}
-	first := []byte(`{"uid":"fixture-uid","generation":1}`)
-	second := []byte(`{"uid":"fixture-uid","generation":2}`)
-	enroll := Request{Op: "enroll", Session: first}
-	if string(operation(&enroll)) != "ok" || !bytes.Equal(operation(&load), first) {
-		t.Fatal("initial fixture write failed")
-	}
-	enroll.Session = second
-	if operation(&enroll) != nil || !bytes.Equal(operation(&load), first) {
-		t.Fatal("duplicate enrollment clobbered fixture")
-	}
-	if string(operation(&Request{Op: "persist", Session: second})) != "ok" || !bytes.Equal(operation(&load), second) {
-		t.Fatal("fixture update failed")
-	}
-	if operation(&Request{Op: "persist", Session: []byte("{}")}) != nil || !bytes.Equal(operation(&load), second) {
-		t.Fatal("failed write changed fixture")
 	}
 }

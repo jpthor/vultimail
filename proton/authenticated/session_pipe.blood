@@ -1,0 +1,45 @@
+namespace proton
+
+// Stream raw bytes with an absolute deadline. Never put credentials on the
+// command line or copy GPG diagnostics into application output.
+priv fn process_session(mut child:std.sys.IoChild,input:[u8],mut out:std.bytes.Bytes) -> bool needs {std.sys.Process} {
+    let start=std.perf.now_ns()
+    let pos=0u64
+    while pos<input.len() {
+        if std.perf.now_ns()-start>=60000000000 {return false}
+        let n=try {child.write_some(input[pos..input.len()])?}
+            catch {err=>if err.kind is .WouldBlock {0u64} else {return false}}
+        pos+=n
+        let received=try {child.read_stdout_within(mut out,if n==0 {1000000} else {0})?}
+            catch {err=>if err.kind is .TimedOut {1u64} else {return false}}
+        if received==0 || out.len()>1048576 {return false}
+    }
+    child.close_stdin()
+    while out.len()<=1048576 {
+        let n=child.read_stdout_some(mut out) ?? return false
+        if n==0 {return out.len()>0}
+    }
+    false
+}
+
+test "session pipe accepts a full MiB but rejects overflow without running GPG" {
+    provide {std.sys.SystemProcess} {
+        for n in [1048576u64,1048577u64] {
+            let cmd=std.sys.Command {program:"/bin/cat",args:[],cwd:"",stdout:.Capture,stderr:.Null,timeout_ns:60000000000}
+            let input=std.bytes.Bytes.zeroed(n)
+            let result=std.bytes.Bytes.new()
+            let opts=std.sys.SpawnOptions.piped()
+            opts.stderr=.Null
+            let child=std.sys.spawn_io(cmd,opts)?
+            let ok=process_session(mut child,input.view_of(),mut result)
+            if ok {
+                let code=child.close_exit()?
+                assert code is .Code(0)
+                assert n==1048576 && result.len()==n
+            } else {
+                child.abort()
+                assert n==1048577 && result.len()>1048576
+            }
+        }
+    }
+}

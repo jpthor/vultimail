@@ -113,6 +113,7 @@ fn owner_access(mut a:Account,dir:str,raw:str,args:Vec<str>) -> u8
     if journal!="" || std.os.exists(pending)? {return 2}
     let policy=access_policy(a,raw,op,private_profile(args[1])) ?? return 2
     let proposed=account_config(policy) ?? return 2
+    proposed.store=SessionStore {dir:a.store.dir,fingerprint:a.store.fingerprint.clone()}
     let next=worker_handoff(proposed,uid)
     if !bind_session(mut proposed) || !approved_inventory(proposed) {return 3}
     let saved="{\"old\":${quoted(raw)},\"proposed\":\"${fixture_digest(policy)}\",\"handoff\":\"${fixture_digest(next)}\"}"

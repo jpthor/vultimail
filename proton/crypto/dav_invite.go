@@ -185,11 +185,11 @@ func (d inviteStore) close() {
 	runtime.UnlockOSThread()
 }
 func davInvite(r *Request) []byte {
-	if r.Data == "family" && root == "" && lock == nil {
+	if r.Data == "family" && root == "" {
 		return familyVault(r.Session)
 	}
 	var req inviteRequest
-	if root == "" || lock == nil || json.Unmarshal(r.Session, &req) != nil || req.Owner == "" || req.Sender == "" {
+	if root == "" || json.Unmarshal(r.Session, &req) != nil || req.Owner == "" || req.Sender == "" {
 		return nil
 	}
 	config := filepath.Join(root, "dav-invitations.json")

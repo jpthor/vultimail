@@ -1,0 +1,40 @@
+namespace proton
+
+// Only the offline owner binary links this synthetic envelope.
+fn protect_session(_fp:str,input:[u8],_encrypt:bool) -> std.bytes.Bytes needs {std.sys.Process} {
+    let result=std.bytes.Bytes.new()
+    result.push_bytes(input)
+    if !(result.to_str() ?? "").contains("fixture-uid") {return std.bytes.Bytes.new()}
+    result
+}
+
+test "fixture vault cannot overwrite an enrollment and persists rotations under the owner lock" {
+    provide {std.os.Libc,std.sys.SystemProcess,std.sys.Random.Live,SessionIO.Local} {
+        if std.os.current_euid()==.Some(0) {
+            if owner_directory("/tmp") is .Some(bad) {bad.close_quiet();assert false}
+        } else {
+            let path=std.os.temp_dir("/tmp","vm-store")?
+            defer std.os.rmdir(path)?
+            let .Some(dir)=owner_directory(path) else {assert false;return}
+            defer dir.close_quiet()
+            let .Some(lock)=session_lock(dir) else {assert false;return}
+            defer std.os.close_quiet(move lock)
+            defer std.os.unlink("$path/protonlite.lock")?
+            if session_lock(dir) is .Some(extra) {std.os.close_quiet(move extra);assert false}
+            let fp="0000000000000000000000000000000000000000"
+            let store=SessionStore {dir:dir.raw_fd(),fingerprint:fp.clone()}
+            assert SessionIO.load(store)==""
+            let first=r#"{"uid":"fixture-uid","generation":1}"#
+            let second=r#"{"uid":"fixture-uid","generation":2}"#
+            assert SessionIO.save(store,"enroll",first)
+            defer std.os.unlink("$path/protonlite-session.$fp.gpg")?
+            assert SessionIO.load(store)==first
+            assert !SessionIO.save(store,"enroll",second)
+            assert SessionIO.load(store)==first
+            assert SessionIO.save(store,"persist",second)
+            assert SessionIO.load(store)==second
+            assert !SessionIO.save(store,"persist","{}")
+            assert SessionIO.load(store)==second
+        }
+    }
+}

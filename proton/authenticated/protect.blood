@@ -1,0 +1,22 @@
+namespace proton
+fn protect_session(fp:str,input:[u8],encrypt:bool) -> std.bytes.Bytes needs {std.sys.Process} {
+    let args:Vec<str>=["--no-options","--batch","--no-tty","--output","-"]
+    if encrypt {
+        args.push("--recipient")
+        args.push(fp.clone())
+        args.push("--encrypt")
+    } else {args.push("--decrypt")}
+    let cmd=std.sys.Command {program:"/usr/bin/gpg",args:move args,cwd:"",stdout:.Capture,stderr:.Null,timeout_ns:60000000000}
+    let opts=std.sys.SpawnOptions.piped()
+    opts.stderr=.Null
+    let child=std.sys.spawn_io(cmd,opts) ?? return std.bytes.Bytes.new()
+    let out=std.bytes.Bytes.new()
+    if !process_session(mut child,input,mut out) {
+        child.abort()
+        out.zeroize()
+        return std.bytes.Bytes.new()
+    }
+    if (child.close_exit() ?? .Unknown) is .Code(0) {return out}
+    out.zeroize()
+    std.bytes.Bytes.new()
+}

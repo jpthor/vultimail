@@ -30,8 +30,6 @@ func operation(r *Request) []byte {
 	switch r.Op {
 	case "dav_invite":
 		return davInvite(r)
-	case "contact_recovery":
-		return contactRecovery(r)
 	case "outgoing":
 		return outgoing(r)
 	case "calwrite":
@@ -69,8 +67,8 @@ func operation(r *Request) []byte {
 		}
 	case "caladmin", "verify_cards", "seal_cards", "unlock", "decrypt", "verify", "split", "secret":
 		return openPacket(r)
-	case "config", "load", "persist", "enroll":
-		return vault(r)
+	case "dav_owner":
+		return bindDAVOwner(r.Data)
 	}
 	return nil
 }

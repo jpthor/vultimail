@@ -1,0 +1,114 @@
+namespace proton
+
+// The entry point owns the directory descriptor and exclusive lock for the
+// whole lifetime of its account. Every lookup stays relative to that directory.
+struct SessionStore {dir:i32=-1, fingerprint:str=""}
+service SessionIO {
+    fn load(store:SessionStore) -> str;
+    fn save(store:SessionStore,op:str,record:str) -> bool;
+}
+layer SessionIO.Local: SessionIO needs {std.os.Libc,std.sys.Process,std.sys.Random} {
+    fn load(store:SessionStore) -> str {
+        if store.dir<0 || store.fingerprint=="" {return ""}
+        let dir=std.os.DirFd.from_raw(store.dir)
+        defer {let _=std.os.DirFd.into_raw(move dir)}
+        let encrypted=read_owner_file(dir,"protonlite-session.${store.fingerprint}.gpg",1048576)
+        if encrypted.len()==0 {return ""}
+        let out=protect_session(store.fingerprint,encrypted.view_of(),false)
+        defer out.zeroize()
+        out.to_str() ?? ""
+    }
+    fn save(store:SessionStore,op:str,record:str) -> bool {
+        if store.dir<0 || store.fingerprint=="" || (op!="persist" && op!="enroll") || record=="" {return false}
+        let encrypted=protect_session(store.fingerprint,std.bytes.of_str(record),true)
+        if encrypted.len()==0 || encrypted.len()>=1048576 {return false}
+        let dir=std.os.DirFd.from_raw(store.dir)
+        defer {let _=std.os.DirFd.into_raw(move dir)}
+        publish_session(dir,"protonlite-session.${store.fingerprint}.gpg",encrypted.view_of(),op=="enroll")
+    }
+}
+
+fn owner_directory(path:str) -> Option<std.os.DirFd> needs {std.os.Libc} {
+    let uid=std.os.current_euid() ?? return .None
+    if uid==0 || !path.starts_with("/") || path.contains("\x00") || std.path.normalize(path)!=path {return .None}
+    let dir=std.os.DirFd.open_dir_nofollow(path) ?? return .None
+    let ok=try {
+        let st=dir.borrow().fstat()?
+        std.sys.stat_uid(st)==uid && std.sys.stat_mode(st)==0o040700
+    } catch {_=>false}
+    if !ok {dir.close_quiet();return .None}
+    .Some(move dir)
+}
+
+priv fn private_session_file(fd:std.os.Fd) -> bool needs {std.os.Libc} {
+    let st=fd.fstat() ?? return false
+    let mode=std.sys.stat_mode(st)
+    (mode & 0o170077)==0o100000 && std.sys.stat_uid(st)==(std.os.current_euid() ?? return false)
+}
+
+fn session_lock(dir:std.os.DirFd) -> Option<std.os.Fd> needs {std.os.Libc} {
+    let flags=std.os.O_RDWR|std.os.O_CREAT|std.os.o_nofollow()|std.os.O_CLOEXEC|std.os.O_NONBLOCK
+    let fd=dir.open_at_bytes(std.bytes.of_str("protonlite.lock"),flags,0o600) ?? return .None
+    let locked=try {std.os.flock(fd,.ExclusiveNonBlocking)?;true} catch {_=>false}
+    if !locked || !private_session_file(fd) {std.os.close_quiet(move fd);return .None}
+    .Some(move fd)
+}
+
+priv fn read_owner_file(dir:std.os.DirFd,name:str,limit:u64) -> std.bytes.Bytes needs {std.os.Libc} {
+    let flags=std.os.O_RDONLY|std.os.o_nofollow()|std.os.O_CLOEXEC|std.os.O_NONBLOCK
+    let fd=dir.open_at_bytes(std.bytes.of_str(name),flags,0) ?? return std.bytes.Bytes.new()
+    defer std.os.close_quiet(move fd)
+    if !private_session_file(fd) {return std.bytes.Bytes.new()}
+    let data=std.bytes.Bytes.new()
+    while data.len()<limit {
+        let n=data.read_from_fd_upto(fd,std.num.min(16384,limit-data.len())) ?? return std.bytes.Bytes.new()
+        if n==0 {return data}
+    }
+    std.bytes.Bytes.new()
+}
+
+fn session_policy(dir:std.os.DirFd) -> str needs {std.os.Libc} {
+    read_owner_file(dir,"policy.json",65537).to_str() ?? ""
+}
+
+fn session_fingerprint(raw:str) -> Option<str> {
+    let doc=obj(raw)
+    if doc.is_empty() {return .None}
+    let fp=provider_string(doc.root(),"fingerprint")
+    if fp.len()!=40 && fp.len()!=64 {return .None}
+    for b in std.bytes.of_str(fp) {
+        if !std.text.is_ascii_digit(b) && !(b>='a' && b<='f') && !(b>='A' && b<='F') {return .None}
+    }
+    .Some(move fp)
+}
+
+priv fn publish_session(dir:std.os.DirFd,name:str,encrypted:[u8],enroll:bool) -> bool needs {std.os.Libc,std.sys.Random} {
+    let random=std.sys.Random.bytes(16) ?? return false
+    let tmp=".session-${std.enc.hex_str(random.view_of())}"
+    let flags=std.os.O_WRONLY|std.os.O_CREAT|std.os.O_EXCL|std.os.o_nofollow()|std.os.O_CLOEXEC
+    let fd=dir.open_at_bytes(std.bytes.of_str(tmp),flags,0o600) ?? return false
+    let written=try {
+        std.os.write_all(fd,encrypted)?
+        std.os.sync(fd)?
+        true
+    } catch {_=>false}
+    let closed=try {std.os.close(move fd)?;true} catch {_=>false}
+    let ok=false
+    if written && closed {
+        if enroll {
+            ok=try {dir.link_at_bytes(std.bytes.of_str(tmp),dir,std.bytes.of_str(name),0)?;true} catch {_=>false}
+        } else {
+            ok=try {dir.rename_at_bytes(std.bytes.of_str(tmp),dir,std.bytes.of_str(name))?;true} catch {_=>false}
+        }
+    }
+    if enroll || !ok {dir.unlink_at(tmp,0) ?? return false}
+    if !ok {return false}
+    dir.sync() ?? return false
+    true
+}
+
+test "owner rejects session names outside a complete fingerprint" {
+    assert session_fingerprint(r#"{"fingerprint":"0123456789012345678901234567890123456789"}"#).is_some()
+    assert session_fingerprint(r#"{"fingerprint":"012345678901234567890123456789012345678/"}"#).is_none()
+    assert session_fingerprint(r#"{"fingerprint":"012345678901234567890123456789012345678"}"#).is_none()
+}
