@@ -3,21 +3,13 @@ namespace proton
 extern service PrivateOwner {
     fn euid() -> u32 = "geteuid";
     fn filesystem(fd:i32,@ptr mut info:[u64]) -> i32 = "fstatfs";
-    fn read(path:[u8], mut out:[u8]) -> u64 = "vm_auth_profile_read";
-    fn publish(policy:[u8], worker:[u8]) -> i32 = "vm_auth_profile_save";
-    fn private_process() -> i32 = "vm_auth_enrollment_private";
+    fn uid() -> u32 = "getuid";
+    fn limit(resource:i32,limit:NoCore) -> i32 = "setrlimit";
     fn line(field:u64, mut out:[u8]) -> u64 = "vm_auth_secret_line";
     fn fixture() -> i32 = "vm_auth_fixture_input";
     fn human(url:[u8],expires:u64) -> i32 = "vm_auth_human";
-    fn prior(fp:[u8]) -> i32 = "vm_auth_prior_record";
 }
 
-fn private_profile(path:str) -> str needs { PrivateOwner } {
-    let data=std.bytes.Bytes.zeroed(65536)
-    let n=PrivateOwner.read(path,mut data.slice_mut(0,65536))
-    if n==0 || n>=65536 { return "" }
-    data.to_str_range(0,n) ?? ""
-}
 
 fn private_secret(field:u64) -> Option<str> needs { PrivateOwner } {
     let data=std.bytes.Bytes.zeroed(2049)
@@ -176,7 +168,7 @@ fn prepare_owner(args:Vec<str>,dir:str) -> bool needs { std.os.Libc, std.sys.Ran
         if old=="" {return false}
     } else if !dav && (args.len()!=2 || args[0]!="--init") {return false}
     let .Some(files)=prepared_files(private_profile(args[1]),old,uid.to_u64(),nonce,dav) else {return false}
-    PrivateOwner.publish(files.policy,files.worker)==1
+    publish_profile(dir,files)
 }
 
 test "migration rotates IPC binding, preserves senders, rejects elevation and secrets" {

@@ -8,7 +8,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.os.Libc, std.sys.Env, std.sys.Ran
         let candidate=args.len()==3 && args[0]=="--dav-candidate"
         let dav_server=args.len()==1 && args[0]=="--serve-dav"
         if !args.is_empty() {
-            if PrivateOwner.private_process()!=1 || std.sys.Env.var("VULTIMAIL_AUTH_ENROLL").is_some() { return 2 }
+            if !owner_private_process() || std.sys.Env.var("VULTIMAIL_AUTH_ENROLL").is_some() { return 2 }
             if !login && !inspect && !candidate && !dav_server {
                 let dir=std.sys.Env.var("VULTIMAIL_AUTH_DIR") ?? ""
                 return if prepare_owner(args,dir) { 0 } else { 2 }
@@ -29,7 +29,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.os.Libc, std.sys.Env, std.sys.Ran
             let renew=login && args[0]=="--renew-login"
             if login {
                 let policy=obj(raw)
-                let prior=PrivateOwner.prior(provider_string(policy.root(),"fingerprint"))
+                let prior=prior_record(std.sys.Env.var("VULTIMAIL_AUTH_DIR") ?? "",provider_string(policy.root(),"fingerprint"))
                 if prior<0 || renew!=(prior==1) {return 2}
             }
             return if enroll(mut account,login,renew) { 0 } else { 5 }

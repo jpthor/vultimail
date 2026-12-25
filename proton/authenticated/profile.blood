@@ -1,0 +1,81 @@
+namespace proton
+
+@repr(C)
+struct NoCore { soft:u64=0, hard:u64=0 }
+
+priv fn owner_identity() -> bool needs {PrivateOwner} {
+    PrivateOwner.euid()!=0 && PrivateOwner.uid()==PrivateOwner.euid()
+}
+
+fn owner_private_process() -> bool needs {PrivateOwner} {
+    owner_identity() && PrivateOwner.limit(4,NoCore {})==0
+}
+
+priv fn owner_stat(st:std.sys.CStat,dir:bool) -> bool needs {PrivateOwner} {
+    if !owner_identity() || std.sys.stat_uid(st)!=PrivateOwner.euid() {return false}
+    if dir {return std.sys.stat_mode(st)==0o040700}
+    std.sys.stat_mode(st)==0o100600 && std.sys.stat_nlink(st)==1
+}
+
+fn private_profile(path:str) -> str needs {PrivateOwner,std.os.Libc} {
+    if !path.starts_with("/") || path.len()>=4096 || path.contains("\x00") {return ""}
+    let fd=std.os.open(path,std.os.O_RDONLY|std.os.o_nofollow()|std.os.O_NONBLOCK|std.os.O_CLOEXEC,0) ?? return ""
+    defer std.os.close_quiet(move fd)
+    if !owner_stat(fd.fstat() ?? return "",false) {return ""}
+    let data=std.bytes.Bytes.zeroed(65536)
+    let used=0u64
+    while used<data.len() {
+        let n=std.os.read(fd,mut data.slice_mut(used,65536)) ?? return ""
+        if n==0 {return data.to_str_range(0,used) ?? ""}
+        used+=n
+    }
+    ""
+}
+
+priv fn publish_file(dir:std.os.DirFd,name:str,data:str) -> bool needs {PrivateOwner,std.os.Libc} {
+    let flags=std.os.O_WRONLY|std.os.O_CREAT|std.os.O_EXCL|std.os.O_CLOEXEC|std.os.o_nofollow()
+    let fd=dir.open_at_bytes(std.bytes.of_str(name),flags,0o600) ?? return false
+    let ok=try {
+        if owner_stat(fd.fstat()?,false) {
+            std.os.write_all(fd,std.bytes.of_str(data))?
+            std.os.sync(fd)?
+            true
+        } else {false}
+    } catch {_=>false}
+    let closed=try {std.os.close(move fd)?
+        true} catch {_=>false}
+    if ok && closed {return true}
+    dir.unlink_at(name,0) ?? return false
+    false
+}
+
+// Publish worker first. Only policy presence permits owner startup.
+fn publish_profile(path:str,files:OwnerFiles) -> bool needs {PrivateOwner,std.os.Libc} {
+    if files.policy=="" || files.policy.len()>=65536 || files.worker.len()>=65536 {return false}
+    let dir=std.os.DirFd.open_dir_nofollow(path) ?? return false
+    defer dir.close_quiet()
+    if !owner_stat(dir.borrow().fstat() ?? return false,true) {return false}
+    let cur=std.os.DirCursor.new()
+    let buf=std.bytes.Bytes.new()
+    if (cur.next(dir,mut buf,16384) ?? return false).is_some() {return false}
+    if files.worker!="" && !publish_file(dir,"worker.json",files.worker) {return false}
+    if !publish_file(dir,"policy.json",files.policy) {
+        if files.worker!="" {dir.unlink_at("worker.json",0) ?? return false}
+        return false
+    }
+    (std.os.Libc.fsync(dir.raw_fd()) ?? -1)==0
+}
+
+// Only inspect the existing encrypted record while holding the owner lock.
+fn prior_record(path:str,fp:str) -> i32 needs {PrivateOwner,std.os.Libc} {
+    if !path.starts_with("/") || (fp.len()!=40 && fp.len()!=64) {return -1}
+    for c in std.bytes.of_str(fp) {
+        if !std.text.is_ascii_digit(c) && !(c>='a' && c<='f') && !(c>='A' && c<='F') {return -1}
+    }
+    let dir=std.os.DirFd.open_dir_nofollow(path) ?? return -1
+    defer dir.close_quiet()
+    if !owner_stat(dir.borrow().fstat() ?? return -1,true) {return -1}
+    let st=try {dir.fstatat("protonlite-session.$fp.gpg",std.os.AT_SYMLINK_NOFOLLOW)?}
+        catch {e=>return if e.code==std.os.ENOENT {0} else {-1}}
+    if owner_stat(st,false) {1} else {-1}
+}

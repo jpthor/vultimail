@@ -59,6 +59,8 @@ done
 for file in ../authenticated/*.h; do cp "$file" "$stage/"; done
 if "$mock"; then
     out="$out-mock"
+    cp upload_mock.c "$stage/"
+    sources="$sources, \"upload_mock.c\""
     cp mock.c "$stage/https.c"
     (cd ../crypto && GOFLAGS= GOWORK=off go build -mod=readonly -tags vmfixture -buildmode=c-archive -o "$outdir/libvmcryptomock.a" .)
     cp ../build/libvmcryptomock.{a,h} "$stage/"
@@ -77,7 +79,7 @@ Package {
     version: "0.1.0"
     entry: "proton.main"
     ffi: .Some { value: Ffi {
-        symbols: ["vm_proton_https", "vm_proton_finish", "vm_auth_*", "vultimail_proton_call", "geteuid", "fstatfs", "memcpy", "free", "memset_s", "explicit_bzero"]
+        symbols: ["vm_proton_https", "vm_proton_finish", "vm_auth_*", "vultimail_proton_call", "getuid", "setrlimit", "geteuid", "fstatfs", "memcpy", "free", "memset_s", "explicit_bzero"]
         common: Link { c_sources: [$sources], include_dirs: ["."], lib_dirs: ["."], libs: [$libs] }
         macos: Link { frameworks: ["CoreFoundation", "Security"], libs: ["resolv"] }
         linux: Link { libs: ["pthread","dl"] }
