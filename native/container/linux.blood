@@ -146,12 +146,22 @@ fn local_filter(arch:std.os.CpuArch) -> Vec<u64> {
         instruction(0x06,0,0,0x7fff0000),    // allow
     ]
 }
+// Materialize the exact filter passed to prctl before fork. The parent owns
+// this allocation until spawn returns. The forked child retains its own copy
+// until the kernel installs it and execve replaces the address space.
+fn allocate_filter(filter:Vec<u64>) -> std.ffi.MutPtr<u64> needs {std.Unsafe,Linux} {
+    let code=Linux.allocate(filter.len()*8)
+    if !code.is_null() {
+        for i in 0u64..filter.len() {code.write_at(i,filter[i])}
+    }
+    code
+}
 fn spawn(fd:i32,cfg:Listener) -> i32 needs {std.Unsafe,Linux,std.os.Libc} {
     if fd<3 || fd==cfg.snapshot || cfg.credentials.is_empty() || cfg.credentials.len()>4000 ||
        cfg.mcp!=(cfg.snapshot>=3) || cfg.mcp!=(Linux.euid()==0) {return -1}
     let arch=std.os.host_arch_raw() ?? return -1
     let filter=local_filter(arch)
-    let code=Linux.allocate(filter.len()*8)
+    let code=allocate_filter(filter)
     if code.is_null() {return -1}
     defer Linux.release(code)
     let program=Program {count:filter.len().to_u16(),code:code.raw()}

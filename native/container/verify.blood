@@ -105,3 +105,15 @@ test "both worker seccomp programs deny network sockets and alternate syscall AB
         assert filter_result(code,arch,socket|0x40000000,1)==0x00050001
     }
 }
+
+test "supervisor passes the generated instructions to the kernel intact" {
+    provide {std.Unsafe,Linux} {
+        for arm in [true,false] {
+            let words=local_filter(if arm {.Aarch64} else {.X86_64})
+            let memory=allocate_filter(words)
+            assert !memory.is_null()
+            defer Linux.release(memory)
+            for i in 0u64..words.len() {assert memory.read_at(i)==words[i]}
+        }
+    }
+}
