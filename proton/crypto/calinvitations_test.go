@@ -176,3 +176,48 @@ func TestCalendarInvitations(t *testing.T) {
 		t.Fatal("recurrence lost wall clock")
 	}
 }
+
+func TestPlainCalendarWrites(t *testing.T) {
+	const sender = "fixture@example.invalid"
+	policy := record{"calendar_id": "fixture-calendar", "worker_calendar": true, "worker_event_create": true, "worker_event_edit": true}
+	dir, save, call := startContactFixture(t, policy, func(write func(string, record), ring *pgp.KeyRing) {
+		pass := []byte("synthetic-pass")
+		k := fixture[*pgp.Key](t)(pgp.GenerateKey("calendar", sender, "x25519", 0))
+		defer k.ClearPrivateParams()
+		locked := fixture[*pgp.Key](t)(k.Lock(pass))
+		write("bootstrap.json", record{"Code": 1000, "Members": []record{{"AddressID": "addr", "ID": "member"}}, "Keys": []record{{"ID": "k", "CalendarID": "fixture-calendar", "PrivateKey": fixture[string](t)(locked.Armor()), "Primary": 1, "Active": 1}}, "Passphrase": record{"MemberPassphrases": []record{{"MemberID": "member", "Passphrase": driveWrap(ring, pass, nil), "Signature": driveSign(ring, pass)}}}})
+
+	})
+	save("event_sync.json", record{"Code": 1001, "Responses": []record{{"Response": record{"Code": 1000, "Event": record{"ID": "e1"}}}}})
+	for _, tc := range []struct {
+		op   string
+		args record
+	}{
+		{"create_event", record{"calendar": "default", "title": "Test", "start": "20261224T100000Z", "end": "20261224T103000Z"}},
+		{"create_event", record{"calendar": "default", "title": "Test", "start": "20261224T100000", "end": "20261224T103000", "timezone": "Asia/Dubai"}},
+		{"save_event", record{"calendar": "default", "path": "", "etag": "", "icalendar": "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:fixture\r\nDTSTAMP:20261224T090000Z\r\nDTSTART:20261224T100000Z\r\nDTEND:20261224T103000Z\r\nSUMMARY:Test\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"}},
+	} {
+		if got := call(tc.op, tc.args); got["path"] == nil {
+			t.Errorf("%s failed: %v", tc.op, got)
+		}
+		if err := os.Remove(filepath.Join(dir, "event_sync.request")); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	plain := record{"calendar": "default", "title": "Test", "start": "20261224T100000Z", "end": "20261224T103000Z"}
+	save("event_sync.json", record{"Code": 1001, "Responses": []record{{"Response": record{"Code": 2222, "Error": "private"}}}})
+	if got := call("create_event", plain); got["write_error"] != "calendar-sync" || got["code"] != float64(2222) || len(got) != 3 {
+		t.Fatalf("unsafe sync failure: %v", got)
+	}
+	if err := os.Remove(filepath.Join(dir, "event_sync.request")); err != nil {
+		t.Fatal(err)
+	}
+	bootstrap := mailRecord(t, dir, "bootstrap.json")
+	bootstrap["CalendarID"] = "different"
+	save("bootstrap.json", bootstrap)
+	if got := call("create_event", plain); got["write_error"] != "calendar-member-or-key" {
+		t.Fatal("conflicting binding accepted", got)
+	}
+	noMailMutation(t, dir, "event_sync")
+}

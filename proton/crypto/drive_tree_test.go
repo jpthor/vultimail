@@ -174,8 +174,20 @@ func TestDriveTree(t *testing.T) {
 		t.Fatal("directory rename guard")
 	}
 	batch := func(id string) {
-		write(key(remove), record{"Code": 1001, "Responses": []record{{"ID": id, "Response": record{"Code": 1000}}}})
+		write(key(remove), record{"Code": 1001, "Responses": []record{{"ID": id, "Response": record{"Code": 1000, "Error": nil}}}})
 	}
+	write(key(remove), record{"Code": 1001, "Responses": []record{{"LinkID": "F", "Response": record{"Code": 2011, "Error": "private"}}}})
+	failure := call("delete_directory", record{"path": "Folder", "confirm_path": "Folder", "etag": folderTag})
+	if failure["write_error"] != "drive-acknowledgement" || failure["code"] != float64(2011) || len(failure) != 3 {
+		t.Fatalf("unsafe deletion response: %v", failure)
+	}
+	capture(remove)
+	write(key(remove), record{"Code": 0, "HTTP": 422, "Responses": []record{{"LinkID": "D", "Response": record{"Code": 1000}}}})
+	failure = call("delete_resource", record{"service": "drive", "path": "sample.txt", "etag": tag})
+	if failure["write_error"] != "drive-delete" || failure["http"] != float64(422) || len(failure) != 3 {
+		t.Fatalf("unsafe status: %v", failure)
+	}
+	capture(remove)
 	batch("F")
 	if call("delete_directory", record{"path": "Folder", "confirm_path": "Folder", "etag": folderTag})["deleted_tree"] != "Folder" {
 		t.Fatal("delete tree")

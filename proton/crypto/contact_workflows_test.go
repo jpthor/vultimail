@@ -277,3 +277,25 @@ func TestContactIndexSearchBeforeDisplayLimit(t *testing.T) {
 		t.Fatal("index search failed display or metadata boundary")
 	}
 }
+
+func TestTypedContactCreate(t *testing.T) {
+	dir, write, call := startContactFixture(t, record{"contacts": true, "worker_contacts": true, "contact_grants": []string{"contact_create"}})
+	args := record{"name": "Lee, Test", "email": "lee@example.invalid"}
+	write("contact_bulk.json", record{"Code": 1001, "Responses": []record{{"Response": record{"Code": 1000, "Contact": record{"ID": "new"}}}}})
+	if got := call("create_contact", args); got["created"] != true {
+		t.Fatalf("typed create: %v", got)
+	}
+	raw := fixture[[]byte](t)(os.ReadFile(filepath.Join(dir, "contact_bulk.request")))
+	for _, want := range []string{"UID:protonlite-", "item1.EMAIL;PREF=1:lee@example.invalid"} {
+		if !bytes.Contains(raw, []byte(want)) {
+			t.Errorf("missing legacy card field %s", want)
+		}
+	}
+	if err := os.Remove(filepath.Join(dir, "contact_bulk.request")); err != nil {
+		t.Fatal(err)
+	}
+	write("contact_bulk.json", record{"Code": 1001, "Responses": []record{{"Response": record{"Code": 2001, "Error": "private"}}}})
+	if got := call("create_contact", args); got["contact_error"] == nil || got["code"] != float64(2001) {
+		t.Fatalf("lost category: %v", got)
+	}
+}

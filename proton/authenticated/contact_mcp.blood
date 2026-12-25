@@ -56,7 +56,7 @@ fn contact_mcp(mut a:Account,op:str,args:std.json.DocNode) -> str needs { Vault,
         if a.fetch_error!="" {return a.fetch_error.clone()}
         return r#"{"contact_error":"ProtonError"}"#
     }
-    if op=="save_contact" || op=="create_contacts" {
+    if op=="create_contact" || op=="save_contact" || op=="create_contacts" {
         if a.fetch_error!="" {return a.fetch_error.clone()}
         return r#"{"contact_error":"ContactValidation"}"#
     }
@@ -101,9 +101,10 @@ fn contact_dispatch(mut a:Account,op:str,args:std.json.DocNode) -> str needs { V
         let name=provider_string(args,"name")
         let email=provider_string(args,"email")
         if !contact_value(name,400) || !address_allowed(email) {return "null"}
-        let uid=owner_nonce() ?? return "null"
-        let body="BEGIN:VCARD\r\nVERSION:4.0\r\nUID:$uid\r\nFN:${contact_escape(name)}\r\nEMAIL:$email\r\nEND:VCARD\r\n"
+        let uid=creation_uuid() ?? return "null"
+        let body="BEGIN:VCARD\r\nVERSION:4.0\r\nUID:protonlite-$uid\r\nFN:${contact_escape(name)}\r\nitem1.EMAIL;PREF=1:$email\r\nEND:VCARD\r\n"
         let created=obj(contact_create_cards(mut a,[move body],false))
+        if !created.is_empty() && created.root().get("contact_error").is_some() {return created.root().encode()}
         if created.is_empty() || provider_string(created.root(),"path")=="" {return "null"}
         return r#"{"created":true}"#
     }

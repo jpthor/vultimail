@@ -145,7 +145,7 @@ fn selected_request(mut a: Account,op:str,args:std.json.DocNode,worker:bool) -> 
         if op=="rsvp_event" {return respond_event(mut a,args)}
         if caladmin_op(op) && a.worker_calendar_admin && a.worker_calendar && a.worker_event_edit {return caladmin(mut a,op,args)}
         if op=="get_event" || op=="read_event" || op=="search_events" || op=="check_availability" ||
-            op=="create_event" || op=="update_event" || op=="delete_event" || (op=="delete_resource" && provider_string(args,"service")=="calendar") {
+            op=="create_event" || op=="save_event" || op=="update_event" || op=="delete_event" || (op=="delete_resource" && provider_string(args,"service")=="calendar") {
             return event_ops(mut a,op,args)
         }
         if op=="bound_calendar" && calendar_mcp_op(args,worker) { return calendar_mcp(mut a,args) }

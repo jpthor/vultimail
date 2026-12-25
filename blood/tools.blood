@@ -8,7 +8,7 @@ fn proton_call(scope: Scope, path: str, op: str, fields: str, seconds: u64) -> s
     let payload = "[${std.json.encode(scope.token)},${std.json.encode(op)},$fields]"
     let start = std.perf.now_ns()
     let reply = exchange(path, scope.uid, payload, seconds)
-    if op == "read_contact" || op == "create_contacts" || op == "save_contact" ||
+    if op == "read_contact" || op == "create_contact" || op == "create_contacts" || op == "save_contact" ||
         (op == "contacts" && fields.contains("\"records\":true")) {
         if reply.trim() == "null" { return r#"{"contact_error":"MissingReply"}"# }
         if reply == "" && std.perf.now_ns() - start >= seconds * 1000000000 {
@@ -141,6 +141,7 @@ fn dispatch(scope: Scope, path: Endpoints, name: str, input: std.json.DocNode) -
             scope.grants.contains("send") || scope.grants.contains("attachments")
         if !metadata_only(obj, handles) { return "" }
     }
+    if obj.get("write_error").is_some() { return mutation_error(obj) }
     if obj.get("contact_error").is_some() { return contact_error(op, obj) }
     with_notice(obj)
 }

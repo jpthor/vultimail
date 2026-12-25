@@ -18,7 +18,7 @@ fn contact_error(op: str, obj: std.json.DocNode) -> str {
             else { "provider" }
         return "Contact read failed ($reason)."
     }
-    if op != "save_contact" && op != "create_contacts" { return "" }
+    if op != "create_contact" && op != "save_contact" && op != "create_contacts" { return "" }
     let known: Vec<str> = ["ContactConflict", "ContactValidation", "ContactCreateError", "APIError",
         "ProtonError", "ValueError", "KeyError", "ReadTimeout", "ConnectTimeout", "ConnectionError",
         "Deadline", "SocketTimeout", "MissingReply"]
@@ -54,4 +54,31 @@ test "untrusted contact diagnostics are sanitized and retain recovery details" {
     let doc = std.json.Doc.parse(r#"{"contact_error":"private","http":429,"retry_after":20,"total":3,"acknowledged":1,"unconfirmed":[2,3]}"#)?
     assert contact_error("read_contact", doc.root()) == "Contact read throttled (retry after 20s)."
     assert contact_error("create_contacts", doc.root()) == "Contact write unconfirmed (Unknown, HTTP 429, retry after 20s, 1/3 requests acknowledged, unconfirmed 2/3). Inspect before retrying."
+}
+
+fn mutation_error(obj:std.json.DocNode) -> str {
+    let reason=match string_field(obj,"write_error") {
+        "calendar-bootstrap" => "calendar bootstrap",
+        "calendar-member-or-key" => "calendar membership or key",
+        "calendar-validation" => "calendar validation or signing",
+        "calendar-sync" => "calendar sync",
+        "drive-transport" => "Drive transport",
+        "drive-delete" => "Drive delete",
+        "drive-acknowledgement" => "Drive acknowledgement",
+        _ => "unknown",
+    }
+    let detail="Write unconfirmed ($reason"
+    let http=number(obj,"http",0)
+    let code=number(obj,"code",0)
+    if http>=400 && http<=599 {detail.push(", HTTP $http")}
+    if code>0 && code<1000000 && code!=1000 && code!=1001 {detail.push(", Proton code $code")}
+    detail.push("). Verify state before retrying.")
+    detail
+}
+
+test "write failures expose only fixed categories and bounded codes" {
+    let bad=std.json.Doc.parse(r#"{"write_error":"private","http":999,"code":1000000}"#)?
+    assert mutation_error(bad.root())=="Write unconfirmed (unknown). Verify state before retrying."
+    let ok=std.json.Doc.parse(r#"{"write_error":"calendar-sync","http":422,"code":2011,"Error":"private"}"#)?
+    assert mutation_error(ok.root())=="Write unconfirmed (calendar sync, HTTP 422, Proton code 2011). Verify state before retrying."
 }

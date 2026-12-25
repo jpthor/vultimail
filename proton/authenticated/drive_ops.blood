@@ -121,15 +121,15 @@ fn drive_success(raw: str, id: str) -> bool {
     let doc=obj(raw)
     if doc.is_empty() {return false}
     let root=doc.root()
-    if root.get("Error").is_some() {return false}
+    if provider_error_present(root) {return false}
     let .Some(rows)=root.get("Responses") else {return unsigned_arg(root,"Code",0)==1000}
     if !rows.is_array() || rows.len()!=1 {return false}
     let .Some(row)=rows.at(0) else {return false}
-    if row.get("Error").is_some() {return false}
+    if provider_error_present(row) {return false}
     if row.get("ID").is_some() && provider_string(row,"ID")!=id {return false}
     if row.get("LinkID").is_some() && provider_string(row,"LinkID")!=id {return false}
     let .Some(reply)=row.get("Response") else {return false}
-    reply.get("Error").is_none() && unsigned_arg(reply,"Code",0)==1000
+    !provider_error_present(reply) && unsigned_arg(reply,"Code",0)==1000
 }
 
 test "Drive checks the acknowledged link and rejects embedded errors" {

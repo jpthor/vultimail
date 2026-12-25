@@ -259,3 +259,38 @@ fn bind_session(mut a: Account) -> bool needs { Vault, ProtonCurl, std.sys.Rando
     if probe.status == 401 { return rotate(mut a) }
     bind_identity(mut a,probe)
 }
+
+// Typed creates follow the legacy vCard and iCalendar UID formats.
+// This identifier is never used as an access token.
+fn creation_uuid() -> Option<str> needs { std.sys.Random } {
+    let raw=owner_nonce() ?? return .None
+    let variant=match raw.byte(16) {
+        48 | 49 | 50 | 51 => "8",
+        52 | 53 | 54 | 55 => "9",
+        56 | 57 | 97 | 98 => "a",
+        _ => "b",
+    }
+    .Some("${raw[0..8]}-${raw[8..12]}-4${raw[13..16]}-$variant${raw[17..20]}-${raw[20..32]}")
+}
+
+fn provider_error_present(row:std.json.DocNode) -> bool {
+    let .Some(err)=row.get("Error") else {return false}
+    !err.is_null() && (err.as_str() ?? "invalid")!=""
+}
+
+// Never propagate provider text, identifiers or submitted data into MCP errors.
+fn write_failure(stage:str, status:u64, raw:str) -> str {
+    let code=0u64
+    let doc=obj(raw)
+    if !doc.is_empty() {
+        code=unsigned_arg(doc.root(),"Code",0)
+        if (code==1000 || code==1001) && doc.root().get("Responses") is .Some(rows) &&
+           rows.is_array() && rows.len()==1 && rows.at(0) is .Some(row) &&
+           row.get("Response") is .Some(res) {
+            code=unsigned_arg(res,"Code",0)
+        }
+    }
+    if code>=1000000 || code==1000 || code==1001 {code=0}
+    let http=if status>=400 && status<=599 {status} else {0u64}
+    "{\"write_error\":${quoted(stage)},\"http\":$http,\"code\":$code}"
+}

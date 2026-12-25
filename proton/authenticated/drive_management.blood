@@ -192,7 +192,14 @@ fn drive_manage_tree(mut a:Account,op:str,args:std.json.DocNode) -> str needs { 
         let route="/drive/shares/${item.parent.share}/folders/${item.parent.id}/delete_multiple"
         let raw=drive_api(mut a,route,"POST","{\"LinkIDs\":[${quoted(item.row.id)}]}")
         let doc=obj(raw)
-        if doc.is_empty() || doc.root().get("Responses").is_none() || !drive_success(raw,item.row.id) {return "null"}
+        if doc.is_empty() {return write_failure("drive-transport",0,"")}
+        let code=unsigned_arg(doc.root(),"Code",0)
+        if code!=1000 && code!=1001 {
+            return write_failure("drive-delete",unsigned_arg(doc.root(),"HTTP",0),raw)
+        }
+        if doc.root().get("Responses").is_none() || !drive_success(raw,item.row.id) {
+            return write_failure("drive-acknowledgement",0,raw)
+        }
         let key=if directory {"deleted_tree"} else {"deleted"}
         return "{\"$key\":${quoted(path)}}"
     }

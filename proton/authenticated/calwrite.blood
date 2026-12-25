@@ -165,7 +165,9 @@ priv fn component_in_zone(text:str,uid:str,address:str,previous:bool,sequence:u6
 }
 
 priv fn cal_keys(a: Account, bootstrap: std.json.DocNode) -> Option<(str,str)> needs { Vault } {
-    if provider_string(bootstrap,"CalendarID")!=a.calendar { return .None }
+    // A bootstrap can carry the calendar binding on the selected key.
+    let pinned=bootstrap.get("CalendarID").is_some()
+    if pinned && provider_string(bootstrap,"CalendarID")!=a.calendar { return .None }
     let .Some(members) = bootstrap.get("Members") else { return .None }
     let .Some(keys) = bootstrap.get("Keys") else { return .None }
     let addresses = obj(a.addresses)
@@ -175,7 +177,7 @@ priv fn cal_keys(a: Account, bootstrap: std.json.DocNode) -> Option<(str,str)> n
     let it = keys.elems()
     while it.next(keys) is .Some(key) {
         if unsigned_arg(key,"Active",1)!=1 || (keys.len()>1 && unsigned_arg(key,"Primary",0)!=1) { continue }
-        if cal_key!="" || (key.get("CalendarID").is_some() && provider_string(key,"CalendarID")!=a.calendar) { return .None }
+        if cal_key!="" || ((!pinned || key.get("CalendarID").is_some()) && provider_string(key,"CalendarID")!=a.calendar) { return .None }
         cal_key = provider_string(key,"PrivateKey")
     }
     let secret = calendar_secret(a,bootstrap)
@@ -246,7 +248,7 @@ priv fn cal_accepted(reply: HttpReply, ids:Vec<str>) -> bool {
     let doc = obj(reply.body)
     if doc.is_empty() { return false }
     let code = unsigned_arg(doc.root(),"Code",0)
-    if code!=1000 && code!=1001 { return false }
+    if (code!=1000 && code!=1001) || provider_error_present(doc.root()) { return false }
     let .Some(rows) = doc.root().get("Responses") else { return false }
     if !rows.is_array() || rows.len()!=ids.len() {return false}
     let seen=Set.new<str>()
@@ -259,9 +261,10 @@ priv fn cal_accepted(reply: HttpReply, ids:Vec<str>) -> bool {
 }
 
 priv fn accepted_id(row:std.json.DocNode,id:str) -> Option<str> {
+    if provider_error_present(row) {return .None}
     if row.get("ID").is_some() && id!="" && provider_string(row,"ID")!=id { return .None }
     let .Some(result) = row.get("Response") else { return .None }
-    if unsigned_arg(result,"Code",0)!=1000 || result.get("Error").is_some() { return .None }
+    if unsigned_arg(result,"Code",0)!=1000 || provider_error_present(result) { return .None }
     if result.get("Event") is .Some(event) {
         let actual = provider_string(event,"ID")
         if !valid_handle(actual) || (id!="" && id!=actual) {return .None}
@@ -293,8 +296,15 @@ fn calendar_commit(mut a: Account, args: std.json.DocNode, worker: bool, invitat
     let cal = a.calendar.clone()
     let bootstrap = fetch(mut a,"/calendar/v1/$cal/bootstrap")
     let doc = obj(bootstrap)
-    if doc.is_empty() { return CAL_LOST }
-    let .Some((member,auth)) = cal_keys(a,doc.root()) else { return CAL_LOST }
+    let report=worker && invitation.is_none() && create
+    if doc.is_empty() {
+        if report {return write_failure("calendar-bootstrap",0,"")}
+        return CAL_LOST
+    }
+    let .Some((member,auth)) = cal_keys(a,doc.root()) else {
+        if report {return write_failure("calendar-member-or-key",0,"")}
+        return CAL_LOST
+    }
     a.bootstrap = bootstrap.clone()
     let generation = fixture_digest(a.access)
     let id = ""
@@ -406,7 +416,10 @@ fn calendar_commit(mut a: Account, args: std.json.DocNode, worker: bool, invitat
     if a.failed || fixture_digest(a.access)!=generation { return CAL_LOST }
     let body = "{\"MemberID\":${quoted(member)},\"Events\":[${std.text.join(batch.changes,",")}]}"
     let reply = http_write(a.uid,a.access,"PUT","/calendar/v1/$cal/events/sync",body)
-    if !cal_accepted(reply,batch.ids) { return CAL_LOST }
+    if !cal_accepted(reply,batch.ids) {
+        if report {return write_failure("calendar-sync",reply.status,reply.body)}
+        return CAL_LOST
+    }
     if !worker { return r#"{"accepted":true}"# }
     if deleting { return r#"{"deleted":true}"# }
     if !create { return "{\"path\":${quoted(path)}}" }
@@ -518,7 +531,8 @@ fn calendar_mcp(mut a: Account, args: std.json.DocNode) -> str needs {std.os.Lib
     let content = ""
     let uid = ""
     if op=="create_event" && a.worker_event_create && provider_string(fields,"calendar")==a.calendar_alias {
-        uid = owner_nonce() ?? return "null"
+        let uuid = creation_uuid() ?? return "null"
+        uid = "$uuid@proton.me"
         content = typed_create(fields,uid) ?? return "null"
     } else if op=="update_event" {
         path = provider_string(fields,"event_id")
@@ -553,10 +567,12 @@ fn calendar_mcp(mut a: Account, args: std.json.DocNode) -> str needs {std.os.Lib
     let change = obj("{\"account_identity\":\"$account\",\"calendar_identity\":\"$pin\",\"uid\":${quoted(uid)},\"path\":${quoted(path)},\"expected\":${quoted(expected)},\"content\":${quoted(content)}}")
     if change.is_empty() { return "null" }
     let result = calendar_commit(mut a,change.root(),true,.None)
+    if path=="" && result==CAL_INVALID {return write_failure("calendar-validation",0,"")}
     if result==CAL_INVALID || result==CAL_LOST || result==CAL_STALE { return "null" }
     if op=="create_event" || op=="update_event" {
         let saved = obj(result)
         if saved.is_empty() { return "null" }
+        if saved.root().get("write_error").is_some() {return result}
         let handle = provider_string(saved.root(),"path")
         if handle=="" { return "null" }
         return "{\"event_id\":${quoted(handle)},\"path\":${quoted(handle)}}"

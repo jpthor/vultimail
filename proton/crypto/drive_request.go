@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -94,6 +95,11 @@ func driveHTTP(r *Request) []byte {
 	code, body := driveTransfer(q, "https://mail.proton.me/api"+q.Route, q.Body)
 	if code == 401 && q.Method == "GET" {
 		return []byte("unauthorized")
+	}
+	// Keep errors distinct from successful replies. Only report a status
+	// for permanent deletions, never the provider message or body.
+	if q.Method == "POST" && strings.HasSuffix(q.Route, "/delete_multiple") && code >= 400 && code <= 599 {
+		return []byte(`{"Code":0,"HTTP":` + strconv.Itoa(code) + "}")
 	}
 	if code < 200 || code >= 300 || !json.Valid(body) || strings.Contains(string(body), q.Token) {
 		return nil

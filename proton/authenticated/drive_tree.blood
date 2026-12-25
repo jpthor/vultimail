@@ -28,6 +28,10 @@ fn drive_api(mut a: Account, path: str, method: str, body: str) -> str needs { V
         if doc.is_empty() { return "" }
         let code = unsigned_arg(doc.root(),"Code",0)
         if code==1000 || (method!="GET" && code==1001) { return raw }
+        if method=="POST" && path.ends_with("/delete_multiple") {
+            // The delete handler checks the batch status before inspecting acknowledgements.
+            return raw
+        }
         return ""
     }
     ""
