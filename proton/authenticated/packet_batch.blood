@@ -1,0 +1,295 @@
+namespace proton
+
+// Calendar blocks share a single session key. Contact blocks each use a
+// complete armored message. Only library handles refer to decrypted blocks.
+struct PacketBlock { encrypted:bool, data:str, signature:str }
+
+priv fn packet_parts(rows:std.json.DocNode,verify:bool,bounded:bool) -> Option<Vec<PacketBlock>> {
+    let parts:Vec<PacketBlock>=[]
+    if rows.is_null() {return .Some(move parts)}
+    if !rows.is_array() || rows.len()>3 {return .None}
+    let it=rows.elems()
+    while it.next(rows) is .Some(row) {
+        if !owner_fields(row,["Encrypted","Data","Signature"]) {return .None}
+        let encrypted=false
+        if row.get("Encrypted") is .Some(flag) {encrypted=flag.as_bool() ?? return .None}
+        let data=provider_string(row,"Data")
+        let signature=provider_string(row,"Signature")
+        if data=="" || (verify && signature=="") || (bounded && data.len()>131072) {return .None}
+        parts.push(PacketBlock {encrypted,data:move data,signature:move signature})
+    }
+    .Some(move parts)
+}
+
+priv fn packet_entries(row:std.json.DocNode,name:str,verify:bool) -> Option<Vec<PacketBlock>> {
+    let .Some(entries)=row.get(name) else {return .Some([])}
+    packet_parts(entries,verify,!verify)
+}
+
+priv fn packet_recipients(row:std.json.DocNode) -> Option<Vec<str>> {
+    let .Some(entries)=row.get("Wrap") else {return .Some([])}
+    if entries.is_null() {return .Some([])}
+    if !entries.is_array() || entries.len()>25 {return .None}
+    let keys:Vec<str>=[]
+    let it=entries.elems()
+    while it.next(entries) is .Some(item) {
+        let armor=item.as_str() ?? return .None
+        if armor=="" {return .None}
+        keys.push(armor.clone())
+    }
+    .Some(move keys)
+}
+
+priv fn packet_request(row:std.json.DocNode) -> Option<(Vec<PacketBlock>,Vec<PacketBlock>,Vec<str>)> {
+    if !owner_fields(row,["Packet","Key","Secret64","Signer","Passphrase","Passphrase64","Verify","Sign","Wrap"]) {return .None}
+    // A malformed packet must not change an edit into a new key generation.
+    if row.get("Packet") is .Some(field) && !field.is_null() && field.as_str().is_none() {return .None}
+    let verify=packet_entries(row,"Verify",true) ?? return .None
+    let sign=packet_entries(row,"Sign",false) ?? return .None
+    let wrap=packet_recipients(row) ?? return .None
+    let creating=provider_string(row,"Packet")==""
+    if creating!=verify.is_empty() || (creating && sign.is_empty()) {return .None}
+    .Some((move verify,move sign,move wrap))
+}
+
+test "packet batches verify the existing envelope before replacement or deletion" {
+    let new=obj(r#"{"Sign":[{"Data":"new"}]}"#)
+    assert packet_request(new.root()).is_some()
+    let deletion=obj(r#"{"Packet":"YQ==","Verify":[{"Data":"old","Signature":"signed"}]}"#)
+    assert packet_request(deletion.root()).is_some()
+    for bad in [r#"{"Packet":"YQ==","Sign":[{"Data":"new"}]}"#,
+                r#"{"Packet":false,"Sign":[{"Data":"new"}]}"#,
+                r#"{"Packet":"YQ==","Packet":"","Sign":[{"Data":"new"}]}"#,
+                r#"{"Verify":[{"Data":"old","Signature":"signed"}],"Sign":[{"Data":"new"}]}"#,
+                r#"{"Packet":"YQ==","Verify":[{"Data":"old"}]}"#,
+                r#"{"Sign":[{"Data":"new","Encrypted":"true"}]}"#,
+                r#"{"Sign":[{"Data":"1"},{"Data":"2"},{"Data":"3"},{"Data":"4"}]}"#] {
+        let invalid=obj(bad)
+        assert invalid.is_empty() || packet_request(invalid.root()).is_none()
+    }
+}
+
+@tag("generated")
+test "packet wrapping preserves recipient order up to 25 keys" (seed:u64,mut tape:std.Tape) {
+    let n=tape.pick(32)
+    let items:Vec<str>=[]
+    for i in 0..n {items.push("key-$i")}
+    let doc=obj("{\"Wrap\":${std.json.encode(items)}}")
+    if n<=25 {
+        let .Some(result)=packet_recipients(doc.root()) else {assert false;return}
+        assert result.len()==n
+        for i in 0..n {assert result[i]==items[i]}
+    } else {assert packet_recipients(doc.root()).is_none()}
+}
+
+priv fn packet_public_ring(p:u64,armor:str) -> u64 needs {CryptoBridge} {
+    if armor=="" {return 0}
+    let value=pgp_value(p,std.bytes.of_str(armor))
+    if value==0 {return 0}
+    let key=pgp(p,"key",value,0,0)
+    if key==0 || pgp(p,"public",key,0,0)==0 {return 0}
+    pgp(p,"ring",key,0,0)
+}
+
+priv fn packet_signature(p:u64,armor:str) -> u64 needs {CryptoBridge} {
+    if armor=="" {return 0}
+    let value=pgp_value(p,std.bytes.of_str(armor))
+    if value==0 {return 0}
+    pgp(p,"signature",value,0,0)
+}
+
+priv fn packet_signed_armor(p:u64,sig:u64) -> str needs {CryptoBridge} {
+    if sig==0 {return ""}
+    let encoded=pgp(p,"armor_sig",sig,0,0)
+    if encoded==0 {return ""}
+    pgp_text(p,encoded)
+}
+
+// A zero session selects independent armored messages, as used by contacts.
+// An existing calendar session selects binary OpenPGP data packets instead.
+priv fn packet_verify_all(p:u64,ring:u64,session:u64,parts:Vec<PacketBlock>) -> bool needs {CryptoBridge} {
+    for part in parts {
+        let sig=packet_signature(p,part.signature)
+        if sig==0 {return false}
+        let plain=0u64
+        if part.encrypted && session!=0 {
+            let body=pgp_decode(p,part.data)
+            if body==0 {return false}
+            plain=pgp(p,"open",session,body,0)
+        } else {
+            let value=pgp_value(p,std.bytes.of_str(part.data))
+            if value==0 {return false}
+            if part.encrypted {
+                let msg=pgp(p,"message",value,0,0)
+                if msg==0 {return false}
+                plain=pgp(p,"decrypt",ring,msg,0)
+            } else {plain=pgp(p,"plain",value,0,0)}
+        }
+        if plain==0 || pgp(p,"verify",ring,plain,sig)==0 {return false}
+    }
+    true
+}
+
+priv fn packet_sign_all(p:u64,ring:u64,session:u64,parts:Vec<PacketBlock>) -> str needs {CryptoBridge} {
+    let result:Vec<str>=[]
+    for part in parts {
+        let value=pgp_value(p,std.bytes.of_str(part.data))
+        if value==0 {return ""}
+        let plain=pgp(p,"plain",value,0,0)
+        if plain==0 {return ""}
+        let sig=packet_signed_armor(p,pgp(p,"sign",ring,plain,0))
+        if sig=="" {return ""}
+        let data=""
+        if !part.encrypted {data=part.data.clone()}
+        else if session==0 {
+            let msg=pgp(p,"encrypt",ring,plain,0)
+            if msg==0 {return ""}
+            let armor=pgp(p,"armor",msg,0,0)
+            if armor==0 {return ""}
+            data=pgp_text(p,armor)
+        } else {
+            let body=pgp(p,"seal",session,plain,0)
+            if body==0 {return ""}
+            data=pgp_b64(p,body)
+        }
+        if data=="" {return ""}
+        result.push("{\"Encrypted\":${part.encrypted},\"Data\":${quoted(data)},\"Signature\":${quoted(sig)}}")
+    }
+    "[${std.text.join(result,",")}]"
+}
+
+fn packet_detached(p:u64,ring:u64,raw:str,sign:bool) -> str needs {CryptoBridge} {
+    if p==0 || ring==0 || raw.len()>4194304 {return ""}
+    let doc=obj(raw)
+    if doc.is_empty() {return ""}
+    let parts=packet_parts(doc.root(),!sign,false) ?? return ""
+    if parts.is_empty() {return ""}
+    if sign {return packet_sign_all(p,ring,0,parts)}
+    if packet_verify_all(p,ring,0,parts) {"ok"} else {""}
+}
+
+priv fn packet_wrap(p:u64,recipient:u64,key:u64) -> str needs {CryptoBridge} {
+    if recipient==0 || key==0 {return ""}
+    let packet=pgp(p,"wrap",recipient,key,0)
+    if packet==0 {return ""}
+    pgp_b64(p,packet)
+}
+
+fn packet_batch(p:u64,raw:str) -> str needs {CryptoBridge} {
+    if p==0 || raw.len()>4194304 {return ""}
+    let doc=obj(raw)
+    if doc.is_empty() {return ""}
+    let row=doc.root()
+    let (verify,sign,wrap)=packet_request(row) ?? return ""
+    let calendar=provider_string(row,"Key")
+    let signer=provider_string(row,"Signer")
+    let pass=provider_string(row,"Passphrase")
+    let encoded=provider_string(row,"Passphrase64")
+    let encoded_secret=provider_string(row,"Secret64")
+    defer std.text.zeroize(mut pass)
+    defer std.text.zeroize(mut encoded)
+    defer std.text.zeroize(mut encoded_secret)
+    if calendar=="" || signer=="" || (pass=="")==(encoded=="") {return ""}
+    if encoded_secret=="" {return ""}
+    let secret=pgp_decode(p,encoded_secret)
+    if secret==0 || pgp_len(p,secret)==0 {return ""}
+    let recipient=pgp_unlock(p,calendar,secret)
+    if recipient==0 {return ""}
+    let password=if pass=="" {pgp_decode(p,encoded)} else {pgp_value(p,std.bytes.of_str(pass))}
+    if password==0 || pgp_len(p,password)==0 {return ""}
+    let ring=pgp_unlock(p,signer,password)
+    if ring==0 {return ""}
+    let key=0u64
+    let packet="null"
+    if verify.is_empty() {
+        key=pgp(p,"session",0,0,0)
+        if key==0 {return ""}
+        let created=packet_wrap(p,recipient,key)
+        if created=="" {return ""}
+        packet=quoted(created)
+    } else {
+        let previous=pgp_decode(p,provider_string(row,"Packet"))
+        if previous==0 || pgp_len(p,previous)==0 {return ""}
+        key=pgp(p,"unwrap",recipient,previous,0)
+        if key==0 || !packet_verify_all(p,ring,key,verify) {return ""}
+        if sign.is_empty() {return "verified"}
+    }
+    let wrapped:Vec<str>=[]
+    for public in wrap {
+        let value=packet_wrap(p,packet_public_ring(p,public),key)
+        if value=="" {return ""}
+        wrapped.push(move value)
+    }
+    let signed=packet_sign_all(p,ring,key,sign)
+    if signed=="" {return ""}
+    let packets=if wrapped.is_empty() {"null"} else {std.json.encode(wrapped)}
+    "{\"Signed\":$signed,\"Packet\":$packet,\"Wrapped\":$packets}"
+}
+
+// The upstream parser guarantees a single signature packet. Independently
+// require exactly one matching critical notation before verifying its signature.
+priv fn packet_critical(notes:str,context:str) -> bool {
+    let doc=obj(notes)
+    if doc.is_empty() || !doc.root().is_array() {return false}
+    let expected=std.enc.base64_str(context,.Standard)
+    let found=false
+    let it=doc.root().elems()
+    while it.next(doc.root()) is .Some(note) {
+        if provider_string(note,"Name")!="context@proton.ch" {continue}
+        if found || !provider_bool(note,"Critical") || provider_string(note,"Value")!=expected {return false}
+        found=true
+    }
+    found
+}
+
+fn packet_context(p:u64,ring:u64,op:str,req:std.json.DocNode) -> str needs {CryptoBridge} {
+    if p==0 || ring==0 || (op!="pgp_rewrap" && op!="pgp_countersign") {return ""}
+    let expected=provider_string(req,"Expected")
+    let data=provider_string(req,"Data")
+    if expected=="" || expected.len()>128 || data=="" {return ""}
+    let context=pgp_value(p,std.bytes.of_str(expected))
+    let value=pgp_value(p,std.bytes.of_str(data))
+    if context==0 || value==0 {return ""}
+    let message=pgp(p,"message",value,0,0)
+    if message==0 {return ""}
+    let split=pgp(p,"split",message,0,0)
+    if split==0 {return ""}
+    let packet=pgp(p,"key_packet",split,0,0)
+    if packet==0 {return ""}
+    let key=pgp(p,"unwrap",ring,packet,0)
+    if key==0 {return ""}
+    let material=pgp(p,"session_bytes",key,0,0)
+    if material==0 || pgp_len(p,material)!=32 {return ""}
+    let plain=pgp(p,"decrypt",ring,message,0)
+    if plain==0 {return ""}
+    let bytes=pgp(p,"binary",plain,0,0)
+    if bytes==0 || pgp_len(p,bytes)==0 || pgp(p,"utf8",bytes,0,0)==0 {return ""}
+    let sig=packet_signature(p,provider_string(req,"Signature"))
+    let remote=packet_public_ring(p,provider_string(req,"Packet"))
+    let secret=pgp(p,"plain",material,0,0)
+    if sig==0 || remote==0 || secret==0 {return ""}
+    if op=="pgp_rewrap" {
+        if pgp(p,"verify",ring,plain,sig)==0 {return ""}
+        let wrapped=packet_wrap(p,remote,key)
+        if wrapped=="" {return ""}
+        let signed=packet_signed_armor(p,pgp(p,"sign_context",ring,secret,context))
+        if signed=="" {return ""}
+        return "{\"Signature\":${quoted(signed)},\"Packet\":${quoted(wrapped)}}"
+    }
+    let notes=pgp(p,"notations",sig,0,0)
+    if notes==0 || !packet_critical(pgp_text(p,notes),expected) {return ""}
+    if pgp4(p,"verify_context",remote,secret,sig,context)==0 {return ""}
+    packet_signed_armor(p,pgp(p,"sign",ring,plain,0))
+}
+
+test "context notation is critical, unique and exact" {
+    let expected="calendar.sharing.invite"
+    let value=std.enc.base64_str(expected,.Standard)
+    let note="{\"Name\":\"context@proton.ch\",\"Critical\":true,\"Value\":\"$value\"}"
+    let other=note.replace("context@proton.ch","different")
+    assert packet_critical("[$other,$note]",expected)
+    assert !packet_critical("[$other]",expected)
+    assert !packet_critical("[$note,$note]",expected)
+    assert !packet_critical("[$note]","other.context")
+    assert !packet_critical("[${note.replace("true","false")}]",expected)
+}
