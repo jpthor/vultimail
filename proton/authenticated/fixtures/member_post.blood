@@ -1,0 +1,9 @@
+namespace proton
+fn post_member(dir:str,origin:str,proof:str) -> str needs {std.os.Libc,ProtonCurl} {
+    if origin!="https://family.example.invalid" {return ""}
+    let flags=std.os.O_WRONLY|std.os.O_CREAT|std.os.O_TRUNC|std.os.O_CLOEXEC|std.os.o_nofollow()
+    let fd=std.os.open("$dir/invite-proof",flags,0o600) ?? return ""
+    defer std.os.close_quiet(move fd)
+    std.os.write_all(fd,std.bytes.of_str(proof)) ?? return ""
+    "family-test"
+}

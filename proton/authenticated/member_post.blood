@@ -1,0 +1,4 @@
+namespace proton
+fn post_member(_dir:str,origin:str,proof:str) -> str needs {std.os.Libc,ProtonCurl} {
+    ProtonCurl.post_invite(origin,proof)
+}
