@@ -311,6 +311,19 @@ func TestGroupedContactDelete(t *testing.T) {
 	row := mailRecord(t, dir, "contact.json")
 	request := record{"contact_id": id, "snapshot": call("get_contact", record{"contact_id": id})["snapshot"]}
 	row["Contact"].(record)["ContactEmails"] = []record{{"ID": "a", "LabelIDs": []string{"grp"}}}
+	cards := row["Contact"].(record)["Cards"].([]any)
+	category := record{"Type": 0, "Signature": nil, "Data": "BEGIN:VCARD\r\nVERSION:4.0\r\nitem1.CATEGORIES:Team\r\nEND:VCARD\r\n"}
+	invalid := record{"Type": 0, "Signature": nil, "Data": strings.Replace(category["Data"].(string), "item1.CATEGORIES", "FN", 1)}
+	for _, bad := range [][]any{{cards[0], invalid}, {category}, {cards[0], category, category}, {category, cards[0], cards[0]}} {
+		row["Contact"].(record)["Cards"] = bad
+		write("contact.json", row)
+		fresh := call("get_contact", record{"contact_id": id})
+		if got := call("delete_contact", record{"contact_id": id, "snapshot": fresh["snapshot"]}); got["write_error"] != "contact-signature" {
+			t.Fatal("bad group accepted", got)
+		}
+		noMailMutation(t, dir, "contact_delete")
+	}
+	row["Contact"].(record)["Cards"] = []any{cards[1], category, cards[0]}
 	write("contact.json", row)
 	if got := call("delete_contact", request); got["write_error"] != "contact-snapshot" {
 		t.Fatal("stale group snapshot", got)

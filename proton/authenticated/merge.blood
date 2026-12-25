@@ -162,3 +162,24 @@ test "decrypted standalone event halves merge within one calendar" {
     assert merge_records([a.clone(),b.replace("UID:e", "UID:z")], true, "", "") == ""
     assert merge_records([a,b.replace("END:VEVENT","END:BAD")], true, "", "") == ""
 }
+
+// Proton stores email group membership in an unsigned Type 0 vCard.
+// It may describe categories only. Never use it for identity or signing.
+fn category_card(text:str) -> bool {
+    let .Some(part)=opened_part(text,false) else {return false}
+    if part.uid!="" || (part.version!="" && part.version!="4.0" && part.version!="3.0") {return false}
+    let found=false
+    for line in part.lines {
+        let .Some((key,value))=part_field(line) else {return false}
+        if key=="CATEGORIES" && value!="" {found=true}
+        else if key!="PRODID" {return false}
+    }
+    found
+}
+
+test "group metadata cannot supply contact identity" {
+    let text="BEGIN:VCARD\r\nVERSION:4.0\r\nitem1.CATEGORIES:Team\r\nEND:VCARD\r\n"
+    assert category_card(text)
+    assert !category_card(text.replace("item1.CATEGORIES","EMAIL"))
+    assert !category_card(text.replace("item1.CATEGORIES","UID:x\r\nCATEGORIES"))
+}

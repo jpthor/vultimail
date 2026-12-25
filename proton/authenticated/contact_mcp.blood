@@ -130,7 +130,8 @@ fn contact_dispatch(mut a:Account,op:str,args:std.json.DocNode) -> str needs { V
         if deleting {return write_failure("contact-snapshot",0,"")}
         return if op=="save_contact" {r#"{"contact_error":"ContactConflict"}"#} else {"null"}
     }
-    if !verify_card_pair(a,card.raw) {
+    let verified=if deleting {verify_delete_cards(a,card.raw)} else {verify_card_pair(a,card.raw)}
+    if !verified {
         if deleting {return write_failure("contact-signature",0,"")}
         return "null"
     }

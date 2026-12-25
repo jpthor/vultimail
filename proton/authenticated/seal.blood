@@ -116,3 +116,34 @@ fn verify_card_pair(a: Account, raw: str) -> bool needs { Vault } {
     }
     false
 }
+
+// For deletion only, verify the original signed blocks independently of
+// category metadata and array order. The snapshot still binds the entire
+// provider record, including the unsigned group card, on both reads.
+fn verify_delete_cards(a:Account,raw:str) -> bool needs {Vault} {
+    let doc=obj(raw)
+    if doc.is_empty() {return false}
+    let .Some(row)=doc.root().get("Contact") else {return false}
+    let .Some(cards)=row.get("Cards") else {return false}
+    if !cards.is_array() || cards.len()>3 || cards.len()==0 {return false}
+    let public=""
+    let hidden=""
+    let grouped=false
+    let it=cards.elems()
+    while it.next(cards) is .Some(card) {
+        match unsigned_arg(card,"Type",4) {
+            0=>{
+                if grouped || !owner_fields(card,["Type","Data","Signature"]) {return false}
+                if card.get("Signature") is .Some(sig) && !sig.is_null() && sig.encode()!="\"\"" {return false}
+                if !category_card(provider_string(card,"Data")) {return false}
+                grouped=true
+            },
+            2=>{if public!="" {return false};public=card.encode()},
+            3=>{if hidden!="" {return false};hidden=card.encode()},
+            _=>return false,
+        }
+    }
+    if public=="" {return false}
+    if hidden!="" {public.push(",$hidden")}
+    verify_card_pair(a,"{\"Contact\":{\"Cards\":[$public]}}")
+}
