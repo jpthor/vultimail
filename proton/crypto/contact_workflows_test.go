@@ -325,3 +325,42 @@ func TestGroupedContactDelete(t *testing.T) {
 		t.Fatal("wrong target")
 	}
 }
+
+func TestEmptyGroupDeletion(t *testing.T) {
+	for _, allow := range []bool{true, false} {
+		scope := record{"contacts": true, "worker_contacts": true, "contact_grants": []string{"groups", "contact_edit", "contact_details"}}
+		if allow {
+			scope["drive_root"] = "/"
+			scope["drive_grants"] = []string{"tree", "tree_write", "upload", "download", "file_edit"}
+		}
+		dir, write, call := startContactFixture(t, scope)
+		group := func() record { return call("list_contact_groups", record{})["groups"].([]any)[0].(record) }
+		old := group()
+		args := record{"service": "contact_group", "path": old["path"], "etag": old["etag"]}
+		if r := call("delete_resource", args); allow && r["write_error"] != "group-members" {
+			t.Fatal("nonempty group", r)
+		}
+		write("emails.json", record{"Code": 1000, "Total": 0, "ContactEmails": []record{}})
+		if call("delete_resource", args) != nil {
+			t.Fatal("stale snapshot")
+		}
+		args["etag"] = group()["etag"]
+		args["service"] = "contacts"
+		if call("delete_resource", args) != nil {
+			t.Fatal("wrong resource kind")
+		}
+		args["service"] = "contact_group"
+		noMailMutation(t, dir, "group_delete", "contact_delete")
+		write("group_delete.json", record{"Code": 1000})
+		write("groups_after.json", record{"Code": 1000, "Labels": []record{}})
+		r := call("delete_resource", args)
+		if allow {
+			if r["deleted"] != true || call("delete_resource", args) != nil {
+				t.Fatal("empty group delete or replay", r)
+			}
+		} else {
+			noMailMutation(t, dir, "group_delete")
+		}
+		noMailMutation(t, dir, "contact_delete", "contact_unlabel")
+	}
+}

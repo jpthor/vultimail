@@ -42,7 +42,7 @@ fn drive_handle(a: Account, folder: DriveNode, row: DriveRow) -> str {
     if row.directory {
         if !drive_permitted(a.drive_grants,"move_directory") {return ""}
     } else if row.revision=="" {return ""}
-    let fields: Vec<str> = [a.seed.clone(),a.expected.clone(),folder.share.clone(),folder.id.clone(),
+    let fields: Vec<str> = [a.seed.clone(),a.expected.clone(),folder.share.clone(),folder.volume.clone(),folder.id.clone(),
         folder.path.clone(),if row.directory {"folder"} else {"file"},row.name.clone(),row.id.clone(),row.revision.clone()]
     fixture_digest(std.json.encode(fields))
 }

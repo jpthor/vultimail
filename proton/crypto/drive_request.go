@@ -18,6 +18,8 @@ type driveWire struct {
 // endpoints receive a Proton UID/bearer token. Storage receives only a block token.
 var driveRead = regexp.MustCompile(`^/drive/shares(/[a-zA-Z0-9_=-]{1,512}(/(links/[a-zA-Z0-9_=-]{1,512}(/revisions/[a-zA-Z0-9_=-]{1,512}/verification)?|folders/[a-zA-Z0-9_=-]{1,512}/children\?Page=[0-9]{1,3}&PageSize=100|files/[a-zA-Z0-9_=-]{1,512}/revisions/[a-zA-Z0-9_=-]{1,512}\?FromBlockIndex=[0-9]{1,3}&PageSize=50))?)?$`)
 var drivePost = regexp.MustCompile(`^/drive/(blocks|shares/[a-zA-Z0-9_=-]{1,512}/(files|folders|folders/[a-zA-Z0-9_=-]{1,512}/(trash_multiple|delete_multiple)))$`)
+var driveVolumeDelete = regexp.MustCompile(`^/drive/v2/volumes/[a-zA-Z0-9_=-]{1,512}/(trash_multiple|trash/delete_multiple)$`)
+var singleLink = regexp.MustCompile(`^\{"LinkIDs":\["[a-zA-Z0-9_=-]{1,512}"\]\}$`)
 var drivePut = regexp.MustCompile(`^/drive/shares/[a-zA-Z0-9_=-]{1,512}/(links/[a-zA-Z0-9_=-]{1,512}/(rename|move)|files/[a-zA-Z0-9_=-]{1,512}/revisions/[a-zA-Z0-9_=-]{1,512})$`)
 var driveAudience = regexp.MustCompile(`^/drive/(v2/shares/[a-zA-Z0-9_=-]{1,512}/(members|invitations|external-invitations)|shares/[a-zA-Z0-9_=-]{1,512}/urls)$`)
 var driveInvite = regexp.MustCompile(`^/drive/v2/shares/[a-zA-Z0-9_=-]{1,512}/(invitations|external-invitations)$`)
@@ -78,7 +80,11 @@ func driveHTTP(r *Request) []byte {
 			return nil
 		}
 	case "POST":
-		if (!drivePost.MatchString(q.Route) && !driveInvite.MatchString(q.Route)) || len(q.Body) == 0 || q.Body[0] != '{' {
+		if driveVolumeDelete.MatchString(q.Route) {
+			if !singleLink.Match(q.Body) {
+				return nil
+			}
+		} else if (!drivePost.MatchString(q.Route) && !driveInvite.MatchString(q.Route)) || len(q.Body) == 0 || q.Body[0] != '{' {
 			return nil
 		}
 	case "DELETE":
@@ -98,7 +104,7 @@ func driveHTTP(r *Request) []byte {
 	}
 	// Keep errors distinct from successful replies. Only report a status
 	// for permanent deletions, never the provider message or body.
-	if q.Method == "POST" && strings.HasSuffix(q.Route, "/delete_multiple") && code >= 400 && code <= 599 {
+	if q.Method == "POST" && (strings.HasSuffix(q.Route, "/delete_multiple") || driveVolumeDelete.MatchString(q.Route)) && code >= 400 && code <= 599 {
 		return []byte(`{"Code":0,"HTTP":` + strconv.Itoa(code) + "}")
 	}
 	if code < 200 || code >= 300 || !json.Valid(body) || strings.Contains(string(body), q.Token) {

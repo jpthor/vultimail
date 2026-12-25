@@ -16,6 +16,14 @@ import (
 )
 
 func TestDriveBoundary(t *testing.T) {
+	for _, body := range []string{`{"LinkIDs":[]}`, `{"LinkIDs":["one","two"]}`, `{"LinkIDs":[".."]}`, `{"LinkIDs":["one"],"all":true}`} {
+		if singleLink.MatchString(body) {
+			t.Fatal("invalid deletion scope")
+		}
+	}
+	if driveVolumeDelete.MatchString("/drive/v2/volumes/V/trash") || driveVolumeDelete.MatchString("/drive/v2/volumes/../trash/delete_multiple") {
+		t.Fatal("invalid volume route")
+	}
 	if !driveStorageAllowed("https://cdn.proton.me:443/path?token=value") {
 		t.Fatal("trusted HTTPS storage refused")
 	}

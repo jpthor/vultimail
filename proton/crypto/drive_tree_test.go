@@ -173,6 +173,56 @@ func TestDriveTree(t *testing.T) {
 	if got := capture(rename); got["OriginalHash"] != "folder-hash" || string(driveOpen(owner, got["Name"].(string))) != "Changed" {
 		t.Fatal("directory rename guard")
 	}
+	// Volume-backed accounts first trash the exact reviewed link, then
+	// permanently delete that one link only on a matching acknowledgement.
+	shareFile := key("GET /drive/shares/S")
+	shareInfo := read(shareFile)
+	shareInfo["VolumeID"] = "vol"
+	write(shareFile, shareInfo)
+	trash := "POST /drive/v2/volumes/vol/trash_multiple"
+	purge := "POST /drive/v2/volumes/vol/trash/delete_multiple"
+	volumeTags := tags()
+	dirArgs := record{"path": "Folder", "confirm_path": "Folder", "etag": volumeTags["Folder"]}
+	reject("delete_directory", record{"path": "Folder", "confirm_path": "Folder", "etag": folderTag})
+	ackLink := func(route, id string, code int) {
+		write(key(route), record{"Code": 1001, "Responses": []record{{"LinkID": id, "Response": record{"Code": code}}}})
+	}
+	for _, id := range []string{"other", ""} {
+		ackLink(trash, id, 1000)
+		if got := call("delete_directory", dirArgs); got["write_error"] != "drive-trash" {
+			t.Fatal("unbound trash reply", got)
+		}
+		capture(trash)
+		noMailMutation(t, dir, key(purge), key(remove))
+	}
+	ackLink(trash, "F", 1000)
+	ackLink(purge, "F", 2501)
+	if got := call("delete_directory", dirArgs); got["write_error"] != "drive-purge" || got["code"] != float64(2501) {
+		t.Fatal("missing partial failure", got)
+	}
+	capture(trash)
+	capture(purge)
+	for _, id := range []string{"F", "D"} {
+		ackLink(trash, id, 1000)
+		ackLink(purge, id, 1000)
+		if id == "F" {
+			if call("delete_directory", dirArgs)["deleted_tree"] != "Folder" {
+				t.Fatal("volume folder delete")
+			}
+		} else if call("delete_resource", record{"service": "drive", "path": "sample.txt", "etag": volumeTags["sample.txt"]})["deleted"] != "sample.txt" {
+			t.Fatal("volume file delete")
+		}
+		for _, route := range []string{trash, purge} {
+			body := capture(route)
+			ids := body["LinkIDs"].([]any)
+			if len(body) != 1 || len(ids) != 1 || ids[0] != id {
+				t.Fatal("wrong volume scope")
+			}
+		}
+	}
+	noMailMutation(t, dir, key(remove))
+	delete(shareInfo, "VolumeID")
+	write(shareFile, shareInfo)
 	batch := func(id string) {
 		write(key(remove), record{"Code": 1001, "Responses": []record{{"ID": id, "Response": record{"Code": 1000, "Error": nil}}}})
 	}

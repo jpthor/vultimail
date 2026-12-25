@@ -120,7 +120,7 @@ fn http_write(uid: str, access: str, method: str, route: str, body: str) -> Http
     if route=="/core/v4/labels" || route=="/contacts/v4/contacts" {
         allowed=method=="POST"
     } else if route.starts_with("/core/v4/labels/") {
-        allowed=method=="PUT" && parts.len()==5 && custom_label_id(parts[4])
+        allowed=(method=="PUT" || (method=="DELETE" && body.is_empty())) && parts.len()==5 && custom_label_id(parts[4])
     } else if route=="/contacts/v4/contacts/emails/label" || route=="/contacts/v4/contacts/emails/unlabel" {
         allowed=method=="PUT"
     } else if method=="POST" && parts[1]=="mail" && parts[2]=="v4" && parts[3]=="messages" {

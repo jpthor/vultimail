@@ -3,7 +3,7 @@ namespace proton
 // A fresh traversal is rooted in the selected private share. No client
 // supplies an API identifier, storage endpoint or account credential.
 struct DriveNode {
-    share: str, address_id: str, email: str, signer: str,
+    share: str, volume:str="", address_id: str, email: str, signer: str,
     id: str, key: str, hash_key: str, shared: str = "", path: str = "",
 }
 struct DriveRow {
@@ -28,7 +28,7 @@ fn drive_api(mut a: Account, path: str, method: str, body: str) -> str needs { V
         if doc.is_empty() { return "" }
         let code = unsigned_arg(doc.root(),"Code",0)
         if code==1000 || (method!="GET" && code==1001) { return raw }
-        if method=="POST" && path.ends_with("/delete_multiple") {
+        if method=="POST" && (path.ends_with("/delete_multiple") || path.starts_with("/drive/v2/volumes/")) {
             // The delete handler checks the batch status before inspecting acknowledgements.
             return raw
         }
@@ -70,17 +70,27 @@ fn drive_root_node(mut a: Account) -> Option<DriveNode> needs { Vault, ProtonCur
     let .Some(rows)=inventory.root().get("Shares") else { return .None }
     if !rows.is_array() || rows.len()>1024 {return .None}
     let share=""
+    let volume=""
     let it=rows.elems()
     while it.next(rows) is .Some(row) {
         if unsigned_arg(row,"Type",0)!=1 {continue}
         if share!="" {return .None}
         share=provider_string(row,"ShareID")
+        if row.get("VolumeID").is_some() {
+            volume=provider_string(row,"VolumeID")
+            if !valid_handle(volume) {return .None}
+        }
         if !valid_handle(share) {return .None}
     }
     if share=="" {return .None}
     let doc=obj(drive_api(mut a,"/drive/shares/$share","GET",""))
     if doc.is_empty() || provider_string(doc.root(),"ShareID")!=share {return .None}
     let root=doc.root()
+    if root.get("VolumeID").is_some() {
+        let actual=provider_string(root,"VolumeID")
+        if !valid_handle(actual) || (volume!="" && volume!=actual) {return .None}
+        volume=actual.clone()
+    }
     let id=provider_string(root,"LinkID")
     let address_id=provider_string(root,"AddressID")
     if !valid_handle(id) || !valid_handle(address_id) {return .None}
@@ -112,7 +122,7 @@ fn drive_root_node(mut a: Account) -> Option<DriveNode> needs { Vault, ProtonCur
             if node=="" {return .None}
             let hash_key=""
             if link.get("FolderProperties") is .Some(props) { hash_key=provider_string(props,"NodeHashKey") }
-            return .Some(DriveNode {share:move share, address_id:move address_id, email:move email, signer:move signer, id:move id, key:move node, hash_key:move hash_key})
+            return .Some(DriveNode {share:move share, volume:move volume, address_id:move address_id, email:move email, signer:move signer, id:move id, key:move node, hash_key:move hash_key})
         }
     }
     .None

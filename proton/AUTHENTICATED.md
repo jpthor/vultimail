@@ -103,3 +103,16 @@ from email scheduling. Calendar identity pins and approved senders are
 checked again when processing a confirmation. See [recurrence limits](../dav-blood/README.md). Migration requires owner confirmation of the private policy.
 Keep the existing services for production until the necessary workflows
 and deployment checks are covered.
+
+## Removing a contact group
+
+Use `list_contact_groups` to review the exact group and membership.
+Only empty groups can be deleted. Changing membership requires a separate
+review and approval using `save_contact_group`. Refresh the group listing
+and any affected contact snapshots after membership changes.
+
+After explicit approval, call `delete_resource` with `service` set to
+`contact_group` and the current group `path` and `etag`. This requires
+`groups`, `contact_edit` and the existing `delete_resource` permission
+(`tree_write` and its prerequisites). The owner checks the current group
+again and verifies removal. No member contacts are deleted by this action.

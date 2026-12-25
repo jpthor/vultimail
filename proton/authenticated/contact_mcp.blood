@@ -4,7 +4,7 @@ fn contact_mcp_op(op:str,args:std.json.DocNode,worker:bool) -> bool {
     match op {
         "contacts" => (worker || args.get("export").is_some()) && provider_bool(args,"records"),
         "check_contact_account" | "read_contact" => worker,
-        "delete_resource" => provider_string(args,"service")=="contacts",
+        "delete_resource" => provider_string(args,"service")=="contacts" || provider_string(args,"service")=="contact_group",
         "get_contact" | "create_contact" | "create_contacts" | "update_contact" |
         "save_contact" | "delete_contact" | "find_duplicate_contacts" |
         "list_contact_groups" | "save_contact_group" | "merge_contacts" |
@@ -69,7 +69,13 @@ fn contact_dispatch(mut a:Account,op:str,args:std.json.DocNode) -> str needs { V
     // The generic delete tool has its own authorization, independent of
     // delete_contact. Require both that grant and the contact edit above.
     if op=="delete_resource" && (!drive_permitted(a.drive_grants,op) ||
-        provider_string(args,"service")!="contacts" || !owner_fields(args,["service","path","etag"])) {return "null"}
+        !owner_fields(args,["service","path","etag"])) {return "null"}
+    if op=="delete_resource" {
+        if provider_string(args,"service")=="contact_group" && a.contact_grants.contains("groups") {
+            return delete_empty_group(mut a,path,provider_string(args,"etag"))
+        }
+        if provider_string(args,"service")!="contacts" {return "null"}
+    }
     if op=="contacts" {return contact_records(mut a,args)}
     if op=="check_contact_account" {
         let expected=filter_fold(provider_string(args,"address"))

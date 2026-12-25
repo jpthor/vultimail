@@ -59,6 +59,8 @@ fn route(scope: Scope, name: str, args: std.json.DocNode) -> Route {
         if destination != "" && !mail_folder(scope, destination) { return denied_route() }
     }
     if name=="delete_resource" && string_field(args,"service")=="calendar" && !operation_allowed(scope,"delete_event") {return denied_route()}
+    if name=="delete_resource" && string_field(args,"service")=="contact_group" &&
+        (!operation_allowed(scope,"delete_contact") || !operation_allowed(scope,"save_contact_group")) {return denied_route()}
     if name=="delete_resource" && string_field(args,"service")=="contacts" && !operation_allowed(scope,"delete_contact") {return denied_route()}
     if name=="upload_file" && string_field(args,"etag")!="" && !operation_allowed(scope,"snapshot_file") {return denied_route()}
     let sender = string_field(args, "sender")
@@ -156,4 +158,17 @@ test "long-running operations match adapter deadlines" {
     assert operation_seconds("save_event", true, false) == 215
     assert operation_seconds("reply_all", false, false) == 215
     assert operation_seconds("list_events", false, false) == 45
+}
+
+test "group removal needs group and contact permissions in addition to resource deletion" {
+    let raw=r#"{"backend":"protonlite","protonlite":{"token":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","uid":17,"services":["contacts","drive"],"grants":["groups","contact_edit","tree","download","upload","file_edit","tree_write"]}}"#
+    let args=parse_json(r#"{"service":"contact_group","path":"opaque","etag":"snapshot"}"#)
+    let actual=parse_scope(raw)
+    assert visible(actual,"delete_resource")
+    assert route(actual,"delete_resource",args.root()).op=="delete_resource"
+    for field in [r#""groups","#,r#""contact_edit","#] {
+        let limited=parse_scope(raw.replace(field,""))
+        assert visible(limited,"delete_resource")
+        assert route(limited,"delete_resource",args.root()).op==""
+    }
 }

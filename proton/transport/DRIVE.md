@@ -113,6 +113,13 @@ explicit approval for the entire tree and repeat its exact path in
 `confirm_path`. A directory ETag identifies the directory and does not
 guard against concurrent changes to its descendants.
 
+For a volume-backed primary share, the owner first moves the reviewed link
+to Proton Trash. Only a matching successful acknowledgement permits the
+second request, which permanently deletes that same link. No request empties
+Trash. If a step fails, inspect the original folder and Proton Trash before
+taking further action. The private VultiMail Recovery folder is separate.
+Shares without a volume ID use the direct folder endpoint.
+
 ## Limits and validation
 
 Uploads must be nonempty and at most 5 MiB. The owner processes at most 999

@@ -1,7 +1,7 @@
 namespace proton
 
 struct ContactGroup {
-    name:str,id:str,
+    name:str,id:str,typed:bool=false,
     members:Vec<str> = [],
     ids:Vec<str> = [],
     bindings:Vec<str> = [],
@@ -36,7 +36,7 @@ fn contact_index(mut a:Account,duplicates:bool) -> Option<ContactIndex> needs { 
             let name=provider_string(row,"Name")
             if !custom_label_id(id) || positions.contains(id) || name=="" || unsigned_arg(row,"Type",2)!=2 {return .None}
             positions.insert(id.clone(),result.groups.len())
-            result.groups.push(ContactGroup {id:move id,name:move name})
+            result.groups.push(ContactGroup {id:move id,name:move name,typed:unsigned_arg(row,"Type",0)==2})
         }
     }
     let seen=Set.new<str>()
@@ -139,6 +139,28 @@ fn group_mutate(a:Account,id:str,verb:str,add:Vec<str>,skip:Vec<str>) -> bool ne
         if reply.status<200 || reply.status>299 || !group_committed(reply.body,chunk) {return false}
     }
     true
+}
+
+// Resolve only a previously issued group handle against a fresh Type=2
+// listing. A group delete must never detach members or delete their cards.
+fn delete_empty_group(mut a:Account,path:str,tag:str) -> str needs {Vault,ProtonCurl,std.sys.Random} {
+    let id=contact_id(a,path,"group")
+    if !custom_label_id(id) || tag.len()!=64 {return "null"}
+    let .Some(index)=contact_index(mut a,false) else {return "null"}
+    for group in index.groups {
+        if group.id!=id {continue}
+        if !group.typed || !std.crypto.ct_eq(tag,group_etag(group)) {return "null"}
+        if !group.ids.is_empty() {return write_failure("group-members",0,"")}
+        let reply=http_write(a.uid,a.access,"DELETE","/core/v4/labels/$id","")
+        if !successful(reply) || provider_error_present(obj(reply.body).root()) || !mail_committed(reply,id) {
+            return write_failure("group-delete",reply.status,reply.body)
+        }
+        let .Some(after)=contact_index(mut a,false) else {return write_failure("group-delete",0,"")}
+        for other in after.groups {if other.id==id {return write_failure("group-delete",0,"")}}
+        forget_handle(mut a,path)
+        return r#"{"deleted":true}"#
+    }
+    "null"
 }
 
 fn save_group(mut a:Account,index:ContactIndex,args:std.json.DocNode) -> str needs {Vault,ProtonCurl,std.sys.Random} {

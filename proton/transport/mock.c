@@ -49,7 +49,9 @@ uint64_t vm_proton_https(const uint8_t *uid, size_t uid_len,
         if (!EQ(token,token_len,"fixture-access") && !EQ(token,token_len,"fixture-rotated")) return 0;
         if (meta[0]) {
             const char *flag="VM_FILTER_CAPTURE";
-            if (contains(route,len,"/core/v4/labels") && (meta[0]==1 || meta[0]==2)) {
+            if (EQ(route,len,"/core/v4/labels/grp") && meta[0]==3 && !body_len) {
+                file="group_delete"; flag="VM_LABEL_CAPTURE";
+            } else if (contains(route,len,"/core/v4/labels") && (meta[0]==1 || meta[0]==2)) {
                 file=meta[0]==1?"label_create":"label_update"; flag="VM_LABEL_CAPTURE";
             } else if (create && meta[0]==1) {file="contact_bulk"; flag="VM_CONTACT_CAPTURE";}
             else if (contains(route,len,"/contacts/v4/contacts/emails/") && meta[0]==2) {
@@ -91,7 +93,12 @@ uint64_t vm_proton_https(const uint8_t *uid, size_t uid_len,
         }
         else if (EQ(route,len,"/auth/v4/2fa")) file = "totp";
         else if (EQ(route,len,"/core/v4/users")) file = "users";
-        else if (EQ(route,len,"/core/v4/labels?Type=2")) file="groups";
+        else if (EQ(route,len,"/core/v4/labels?Type=2")) {
+            file="groups";
+            char path[4096]; struct stat st;
+            int n=snprintf(path,sizeof path,"%s/group_delete.request",dir);
+            if(n>0 && (size_t)n<sizeof path && !stat(path,&st)) file="groups_after";
+        }
         else if (contains(route,len,"/contacts/v4/contacts/export?") && getenv("VM_BULK")) {
             static _Thread_local char batch[48];
             unsigned page=0;

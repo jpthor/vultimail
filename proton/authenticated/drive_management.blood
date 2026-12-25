@@ -173,6 +173,26 @@ priv fn recovery_page(mut a:Account,args:std.json.DocNode) -> str needs { Vault,
     "{\"items\":[${std.text.join(items,",")}],\"more\":${rows.len()>offset+limit}}"
 }
 
+// Never turn an ambiguous acknowledgement into a second destructive call.
+// Each volume request carries exactly the link previously bound to the ETag.
+priv fn remove_volume_link(mut a:Account,volume:str,id:str) -> str needs {Vault,ProtonCurl,std.sys.Random} {
+    let body="{\"LinkIDs\":[${quoted(id)}]}"
+    for step in ["trash_multiple","trash/delete_multiple"] {
+        let stage=if step=="trash_multiple" {"drive-trash"} else {"drive-purge"}
+        let raw=drive_api(mut a,"/drive/v2/volumes/$volume/$step","POST",body)
+        let doc=obj(raw)
+        if doc.is_empty() {return write_failure(stage,0,"")}
+        let code=unsigned_arg(doc.root(),"Code",0)
+        if (code!=1000 && code!=1001) || !drive_success(raw,id) {
+            return write_failure(stage,unsigned_arg(doc.root(),"HTTP",0),raw)
+        }
+        let .Some(rows)=doc.root().get("Responses") else {return write_failure(stage,0,"")}
+        let .Some(row)=rows.at(0) else {return write_failure(stage,0,"")}
+        if provider_string(row,"LinkID")!=id {return write_failure(stage,0,"")}
+    }
+    ""
+}
+
 fn drive_manage_tree(mut a:Account,op:str,args:std.json.DocNode) -> str needs { Vault, ProtonCurl, std.sys.Random } {
     if op=="list_drive_trash" {return recovery_page(mut a,args)}
     let path=provider_string(args,"path")
@@ -189,6 +209,12 @@ fn drive_manage_tree(mut a:Account,op:str,args:std.json.DocNode) -> str needs { 
             if !owner_fields(args,["path","etag","confirm_path"]) || path!=provider_string(args,"confirm_path") {return "null"}
         } else if !owner_fields(args,["service","path","etag"]) || provider_string(args,"service")!="drive" {return "null"}
         let .Some(item)=reviewed_link(mut a,path,tag,directory) else {return "null"}
+        let key=if directory {"deleted_tree"} else {"deleted"}
+        if item.parent.volume!="" {
+            let failure=remove_volume_link(mut a,item.parent.volume,item.row.id)
+            if failure!="" {return failure}
+            return "{\"$key\":${quoted(path)}}"
+        }
         let route="/drive/shares/${item.parent.share}/folders/${item.parent.id}/delete_multiple"
         let raw=drive_api(mut a,route,"POST","{\"LinkIDs\":[${quoted(item.row.id)}]}")
         let doc=obj(raw)
@@ -200,7 +226,6 @@ fn drive_manage_tree(mut a:Account,op:str,args:std.json.DocNode) -> str needs { 
         if doc.root().get("Responses").is_none() || !drive_success(raw,item.row.id) {
             return write_failure("drive-acknowledgement",0,raw)
         }
-        let key=if directory {"deleted_tree"} else {"deleted"}
         return "{\"$key\":${quoted(path)}}"
     }
     let directory=op=="move_directory"
