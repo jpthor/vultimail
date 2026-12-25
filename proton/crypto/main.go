@@ -146,14 +146,14 @@ func openPacket(r *Request) []byte {
 	return plain.GetBinary()
 }
 
-//export vm_auth_call
-func vm_auth_call(in *C.char, n C.size_t, out *C.char, capacity C.size_t) (result C.uint64_t) {
+//export vm_auth_result
+func vm_auth_result(in *C.char, n C.size_t, out *C.char, capacity C.size_t, limit C.uint64_t, overflow *unsafe.Pointer) (result C.uint64_t) {
 	defer func() {
 		if recover() != nil {
 			result = 0
 		}
 	}()
-	if n == 0 || n > 8<<20 || capacity > 8<<20 || out == nil || in == nil {
+	if n == 0 || n > 8<<20 || limit > 8<<20 || uint64(capacity) > uint64(limit) || overflow == nil || out == nil || in == nil {
 		return 0
 	}
 	var req Request
@@ -161,9 +161,13 @@ func vm_auth_call(in *C.char, n C.size_t, out *C.char, capacity C.size_t) (resul
 		return 0
 	}
 	b := operation(&req)
-	if len(b) == 0 || len(b) > int(capacity) {
+	if len(b) == 0 || len(b) > int(limit) {
 		return 0
 	}
-	copy(unsafe.Slice((*byte)(unsafe.Pointer(out)), len(b)), b)
+	if len(b) > int(capacity) {
+		*overflow = C.CBytes(b)
+	} else {
+		copy(unsafe.Slice((*byte)(unsafe.Pointer(out)), len(b)), b)
+	}
 	return C.uint64_t(len(b))
 }

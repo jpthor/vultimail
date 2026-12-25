@@ -81,8 +81,8 @@ fn prepare_uploads(mut a: Account, args: std.json.DocNode, bytes: u64, auth: str
 fn send_upload(a: Account, id: str, file: MailFile) -> str needs { Vault, ProtonCurl } {
     let data = "{\"Action\":\"multipart\",\"Message\":${quoted(id)},\"Name\":${quoted(file.name)},\"Mime\":${quoted(file.mime)},${file.fields}}"
     let request = "{\"op\":\"outgoing\",\"Data\":${quoted(data)}}"
-    let bytes = std.bytes.Bytes.zeroed(8388608)
-    let n = Vault.call(request,mut bytes.slice_mut(0,8388608))
+    let bytes = vault_bytes(request,8388608)
+    let n = bytes.len()
     if n==0 || n>8388608 { return "" }
     let out = std.bytes.Bytes.zeroed(65536)
     let used = ProtonCurl.upload_mail(a.uid,a.access,bytes.view_range(0,n),mut out.slice_mut(0,65536))
