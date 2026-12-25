@@ -1,0 +1,108 @@
+namespace proton
+
+const STREAM_LIMIT:u64=5242880
+
+priv fn stream_size(action:str,n:u64) -> bool {
+    match action {
+        "signed_text"=>n<=100000,
+        "detached_binary"=>n>0 && n<=STREAM_LIMIT,
+        "open"=>n>0 && n<=STREAM_LIMIT+65536,
+        "wrap"=>n==32,
+        _=>false,
+    }
+}
+
+priv fn stream_wrap(p:u64,row:std.json.DocNode) -> str needs {CryptoBridge} {
+    let public=provider_string(row,"Public")
+    if !public.starts_with("-----BEGIN PGP PUBLIC KEY BLOCK-----") {return ""}
+    let token=pgp_decode(p,provider_string(row,"Key"))
+    if token==0 || !stream_size("wrap",pgp_len(p,token)) {return ""}
+    let armor=pgp_value(p,public)
+    if armor==0 {return ""}
+    let key=pgp(p,"key",armor,0,0)
+    if key==0 || pgp(p,"public",key,0,0)==0 || pgp(p,"can_encrypt",key,0,0)==0 {return ""}
+    let recipient=pgp(p,"ring",key,0,0)
+    let session=pgp(p,"session_from",token,0,0)
+    if recipient==0 || session==0 {return ""}
+    let packet=pgp(p,"wrap",recipient,session,0)
+    if packet==0 {return ""}
+    pgp_b64(p,packet)
+}
+
+priv fn stream_open(p:u64,ring:u64,row:std.json.DocNode) -> str needs {CryptoBridge} {
+    let packet=pgp_decode(p,provider_string(row,"Packet"))
+    let data=pgp_decode(p,provider_string(row,"Data"))
+    if packet==0 || data==0 || pgp_len(p,packet)==0 || !stream_size("open",pgp_len(p,data)) {return ""}
+    let session=pgp(p,"unwrap",ring,packet,0)
+    if session==0 {return ""}
+    // The streaming reader must reach authenticated EOF within the cap.
+    let clear=pgp(p,"open_stream",session,data,STREAM_LIMIT)
+    if clear==0 || pgp_len(p,clear)>STREAM_LIMIT {return ""}
+    let encoded=pgp_b64(p,clear)
+    if encoded=="" && pgp_len(p,clear)!=0 {return ""}
+    quoted(encoded)
+}
+
+priv fn stream_ring(p:u64,req:std.json.DocNode) -> u64 needs {CryptoBridge} {
+    let armor=provider_string(req,"PrivateKey")
+    let secret=provider_string(req,"Secret64")
+    let pass=provider_string(req,"Passphrase")
+    if armor=="" || (pass=="")==(secret=="") {return 0}
+    let password=if secret=="" {pgp_value(p,pass)} else {pgp_decode(p,secret)}
+    if password==0 || pgp_len(p,password)==0 {return 0}
+    pgp_unlock(p,armor,password)
+}
+
+fn packet_stream(p:u64,req:std.json.DocNode,raw:str) -> str needs {CryptoBridge} {
+    let doc=obj(raw)
+    if p==0 || doc.is_empty() {return ""}
+    let row=doc.root()
+    let action=provider_string(row,"Action")
+    if action=="wrap" {return stream_wrap(p,row)}
+    if action!="open" && action!="signed_text" && action!="detached_binary" {return ""}
+    let ring=stream_ring(p,req)
+    if ring==0 {return ""}
+    if action=="open" {return stream_open(p,ring,row)}
+    let text=action=="signed_text"
+    let input=if text {pgp_value(p,provider_string(row,"Text"))} else {pgp_decode(p,provider_string(row,"Data"))}
+    if input==0 || !stream_size(action,pgp_len(p,input)) {return ""}
+    let plain=pgp(p,if text {"plain_text"} else {"plain"},input,0,0)
+    let session=pgp(p,"session",0,0,0)
+    if plain==0 || session==0 {return ""}
+    let packet=pgp(p,"wrap",ring,session,0)
+    let token=pgp(p,"session_bytes",session,0,0)
+    if packet==0 || token==0 || pgp_len(p,token)!=32 {return ""}
+    let key=pgp_b64(p,token)
+    if key=="" {return ""}
+    if text {
+        let signed=pgp(p,"seal_signed",session,plain,ring)
+        if signed==0 {return ""}
+        let message=pgp(p,"join",packet,signed,0)
+        if message==0 {return ""}
+        let armor=pgp(p,"armor",message,0,0)
+        if armor==0 {return ""}
+        let armored=pgp_text(p,armor)
+        let data=pgp_b64(p,signed)
+        if armored=="" || data=="" {return ""}
+        return "{\"Armored\":${quoted(armored)},\"Data\":\"$data\",\"Key\":\"$key\"}"
+    }
+    let encrypted=pgp(p,"seal",session,plain,0)
+    let detached=pgp(p,"sign",ring,plain,0)
+    if encrypted==0 || detached==0 {return ""}
+    let signature=pgp(p,"sig_bytes",detached,0,0)
+    if signature==0 {return ""}
+    let data=pgp_b64(p,encrypted)
+    let wrapped=pgp_b64(p,packet)
+    let sig=pgp_b64(p,signature)
+    if data=="" || wrapped=="" || sig=="" {return ""}
+    "{\"Data\":\"$data\",\"Packet\":\"$wrapped\",\"Signature\":\"$sig\",\"Key\":\"$key\"}"
+}
+
+test "packet stream bounds distinguish empty text, binary, ciphertext and key material" {
+    assert stream_size("signed_text",0) && !stream_size("signed_text",100001)
+    assert stream_size("detached_binary",5242880) && !stream_size("detached_binary",0)
+    assert !stream_size("detached_binary",5242881) && stream_size("open",5308416)
+    assert !stream_size("open",5308417) && !stream_size("open",0)
+    assert !stream_size("wrap",31) && stream_size("wrap",32) && !stream_size("wrap",33)
+    assert !stream_size("other",32)
+}

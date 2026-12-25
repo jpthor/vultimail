@@ -1,14 +1,10 @@
 namespace proton
 
-extern service SnapshotCrypto {
-    fn signed_packet(key:[u8],pass:[u8],data:[u8],signature:[u8],seal:u64,mut out:[u8]) -> u64 = "vm_auth_signed_packet";
-}
-
 service SnapshotIO {
     fn access(a:Account,op:str,data:str) -> str;
 }
 
-layer SnapshotIO.Local: SnapshotIO needs {std.os.Libc,std.sys.Clock,std.sys.Random,SnapshotCrypto} {
+layer SnapshotIO.Local: SnapshotIO needs {std.os.Libc,std.sys.Clock,std.sys.Random,CryptoBridge} {
     fn access(a:Account,op:str,data:str) -> str {
         if a.store.dir<0 || a.expected=="" || a.expected.len()>512 {return ""}
         let base=std.os.DirFd.from_raw(a.store.dir)
@@ -70,20 +66,16 @@ priv fn snapshot_list(dir:std.os.DirFd) -> str needs {std.os.Libc} {
     "{\"snapshots\":${std.json.encode(result)}}"
 }
 
-priv fn snapshot_packet(a:Account,data:str,sig:str,seal:bool) -> str needs {SnapshotCrypto} {
+priv fn snapshot_packet(a:Account,data:str,sig:str,seal:bool) -> str needs {CryptoBridge} {
     let doc=obj(a.users)
     if doc.is_empty() {return ""}
     let .Some(keys)=doc.root().get("Keys") else {return ""}
     let it=keys.elems()
     let limit=if seal {18000000u64} else {8388608u64}
-    let out=std.bytes.Bytes.zeroed(limit)
-    defer out.zeroize()
     while it.next(keys) is .Some(key) {
         if unsigned_arg(key,"Active",1)!=1 || (seal && unsigned_arg(key,"Primary",0)!=1) {continue}
         let private=provider_string(key,"PrivateKey")
         if private=="" {continue}
-        let n=SnapshotCrypto.signed_packet(private,a.pass,data,sig,if seal {1} else {0},mut out.slice_mut(0,limit))
-        if n>0 && n<=limit {return out.to_str_range(0,n) ?? ""}
         if seal {return ""}
     }
     ""
@@ -103,7 +95,7 @@ priv fn snapshot_publish(dir:std.os.DirFd,id:str,sealed:str) -> bool needs {std.
     true
 }
 
-priv fn snapshot_read(dir:std.os.DirFd,a:Account,id:str) -> str needs {std.os.Libc,SnapshotCrypto} {
+priv fn snapshot_read(dir:std.os.DirFd,a:Account,id:str) -> str needs {std.os.Libc,CryptoBridge} {
     if !snapshot_name(id) {return ""}
     let flags=std.os.O_RDONLY|std.os.o_nofollow()|std.os.O_NONBLOCK|std.os.O_CLOEXEC
     let fd=dir.open_at_bytes(std.bytes.of_str(id),flags,0) ?? return ""
@@ -170,4 +162,55 @@ test "recovery uses the original UTF-16 escapes and restricted snapshot names" {
     assert snapshot_name("1730000000-0123456789abcdef0123456789abcdef")
     assert !snapshot_name("1730000000-0123456789abcdef0123456789abcde/")
     assert !snapshot_name("../policy.json")
+}
+
+priv fn snapshot_size_ok(key:u64,pass:u64,data:u64,sig:u64,seal:bool,limit:u64) -> bool {
+    key>0 && key<=1048576 && pass>0 && pass<=8192 && data>0 && data<=18000000 &&
+        sig<=1048576 && (!seal || sig==0) && limit>0 && limit<=18000000
+}
+
+test "recovery bounds armored packets and rejects mixed signature modes" {
+    assert snapshot_size_ok(1048576,8192,18000000,1048576,false,8388608)
+    assert !snapshot_size_ok(1,1,1,1,true,18000000)
+    assert !snapshot_size_ok(1,1,18000001,0,true,18000000)
+    assert !snapshot_size_ok(1,1,1,1048577,false,8388608)
+    assert !snapshot_size_ok(1,1,1,0,false,0)
+    assert !snapshot_size_ok(1,8193,1,0,false,8388608)
+    assert !snapshot_size_ok(1048577,1,1,0,false,8388608)
+}
+
+// Resolve each candidate in its own arena. Only authenticated plaintext
+// may leave this scope, including older detached-signature backups.
+priv fn signed_snapshot(key:str,pass:str,data:str,sig:str,seal:bool,limit:u64) -> str needs {CryptoBridge} {
+    if !snapshot_size_ok(key.len(),pass.len(),data.len(),sig.len(),seal,limit) {return ""}
+    let p=CryptoBridge.create()
+    if p==0 {return ""}
+    defer CryptoBridge.drop(p)
+    let password=pgp_value(p,pass)
+    if password==0 {return ""}
+    let ring=pgp_unlock(p,key,password)
+    let input=pgp_value(p,data)
+    if ring==0 || input==0 {return ""}
+    let output=0u64
+    if seal {
+        let plain=pgp(p,"plain",input,0,0)
+        if plain==0 {return ""}
+        let message=pgp(p,"encrypt",ring,plain,ring)
+        if message==0 {return ""}
+        output=pgp(p,"armor",message,0,0)
+    } else {
+        let message=pgp(p,"message",input,0,0)
+        if message==0 {return ""}
+        let plain=pgp(p,"decrypt",ring,message,if sig=="" {ring} else {0})
+        if plain==0 {return ""}
+        if sig!="" {
+            let armor=pgp_value(p,sig)
+            if armor==0 {return ""}
+            let detached=pgp(p,"signature",armor,0,0)
+            if detached==0 || pgp(p,"verify",ring,plain,detached)==0 {return ""}
+        }
+        output=pgp(p,"binary",plain,0,0)
+    }
+    if output==0 || pgp_len(p,output)>limit {return ""}
+    pgp_text(p,output)
 }
