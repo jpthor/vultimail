@@ -1,6 +1,6 @@
 //go:build vmfixture
 
-// All storage calls require the isolated in-process test backend. No external
+// Packet tests require the isolated mock-linked Blood owner. No external
 // keyring, credential helper, user account or network transport is involved.
 package main
 
@@ -24,6 +24,7 @@ func fixture[T any](t *testing.T) func(T, error) T {
 }
 
 func TestPacketBridge(t *testing.T) {
+	requirePacketMock(t)
 	key := fixture[*pgp.Key](t)(pgp.GenerateKey("Synthetic", "fixture@example.invalid", "x25519", 0))
 	defer key.ClearPrivateParams()
 	ring := fixture[*pgp.KeyRing](t)(pgp.NewKeyRing(key))
@@ -78,6 +79,7 @@ func TestPacketBridge(t *testing.T) {
 }
 
 func TestMailboxDerivationAndConfirmation(t *testing.T) {
+	requirePacketMock(t)
 	salt := []byte("0123456789abcdef")
 	r := Request{Op: "derive", Password: "synthetic-password", Salt: base64.StdEncoding.EncodeToString(salt)}
 	reference := fixture[[]byte](t)(srp.MailboxPassword([]byte(r.Password), salt))

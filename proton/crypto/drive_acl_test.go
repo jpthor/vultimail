@@ -168,6 +168,7 @@ func TestDriveACL(t *testing.T) {
 }
 
 func TestDriveInvitationSigning(t *testing.T) {
+	requirePacketMock(t)
 	account := fixture[*pgp.Key](t)(pgp.GenerateKey("Creator", "creator@example.invalid", "x25519", 0))
 	recipient := fixture[*pgp.Key](t)(pgp.GenerateKey("Member", "member@example.invalid", "x25519", 0))
 	owner := fixture[*pgp.KeyRing](t)(pgp.NewKeyRing(account))
@@ -175,9 +176,16 @@ func TestDriveInvitationSigning(t *testing.T) {
 	defer owner.ClearPrivateParams()
 	defer member.ClearPrivateParams()
 	secret := []byte("synthetic-share-pass")
-	q := driveArgs{Context: "drive.share-member.inviter", Public: fixture[string](t)(recipient.GetArmoredPublicKey()), Data: driveWrap(owner, secret, nil), Hash: driveSign(owner, secret)}
+	q := struct {
+		Kind                        string
+		Node                        driveKey
+		Context, Public, Data, Hash string
+	}{Kind: "signed_rewrap", Node: driveKey{lockedFixtureKey(t, account), []byte(packetFixturePass)}, Context: "drive.share-member.inviter", Public: fixture[string](t)(recipient.GetArmoredPublicKey()), Data: driveWrap(owner, secret, nil), Hash: driveSign(owner, secret)}
+	rewrap := func() []byte {
+		return operation(&Request{Op: "pgp_packets", Data: string(fixture[[]byte](t)(json.Marshal(q)))})
+	}
 	var packet struct{ Packet, Signature []byte }
-	if json.Unmarshal(pgpSignedRewrap(owner, &q), &packet) != nil {
+	if json.Unmarshal(rewrap(), &packet) != nil {
 		t.Fatal("failed to sign invitation")
 	}
 	context := pgp.NewVerificationContext("drive.share-member.inviter", true, 0)
@@ -192,7 +200,7 @@ func TestDriveInvitationSigning(t *testing.T) {
 		t.Fatal("wrong share passphrase")
 	}
 	q.Hash = driveSign(member, secret)
-	if pgpSignedRewrap(owner, &q) != nil {
+	if rewrap() != nil {
 		t.Fatal("untrusted passphrase signature accepted")
 	}
 }

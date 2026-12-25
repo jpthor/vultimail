@@ -12,6 +12,7 @@ import (
 )
 
 func TestCalendarSeal(t *testing.T) {
+	requirePacketMock(t)
 	locked := func(name string) string {
 		k := fixture[*pgp.Key](t)(pgp.GenerateKey(name, "fixture@example.invalid", "x25519", 0))
 		defer k.ClearPrivateParams()
@@ -51,6 +52,7 @@ func TestCalendarSeal(t *testing.T) {
 }
 
 func TestCalendarGuestEnvelope(t *testing.T) {
+	requirePacketMock(t)
 	makeKey := func(name string) (*pgp.Key, string) {
 		k := fixture[*pgp.Key](t)(pgp.GenerateKey(name, name+"@example.invalid", "x25519", 0))
 		t.Cleanup(func() { k.ClearPrivateParams() })

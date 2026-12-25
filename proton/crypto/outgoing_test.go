@@ -30,6 +30,7 @@ func mailOp(t *testing.T, r Request, input streamInput) []byte {
 }
 
 func TestOutgoingBridge(t *testing.T) {
+	requirePacketMock(t)
 	own, r, _ := mailFixture(t)
 	other, _, public := mailFixture(t)
 	const text = "Fictional message ☃"
@@ -59,6 +60,7 @@ func TestOutgoingBridge(t *testing.T) {
 }
 
 func TestOutgoingAttachment(t *testing.T) {
+	requirePacketMock(t)
 	own, r, _ := mailFixture(t)
 	text := []byte("fixture\x00☃")
 	body := mailOp(t, r, streamInput{Action: "detached_binary", Data: text})

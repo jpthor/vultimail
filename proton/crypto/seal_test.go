@@ -12,6 +12,7 @@ import (
 )
 
 func TestCardSeal(t *testing.T) {
+	requirePacketMock(t)
 	key := fixture[*pgp.Key](t)(pgp.GenerateKey("Synthetic", "fixture@example.invalid", "x25519", 0))
 	defer key.ClearPrivateParams()
 	ring := fixture[*pgp.KeyRing](t)(pgp.NewKeyRing(key))
