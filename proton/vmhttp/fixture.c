@@ -1,22 +1,10 @@
 // Test-only connector to a loopback HTTPS server. Never linked into services.
 #include "vmhttp.h"
-#include <arpa/inet.h>
-#include <fcntl.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 
 static int port;
-int fixture_connect(void) {
-    struct sockaddr_in a={0};
-    a.sin_family=AF_INET;
-    a.sin_addr.s_addr=htonl(INADDR_LOOPBACK);
-    a.sin_port=htons(port);
-    int fd=socket(AF_INET,SOCK_STREAM,0);
-    if(fd<0 || connect(fd,(struct sockaddr*)&a,sizeof(a)) || fcntl(fd,F_SETFL,O_NONBLOCK)) return -1;
-    return fd;
-}
+uint16_t fixture_port(void) { return (uint16_t)port; }
 #define B(s) (const uint8_t *)s,sizeof(s)-1
 static uint64_t state[6];
 #define PERFORM(...) vm_proton_https(__VA_ARGS__,state,6)

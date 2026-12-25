@@ -17,13 +17,14 @@ if [[ " $* " == *" --check "* ]]; then
     stage=$(mktemp -d)
     trap 'rm -rf "$stage"' EXIT
     cp ./*.blood package.lock "$stage/"
-    sed 's/let fd=dial(host,until,port)/let fd=Resolver.fixture()/; /fn load_roots(/,/^}/s/if std.os.target() is .Linux/if false/' exchange.blood >"$stage/exchange.blood"
+    sed 's/let fd=dial(host,until,port)/let fd=dial("127.0.0.1",until,Resolver.fixture())/; /fn load_roots(/,/^}/s/if std.os.target() is .Linux/if false/' exchange.blood >"$stage/exchange.blood"
+    grep -Fq 'let fd=dial("127.0.0.1",until,Resolver.fixture())' "$stage/exchange.blood"
     sed '/extern service Resolver {/a\
-    fn fixture()->i32 = "fixture_connect";
+    fn fixture()->u16 = "fixture_port";
 ' dial.blood >"$stage/dial.blood"
-    sed 's/"vmhttp_\*"/"vmhttp_*", "fixture_connect"/' package.blood >"$stage/package.blood"
-    mkdir -p ../build/fixture
-    outdir=$(cd ../build/fixture && pwd)
+    sed 's/"vmhttp_\*"/"vmhttp_*", "fixture_port"/' package.blood >"$stage/package.blood"
+    mkdir "$stage/archive"
+    outdir=$(cd "$stage/archive" && pwd)
     (cd "$stage"; blood pkg fetch; blood check; blood build vmhttp --emit staticlib --rt-prefix vmhttp --release -o "$outdir/libvmhttp.a")
     flags=()
     if [[ $(uname -s) == Darwin ]]; then flags+=("-L$(brew --prefix openssl@3)/lib" -mmacosx-version-min=15.0); fi
