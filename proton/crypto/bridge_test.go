@@ -81,19 +81,13 @@ func TestMailboxDerivationAndConfirmation(t *testing.T) {
 	salt := []byte("0123456789abcdef")
 	r := Request{Op: "derive", Password: "synthetic-password", Salt: base64.StdEncoding.EncodeToString(salt)}
 	reference := fixture[[]byte](t)(srp.MailboxPassword([]byte(r.Password), salt))
-	if !bytes.Equal(operation(&r), reference[len(reference)-31:]) {
+	if !bytes.Equal(operation(&r), reference) {
 		t.Fatal("mailbox derivation mismatch")
 	}
 	for _, v := range []string{"", "!", base64.StdEncoding.EncodeToString(salt[:15])} {
 		r.Salt = v
 		if operation(&r) != nil {
 			t.Fatal("bad salt accepted")
-		}
-	}
-	for _, pair := range [][2]string{{"", ""}, {"", "test"}, {"a", "b"}, {"same", "same"}} {
-		got := operation(&Request{Op: "confirm", Expected: pair[0], Proof: pair[1]})
-		if (string(got) == "ok") != (pair[0] != "" && pair[0] == pair[1]) {
-			t.Fatal("bad confirmation decision")
 		}
 	}
 }

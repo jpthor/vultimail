@@ -6,7 +6,6 @@ package main
 */
 import "C"
 import (
-	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
 	srp "github.com/ProtonMail/go-srp"
@@ -20,9 +19,8 @@ type Request struct {
 	Op                                                        string
 	Password, Username, Modulus, Salt, ServerEphemeral        string
 	Version                                                   int
-	Expected, Proof                                           string
+	Expected                                                  string
 	PrivateKey, Passphrase, Data, Signature, Packet, Secret64 string
-	Session                                                   json.RawMessage
 }
 
 func operation(r *Request) []byte {
@@ -47,18 +45,14 @@ func operation(r *Request) []byte {
 		}
 		b, _ := json.Marshal(map[string][]byte{"ClientProof": p.ClientProof, "ClientEphemeral": p.ClientEphemeral, "Expected": p.ExpectedServerProof})
 		return b
-	case "confirm":
-		if r.Expected != "" && subtle.ConstantTimeCompare([]byte(r.Expected), []byte(r.Proof)) == 1 {
-			return []byte("ok")
-		}
 	case "derive":
 		salt, err := base64.StdEncoding.DecodeString(r.Salt)
 		if err != nil || len(salt) != 16 || r.Password == "" {
 			return nil
 		}
 		hashed, err := srp.MailboxPassword([]byte(r.Password), salt)
-		if err == nil && len(hashed) >= 31 {
-			return hashed[len(hashed)-31:]
+		if err == nil {
+			return hashed
 		}
 	case "pgp_rewrap", "pgp_countersign", "pgp_sign", "pgp_check", "unlock", "decrypt", "verify", "split", "secret":
 		return openPacket(r)

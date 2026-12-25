@@ -160,8 +160,8 @@ priv fn login_unlock(mut a: Account, password: str,mut p:LoginProgress) -> bool 
     }
     if salt.is_empty() { return false }
     p.stage="mailbox key unlock"
-    let pass = vault_call("{\"op\":\"derive\",\"Password\":${quoted(password)},\"Salt\":${quoted(salt)}}", 64)
-    if pass.len() != 31 { return false }
+    let hash = vault_call("{\"op\":\"derive\",\"Password\":${quoted(password)},\"Salt\":${quoted(salt)}}", 64)
+    let pass=mailbox_secret(hash) ?? return false
     if vault_call("{\"op\":\"unlock\",\"PrivateKey\":${quoted(private)},\"Passphrase\":${quoted(pass)}}", 16) != "ok" {
         return false
     }
@@ -258,7 +258,7 @@ priv fn enroll_attempt(mut a:Account,interactive:bool,renew:bool,mut p:LoginProg
     let auth = reply.root()
     let server = provider_string(auth, "ServerProof")
     let checks = EnrollmentChecks {}
-    checks.server = vault_call("{\"op\":\"confirm\",\"Expected\":${quoted(expected)},\"Proof\":${quoted(server)}}", 16) == "ok"
+    checks.server = confirmed_proof(expected,server)
     if !checks.server { return false }
     a.uid = provider_string(auth,"UID")
     a.access = provider_string(auth,"AccessToken")
@@ -336,4 +336,27 @@ test "verification is restricted to the provider root and one safe header value"
     assert !verification_token("x\r\nheader")
     assert !verification_token("")
     assert verification_token("opaque:/+==")
+}
+
+// Proton uses the final 31 ASCII bytes of the mailbox hash as the key
+// passphrase. Leave the hash algorithm itself to the upstream SRP library.
+priv fn mailbox_secret(hash:str) -> Option<str> {
+    if hash.len()<31 {return .None}
+    for c in std.bytes.of_str(hash) {if c<33 || c>126 {return .None}}
+    .Some(hash[hash.len()-31..hash.len()].clone())
+}
+
+priv fn confirmed_proof(expected:str,received:str) -> bool {
+    !expected.is_empty() && std.crypto.ct_eq(expected,received)
+}
+
+test "login requires a nonempty exact server proof and complete mailbox hash" {
+    assert !confirmed_proof("","")
+    assert !confirmed_proof("","test")
+    assert !confirmed_proof("proof","prooF")
+    assert !confirmed_proof("proof","proofx")
+    assert confirmed_proof("same","same")
+    let suffix="1234567890123456789012345678901"
+    assert mailbox_secret("prefix$suffix")==.Some(suffix)
+    assert mailbox_secret("short").is_none()
 }
