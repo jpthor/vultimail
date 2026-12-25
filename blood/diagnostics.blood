@@ -57,6 +57,9 @@ test "untrusted contact diagnostics are sanitized and retain recovery details" {
 }
 
 fn mutation_error(obj:std.json.DocNode) -> str {
+    if string_field(obj,"write_error")=="filter-confirmation" {
+        return "Filter confirmation expired or superseded. No change made. Only the latest filter preview can be confirmed."
+    }
     let reason=match string_field(obj,"write_error") {
         "filter-state" => "filter status or staged rule",
         "calendar-bootstrap" => "calendar bootstrap",
@@ -98,4 +101,10 @@ test "write failures expose only fixed categories and bounded codes" {
     assert mutation_error(bad.root())=="Write unconfirmed (unknown). Verify state before retrying."
     let ok=std.json.Doc.parse(r#"{"write_error":"calendar-sync","http":422,"code":2011,"Error":"private"}"#)?
     assert mutation_error(ok.root())=="Write unconfirmed (calendar sync, HTTP 422, Proton code 2011). Verify state before retrying."
+}
+
+test "stale filter confirmation is safe to explain" {
+    let doc=std.json.Doc.parse(r#"{"write_error":"filter-confirmation","Error":"sensitive"}"#)?
+    let msg=mutation_error(doc.root())
+    assert msg.contains("superseded") && msg.contains("No change made") && !msg.contains("sensitive")
 }

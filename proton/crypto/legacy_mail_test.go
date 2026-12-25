@@ -41,10 +41,21 @@ func TestFilterReview(t *testing.T) {
 	}
 	folder("folder-id")
 	delete(args, "confirmation")
+	earlier := maps.Clone(args)
+	earlier["name"] = "Older route"
+	earlier["confirmation"] = call("save_filter", earlier)["confirmation"]
+	if earlier["confirmation"] == nil {
+		t.Fatal("missing older preview")
+	}
 	preview = call("save_filter", args)
+	stale := call("save_filter", earlier)
+	noMailMutation(t, dir, "filter_check", "filter_create")
 	args["confirmation"] = preview["confirmation"]
 	if r := call("save_filter", args); r["saved"] != true {
 		t.Fatal(r)
+	}
+	if stale["write_error"] != "filter-confirmation" {
+		t.Fatal("missing stale confirmation diagnosis")
 	}
 	var created record
 	if json.Unmarshal(fixture[[]byte](t)(os.ReadFile(dir+"/filter_create.request")), &created) != nil || created["Sieve"] != preview["after"].(record)["sieve"] {

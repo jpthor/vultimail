@@ -1,7 +1,7 @@
 namespace proton
 
 // An inventory and its review live in the same serialized, account-bound
-// process. A confirmation attempt consumes the slot before any network I/O.
+// process. Only a matching token consumes the slot before network I/O.
 struct RuleReview {
     token: str = "",
     snapshot: str = "",
@@ -193,10 +193,17 @@ fn stage_paused_rule(mut a:Account,rows:std.json.DocNode,name:str,until:u64) -> 
 fn filter_action(mut a: Account, op: str, args: std.json.DocNode) -> str needs { Vault, ProtonCurl, std.sys.Random } {
     let mutating = op!="list_filters" && op!="preview_filter_matches"
     let prior = RuleReview { token:a.review.token.clone(),snapshot:a.review.snapshot.clone(),until:a.review.until }
-    if mutating { a.review=RuleReview {} }
     let token=provider_string(args,"confirmation")
     if args.get("confirmation") is .Some(value) && !value.is_str() { return "null" }
-    if token!="" && (!mutating || std.perf.now_ns()>=prior.until || !std.crypto.ct_eq(token,prior.token)) { return "null" }
+    if token!="" {
+        if !mutating || prior.token=="" { return "null" }
+        if std.perf.now_ns()>=prior.until {
+            a.review=RuleReview {}
+            return write_failure("filter-confirmation",0,"")
+        }
+        if !std.crypto.ct_eq(token,prior.token) { return write_failure("filter-confirmation",0,"") }
+    }
+    if mutating { a.review=RuleReview {} }
     let doc=obj(fetch(mut a,"/mail/v4/filters"))
     if doc.is_empty() { return "null" }
     let .Some(filters)=doc.root().get("Filters") else { return "null" }
