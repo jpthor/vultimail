@@ -1,0 +1,271 @@
+namespace proton
+
+// One request owns one short-lived handle table. Only decoded data packets,
+// encoded envelopes and detached signatures cross back to the owner.
+priv fn packet_fields(kind:str,q:std.json.DocNode)->bool {
+    match kind {
+        "open"=>owner_fields(q,["Kind","Node","Data"]),
+        "open_many"=>owner_fields(q,["Kind","Node","Names"]),
+        "open_packet"=>owner_fields(q,["Kind","Node","Packet","Block","Hash"]),
+        "seal_packet"=>owner_fields(q,["Kind","Node","Signer","Packet","Block"]),
+        "sign"=>owner_fields(q,["Kind","Node","Block"]),
+        "signed_envelope" | "rewrap"=>owner_fields(q,["Kind","Node","Signer","Data"]),
+        "key_with_secret" | "key_with_session"=>owner_fields(q,["Kind","Node","Signer","Data","Name"]),
+        "signed_rewrap"=>owner_fields(q,["Kind","Node","Data","Hash","Name","Public","Context"]),
+        _=>false,
+    }
+}
+
+priv fn packet_ring(p:u64,q:std.json.DocNode,field:str)->u64 needs {CryptoBridge} {
+    let .Some(key)=q.get(field) else {return 0}
+    if !owner_fields(key,["Key","Pass"]) {return 0}
+    let armor=provider_string(key,"Key")
+    let pass=provider_string(key,"Pass")
+    defer std.text.zeroize(mut pass)
+    if armor=="" || pass=="" {return 0}
+    let secret=pgp_decode(p,pass)
+    if secret==0 {return 0}
+    pgp_unlock(p,armor,secret)
+}
+
+priv fn packet_invitation(prefix:str,public_key:str,context:str)->bool {
+    if context=="" || context.len()>128 || prefix.len()>255 || prefix.contains("\r") || prefix.contains("\n") {return false}
+    if prefix!="" {
+        return context=="drive.share-member.external-invitation" && public_key=="" &&
+            prefix.ends_with("|") && prefix.len()>1 && !prefix[0..prefix.len()-1].contains("|")
+    }
+    context=="drive.share-member.inviter" && public_key.starts_with("-----BEGIN PGP PUBLIC KEY BLOCK-----")
+}
+
+test "Drive rewrapping cannot cross internal and external invitation protocols" {
+    let key="-----BEGIN PGP PUBLIC KEY BLOCK-----"
+    let direct="drive.share-member.inviter"
+    let external="drive.share-member.external-invitation"
+    let prefix="member@example.invalid|"
+    assert packet_invitation(prefix,"",external)
+    assert packet_invitation("",key,direct)
+    assert !packet_invitation(prefix,key,external)
+    assert !packet_invitation(prefix,"",direct)
+    assert !packet_invitation("",key,external)
+    assert !packet_invitation("bad|extra|","",external)
+    assert !packet_invitation("bad\n|","",external)
+    assert !packet_invitation("","-----BEGIN PGP PRIVATE KEY BLOCK-----",direct)
+    let duplicate=obj(r#"{"Node":{},"Kind":"open","Kind":"seal_packet"}"#)
+    assert duplicate.is_empty() || !packet_fields("open",duplicate.root())
+    assert !packet_fields("sign",obj(r#"{"Node":{},"Signer":{},"Block":"test"}"#).root())
+}
+
+// Reject unresolved handles before dispatch. A zero signer is allowed only
+// for encryption and decryption that explicitly omit a signer or verifier.
+priv fn packet_one(p:u64,op:str,a:u64)->u64 needs {CryptoBridge} {
+    if a==0 {return 0}
+    pgp(p,op,a,0,0)
+}
+
+priv fn packet_pair(p:u64,op:str,a:u64,b:u64)->u64 needs {CryptoBridge} {
+    if a==0 || b==0 {return 0}
+    pgp(p,op,a,b,0)
+}
+
+priv fn packet_sign_armor(p:u64,ring:u64,bytes:u64)->str needs {CryptoBridge} {
+    let plain=packet_one(p,"plain",bytes)
+    let sig=packet_pair(p,"sign",ring,plain)
+    let armor=packet_one(p,"armor_sig",sig)
+    if armor==0 {return ""}
+    pgp_text(p,armor)
+}
+
+priv fn packet_encrypt_armor(p:u64,ring:u64,bytes:u64,signer:u64)->str needs {CryptoBridge} {
+    let plain=packet_one(p,"plain",bytes)
+    if ring==0 || plain==0 {return ""}
+    let msg=pgp(p,"encrypt",ring,plain,signer)
+    let armor=packet_one(p,"armor",msg)
+    if armor==0 {return ""}
+    pgp_text(p,armor)
+}
+
+priv fn packet_open_armor(p:u64,node:u64,armor:str,limit:u64)->u64 needs {CryptoBridge} {
+    if armor=="" {return 0}
+    let msg=packet_one(p,"message",pgp_value(p,armor))
+    let plain=packet_pair(p,"decrypt",node,msg)
+    let bytes=packet_one(p,"binary",plain)
+    if bytes==0 {return 0}
+    let n=pgp_len(p,bytes)
+    if n==0 || n>limit {return 0}
+    bytes
+}
+
+priv fn packet_names(p:u64,node:u64,q:std.json.DocNode)->str needs {CryptoBridge} {
+    let .Some(names)=q.get("Names") else {return ""}
+    if !names.is_array() || names.len()>100 {return ""}
+    let result:Vec<str>=[]
+    let it=names.elems()
+    while it.next(names) is .Some(entry) {
+        let bytes=packet_open_armor(p,node,entry.as_str() ?? return "",2048)
+        if packet_one(p,"utf8",bytes)==0 {return ""}
+        let name=pgp_text(p,bytes)
+        if name=="" {return ""}
+        result.push(move name)
+    }
+    std.json.encode(result)
+}
+
+priv fn packet_binary(p:u64,q:std.json.DocNode,key:str,limit:u64)->u64 needs {CryptoBridge} {
+    let encoded=provider_string(q,key)
+    defer std.text.zeroize(mut encoded)
+    if encoded=="" || encoded.len()>std.enc.base64_encoded_len(limit,.Standard) {return 0}
+    let bytes=pgp_decode(p,encoded)
+    if bytes==0 {return 0}
+    let size=pgp_len(p,bytes)
+    if size==0 || size>limit {return 0}
+    bytes
+}
+
+// Generate and lock a child key without exporting either its random
+// passphrase or the raw file session key. The parent receives a wrapped
+// passphrase and the owner's signature over the original bytes.
+priv fn packet_bundle(p:u64,q:std.json.DocNode,parent:u64,signer:u64,folder:bool)->str needs {CryptoBridge} {
+    let name=provider_string(q,"Name")
+    let email=provider_string(q,"Data")
+    if name=="" || name.len()>128 || email=="" || email.len()>254 {return ""}
+    let pass=packet_one(p,"base64",pgp(p,"random",0,0,0))
+    let key=packet_pair(p,"generate",pgp_value(p,name),pgp_value(p,email))
+    let ring=packet_one(p,"ring",key)
+    let locked=packet_pair(p,"lock",key,pass)
+    let armor=packet_one(p,"armor_key",locked)
+    if ring==0 || armor==0 {return ""}
+    let private_key=pgp_text(p,armor)
+    let wrapped=packet_encrypt_armor(p,parent,pass,0)
+    let sig=packet_sign_armor(p,signer,pass)
+    if private_key=="" || wrapped=="" || sig=="" {return ""}
+    let fields="\"Key\":${quoted(private_key)},\"Wrapped\":${quoted(wrapped)},\"Signature\":${quoted(sig)}"
+    if folder {
+        let secret=packet_one(p,"base64",pgp(p,"random",0,0,0))
+        let cipher=packet_encrypt_armor(p,ring,secret,ring)
+        if cipher=="" {return ""}
+        return "{$fields,\"Ciphertext\":${quoted(cipher)}}"
+    }
+    let session=pgp(p,"session",0,0,0)
+    let packet=packet_pair(p,"wrap",ring,session)
+    if packet==0 {return ""}
+    let encoded=pgp_b64(p,packet)
+    let signed_packet=packet_sign_armor(p,ring,packet_one(p,"session_bytes",session))
+    if encoded=="" || signed_packet=="" {return ""}
+    "{$fields,\"Packet\":${quoted(encoded)},\"PacketSignature\":${quoted(signed_packet)}}"
+}
+
+priv fn packet_block(p:u64,q:std.json.DocNode,node:u64,signer:u64)->str needs {CryptoBridge} {
+    let data=packet_binary(p,q,"Block",if signer==0 {4259840u64} else {4194304u64})
+    let packet=packet_binary(p,q,"Packet",8388608)
+    if data==0 || packet==0 {return ""}
+    let session=packet_pair(p,"unwrap",node,packet)
+    if session==0 {return ""}
+    if signer==0 {
+        let opened=packet_pair(p,"open",session,data)
+        let bytes=packet_one(p,"binary",opened)
+        if bytes==0 || pgp_len(p,bytes)>4194304 {return ""}
+        return quoted(pgp_b64(p,bytes))
+    }
+    let plain=packet_one(p,"plain",data)
+    let block=packet_pair(p,"seal",session,plain)
+    let sig=packet_pair(p,"sign",signer,plain)
+    if block==0 || sig==0 {return ""}
+    let encrypted=packet_encrypt_armor(p,node,packet_one(p,"sig_bytes",sig),0)
+    let cipher=pgp_b64(p,block)
+    if cipher=="" || encrypted=="" {return ""}
+    "{\"Ciphertext\":${quoted(cipher)},\"Signature\":${quoted(encrypted)}}"
+}
+
+priv fn packet_invite(p:u64,q:std.json.DocNode,owner:u64,session:u64,plain:u64)->str needs {CryptoBridge} {
+    let prefix=provider_string(q,"Name")
+    let recipient=provider_string(q,"Public")
+    let context=provider_string(q,"Context")
+    if !packet_invitation(prefix,recipient,context) {return ""}
+    let detached=provider_string(q,"Hash")
+    if detached=="" {return ""}
+    let sig=packet_one(p,"signature",pgp_value(p,detached))
+    if sig==0 || pgp(p,"verify",owner,plain,sig)==0 {return ""}
+    // An external recipient has no account key. Sign the email-bound
+    // session proof within the table so it never becomes an owner string.
+    let packet=0u64
+    let payload=0u64
+    if prefix!="" {
+        let encoded=packet_one(p,"base64",packet_one(p,"session_bytes",session))
+        payload=packet_pair(p,"concat",pgp_value(p,prefix),encoded)
+    } else {
+        let key=packet_one(p,"key",pgp_value(p,recipient))
+        if packet_one(p,"public",key)==0 || packet_one(p,"active",key)==0 ||
+            packet_one(p,"can_encrypt",key)==0 {return ""}
+        packet=packet_pair(p,"wrap",packet_one(p,"ring",key),session)
+        payload=packet
+    }
+    let unsigned=packet_one(p,"plain",payload)
+    let binding=pgp_value(p,context)
+    if unsigned==0 || binding==0 {return ""}
+    let signed=pgp(p,"sign_context",owner,unsigned,binding)
+    let binary=packet_one(p,"sig_bytes",signed)
+    if binary==0 {return ""}
+    let value=pgp_b64(p,binary)
+    if value=="" {return ""}
+    if prefix!="" {return "{\"Signature\":${quoted(value)}}"}
+    let wrapped=pgp_b64(p,packet)
+    if wrapped=="" {return ""}
+    "{\"Packet\":${quoted(wrapped)},\"Signature\":${quoted(value)}}"
+}
+
+// A cross-directory move replaces only the key packet. Preserve the
+// original encrypted data packet after validating the plaintext bounds.
+priv fn packet_rewrap(p:u64,q:std.json.DocNode,node:u64,invitation:bool)->str needs {CryptoBridge} {
+    let data=provider_string(q,"Data")
+    if data=="" {return ""}
+    let msg=packet_one(p,"message",pgp_value(p,data))
+    let split=packet_one(p,"split",msg)
+    let key=packet_one(p,"key_packet",split)
+    let cipher=packet_one(p,"data_packet",split)
+    let session=packet_pair(p,"unwrap",node,key)
+    let plain=packet_pair(p,"open",session,cipher)
+    if plain==0 {return ""}
+    if invitation {return packet_invite(p,q,node,session,plain)}
+    let bytes=packet_one(p,"binary",plain)
+    if bytes==0 || pgp_len(p,bytes)==0 || pgp_len(p,bytes)>8192 {return ""}
+    let target=packet_ring(p,q,"Signer")
+    let packet=packet_pair(p,"wrap",target,session)
+    let joined=packet_pair(p,"join",packet,cipher)
+    let armor=packet_one(p,"armor",joined)
+    if armor==0 {return ""}
+    pgp_text(p,armor)
+}
+
+fn packet_ops(p:u64,raw:str)->str needs {CryptoBridge} {
+    if p==0 || raw=="" || raw.len()>8388608 {return ""}
+    let doc=obj(raw)
+    if doc.is_empty() {return ""}
+    let q=doc.root()
+    let kind=provider_string(q,"Kind")
+    if !packet_fields(kind,q) {return ""}
+    let node=packet_ring(p,q,"Node")
+    if node==0 {return ""}
+    match kind {
+        "rewrap" | "signed_rewrap"=>packet_rewrap(p,q,node,kind=="signed_rewrap"),
+        "open"=>{
+            let bytes=packet_open_armor(p,node,provider_string(q,"Data"),8192)
+            if bytes==0 {return ""}
+            pgp_b64(p,bytes)
+        },
+        "open_many"=>packet_names(p,node,q),
+        "open_packet"=>packet_block(p,q,node,0),
+        "sign"=>packet_sign_armor(p,node,packet_binary(p,q,"Block",65536)),
+        "signed_envelope" | "seal_packet" | "key_with_secret" | "key_with_session"=>{
+            let signer=packet_ring(p,q,"Signer")
+            if signer==0 {return ""}
+            if kind=="signed_envelope" {
+                let data=provider_string(q,"Data")
+                if data=="" || data.len()>2048 {return ""}
+                return packet_encrypt_armor(p,node,pgp_value(p,data),signer)
+            }
+            if kind=="seal_packet" {return packet_block(p,q,node,signer)}
+            packet_bundle(p,q,node,signer,kind=="key_with_secret")
+        },
+        _=>"",
+    }
+}
