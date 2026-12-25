@@ -24,7 +24,7 @@ priv fn packet_ring(p:u64,q:std.json.DocNode,field:str)->u64 needs {CryptoBridge
     defer std.text.zeroize(mut pass)
     if armor=="" || pass=="" {return 0}
     let secret=pgp_decode(p,pass)
-    if secret==0 {return 0}
+    if secret==0 || pgp_len(p,secret)==0 {return 0}
     pgp_unlock(p,armor,secret)
 }
 
@@ -129,6 +129,7 @@ priv fn packet_bundle(p:u64,q:std.json.DocNode,parent:u64,signer:u64,folder:bool
     let email=provider_string(q,"Data")
     if name=="" || name.len()>128 || email=="" || email.len()>254 {return ""}
     let pass=packet_one(p,"base64",pgp(p,"random",0,0,0))
+    if pass==0 || pgp_len(p,pass)!=44 {return ""}
     let key=packet_pair(p,"generate",pgp_value(p,name),pgp_value(p,email))
     let ring=packet_one(p,"ring",key)
     let locked=packet_pair(p,"lock",key,pass)
@@ -141,6 +142,7 @@ priv fn packet_bundle(p:u64,q:std.json.DocNode,parent:u64,signer:u64,folder:bool
     let fields="\"Key\":${quoted(private_key)},\"Wrapped\":${quoted(wrapped)},\"Signature\":${quoted(sig)}"
     if folder {
         let secret=packet_one(p,"base64",pgp(p,"random",0,0,0))
+        if secret==0 || pgp_len(p,secret)!=44 {return ""}
         let cipher=packet_encrypt_armor(p,ring,secret,ring)
         if cipher=="" {return ""}
         return "{$fields,\"Ciphertext\":${quoted(cipher)}}"
@@ -149,7 +151,9 @@ priv fn packet_bundle(p:u64,q:std.json.DocNode,parent:u64,signer:u64,folder:bool
     let packet=packet_pair(p,"wrap",ring,session)
     if packet==0 {return ""}
     let encoded=pgp_b64(p,packet)
-    let signed_packet=packet_sign_armor(p,ring,packet_one(p,"session_bytes",session))
+    let raw_key=packet_one(p,"session_bytes",session)
+    if raw_key==0 || pgp_len(p,raw_key)!=32 {return ""}
+    let signed_packet=packet_sign_armor(p,ring,raw_key)
     if encoded=="" || signed_packet=="" {return ""}
     "{$fields,\"Packet\":${quoted(encoded)},\"PacketSignature\":${quoted(signed_packet)}}"
 }
@@ -161,10 +165,13 @@ priv fn packet_block(p:u64,q:std.json.DocNode,node:u64,signer:u64)->str needs {C
     let session=packet_pair(p,"unwrap",node,packet)
     if session==0 {return ""}
     if signer==0 {
-        let opened=packet_pair(p,"open",session,data)
-        let bytes=packet_one(p,"binary",opened)
+        // Authenticate through EOF and bound decompression before exposing
+        // a response, including for packets from external storage.
+        let bytes=pgp(p,"open_stream",session,data,4194304)
         if bytes==0 || pgp_len(p,bytes)>4194304 {return ""}
-        return quoted(pgp_b64(p,bytes))
+        let encoded=pgp_b64(p,bytes)
+        if encoded=="" && pgp_len(p,bytes)!=0 {return ""}
+        return quoted(encoded)
     }
     let plain=packet_one(p,"plain",data)
     let block=packet_pair(p,"seal",session,plain)
