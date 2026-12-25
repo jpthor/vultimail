@@ -1,0 +1,66 @@
+namespace vmhttp
+
+priv fn credential(value:[u8],limit:u64) -> bool {
+    if value.len()==0 || value.len()>limit {return false}
+    for c in value {if c<33 || c>126 {return false}}
+    true
+}
+
+priv fn alias_route(route:[u8]) -> bool {
+    if route.len()==0 || route.len()>400 {return false}
+    for c in route {
+        if !(c>='a' && c<='z') && !std.text.is_ascii_digit(c) &&
+            c!='/' && c!='_' && c!='?' && c!='=' {return false}
+    }
+    true
+}
+
+@export("vm_alias_fetch")
+pub fn alias_fetch(key:[u8],verb:[u8],route:[u8],body:[u8],mut out:[u8]) -> u64 needs { Tls } {
+    if !credential(key,4096) || !credential(verb,7) || !alias_route(route) ||
+       body.len()>65536 || out.len()!=1048576 {return 0}
+    let secret=std.text.from_utf8_slice(key) ?? return 0
+    let suffix=std.text.from_utf8_slice(route) ?? return 0
+    let headers="Authentication: $secret\r\nContent-Type: application/json\r\n"
+    let meta=[0u64;3]
+    if vmhttp_exchange("app.simplelogin.io","/api/$suffix",verb,headers,body,mut out,mut meta,12,12)!=1 ||
+       meta[0]>=300 {return 0}
+    if meta[1]==0 {return std.slice.copy_from(mut out,std.bytes.of_str("{}"))}
+    meta[1]
+}
+
+// The multipart encoder supplies a 60-character lowercase hex boundary.
+// Reject all other prefixes before constructing the Content-Type header.
+priv fn mail_boundary(body:[u8]) -> Option<str> {
+    if body.len()<64 || body.len()>8388608 || body[0]!='-' || body[1]!='-' ||
+       body[62]!='\r' || body[63]!='\n' {return .None}
+    for c in body[2..62] {
+        if !std.text.is_ascii_digit(c) && !(c>='a' && c<='f') {return .None}
+    }
+    .Some(std.text.from_utf8_slice(body[2..62]) ?? return .None)
+}
+
+@export("vm_auth_mail_upload")
+pub fn mail_upload(uid:[u8],token:[u8],body:[u8],mut out:[u8]) -> u64 needs { Tls } {
+    if !credential(uid,512) || !credential(token,8192) || out.len()!=65536 {return 0}
+    let boundary=mail_boundary(body) ?? return 0
+    let user=std.text.from_utf8_slice(uid) ?? return 0
+    let secret=std.text.from_utf8_slice(token) ?? return 0
+    let headers="Accept: application/vnd.protonmail.v1+json\r\nContent-Type: multipart/form-data; boundary=$boundary\r\nx-pm-appversion: Other\r\nx-pm-uid: $user\r\nAuthorization: Bearer $secret\r\n"
+    let meta=[0u64;3]
+    if headers.len()>=9216 || vmhttp_exchange("mail.proton.me","/api/mail/v4/attachments","POST",headers,body,mut out,mut meta,10,30)!=1 ||
+       meta[0]>=300 {return 0}
+    meta[1]
+}
+
+test "fixed service routes and headers reject injection" {
+    assert alias_route("alias/5?page_id=1")
+    assert !alias_route("../alias")
+    assert !alias_route("alias%0d")
+    assert !credential("bad\r\n",512)
+    assert !credential("",512)
+    assert !credential("abc",2)
+    assert mail_boundary("--0123456789abcdef0123456789abcdef0123456789abcdef0123456789ab\r\n").is_some()
+    assert mail_boundary("--0123456789abcdef0123456789abcdef0123456789abcdef0123456789aG\r\n").is_none()
+    assert mail_boundary("--\r\n").is_none()
+}

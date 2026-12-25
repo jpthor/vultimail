@@ -13,8 +13,8 @@ sed 's/^pub fn main(/fn worker_main(/' blood/main.blood > "$stage/main.blood"
 sed 's/^namespace proton$/namespace vultimail/' proton/blood/aliases.blood > "$stage/aliases.blood"
 cp proton/aliases/*.blood "$stage/"
 case ${1:-} in
-    --mock) cp proton/aliases/mock.c "$stage/http.c"; out="$out-mock"; libs='' ;;
-    "") cp proton/aliases/http.c "$stage/"
+    --mock) cp proton/aliases/mock.c "$stage/http.c"; out="$out-mock"; libs=''; sources='"http.c"' ;;
+    "") sources=''
         http_dir=proton/vmhttp
         "$http_dir/build.sh"
         source "$http_dir/link.sh"
@@ -29,7 +29,7 @@ Package {
     entry: "vultimail.main"
     ffi: .Some { value: Ffi {
         symbols: ["vm_alias_fetch"]
-        common: Link { c_sources: ["http.c"], include_dirs: ["."], lib_dirs: ["."], libs: [$libs] }
+        common: Link { c_sources: [$sources], include_dirs: ["."], lib_dirs: ["."], libs: [$libs] }
     } }
     test_deps: [Dep { name: "verify", source: .Blood }]
 }
