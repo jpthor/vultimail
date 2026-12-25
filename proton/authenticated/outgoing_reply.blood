@@ -1,0 +1,120 @@
+namespace proton
+
+// Parse the entire Reply-To list before showing a review. Display names and
+// comments never become recipients. Reject a malformed list as a unit.
+priv fn printable_reply(c:u32) -> bool {
+    c>=32 && !(c>=127 && c<=160) && c!=0xad && c!=0x061c && c!=0x1680 &&
+        !(c>=0x2000 && c<=0x200f) && !(c>=0x2028 && c<=0x202f) &&
+        !(c>=0x205f && c<=0x206f) && c!=0x3000 && c!=0xfeff
+}
+
+priv fn reply_mailbox(raw:str) -> str {
+    let email=raw.trim()
+    if email.starts_with("\"") {
+        let parts=std.text.splitn(email,"\"@",2)
+        if parts.len()!=2 || parts[0].len()<2 {return ""}
+        email="${parts[0][1..parts[0].len()]}@${parts[1]}"
+    }
+    if !address_allowed(email) || email.starts_with(".") || email.ends_with(".") ||
+       email.contains("..") || email.contains(".@") || email.contains("@.") {return ""}
+    move email
+}
+
+fn reply_list(header:str) -> str {
+    if header.is_empty() || header.len()>8192 {return ""}
+    let items:Vec<str> = []
+    let text=""
+    let quoted=false
+    let escaped=false
+    let comments=0u64
+    let angle=false
+    let bare_at=false
+    let closed=false
+    let group=false
+    let group_end=false
+    for c in header.chars() {
+        if !printable_reply(c) {return ""}
+        if escaped {
+            escaped=false
+            if comments==0 {text.push(std.text.from_scalar(c))}
+            continue
+        }
+        if c==92 && (quoted || comments!=0) {escaped=true;continue}
+        if comments!=0 {
+            if c==40 {comments+=1}
+            if c==41 {comments-=1}
+            continue
+        }
+        if c==34 {
+            if closed || group_end {return ""}
+            quoted=!quoted
+            text.push("\"")
+            continue
+        }
+        if quoted {text.push(std.text.from_scalar(c));continue}
+        if c==40 {comments=1;text.push(" ");continue}
+        if c==41 || c==92 {return ""}
+        if c==44 || c==59 {
+            if angle || (c==59 && !group) {return ""}
+            if !text.trim().is_empty() {
+                let address=reply_mailbox(text)
+                if address=="" || items.len()>=1000 {return ""}
+                items.push(move address)
+            } else if closed {return ""}
+            text=""
+            closed=false
+            bare_at=false
+            if c==59 {group=false;group_end=true} else {group_end=false}
+            continue
+        }
+        if c==32 {text.push(" ");continue}
+        if group_end {return ""}
+        if c==62 {
+            if !angle || closed || text.trim().is_empty() {return ""}
+            angle=false
+            closed=true
+            continue
+        }
+        if closed {return ""}
+        if c==64 {bare_at=true}
+        if c==60 || c==58 {
+            if angle || bare_at {return ""}
+            if c==60 {angle=true} else {
+                if group || text.trim()=="" {return ""}
+                group=true
+            }
+            text=""
+            continue
+        }
+        text.push(std.text.from_scalar(c))
+    }
+    if quoted || escaped || comments!=0 || angle || group {return ""}
+    if !text.trim().is_empty() {
+        let address=reply_mailbox(text)
+        if address=="" || items.len()>=1000 {return ""}
+        items.push(move address)
+    }
+    if items.is_empty() {return ""}
+    std.json.encode(items)
+}
+
+test "outgoing Reply-To retains mailbox order and rejects ambiguous lists" {
+    assert reply_list("Fixture <reply@example.invalid>")==r#"["reply@example.invalid"]"#
+    assert reply_list("\"name@example.test\" <reply@example.test>")==r#"["reply@example.test"]"#
+    assert reply_list("\"Last, First\" <a@example.test>, b@example.test (B)")==r#"["a@example.test","b@example.test"]"#
+    assert reply_list("Team: a@example.test, B <b@example.test>;")==r#"["a@example.test","b@example.test"]"#
+    for bad in ["","a@example.test\r\nCc: b@example.test","Alice <a@example.test> <b@example.test>",
+        "a@example.test b@example.test","a@example.test,broken","a@example.test (","<a@example.test",
+        "a@example.test <b@example.test>","a..b@example.test","a@example.test: x@example.test;",
+        "unknown; b@example.test","a@example.test (invalid\x00)"] {
+        assert reply_list(bad)==""
+    }
+}
+
+@tag("generated")
+test "outgoing Reply-To control injection is always rejected" (seed:u64,mut tape:std.Tape) {
+    let text="Alice <alice@example.test>, bob@example.test"
+    let pos=tape.pick(text.len()+1)
+    let control=std.text.from_scalar(tape.pick(32).to_u32())
+    assert reply_list("${text[0..pos]}$control${text[pos..text.len()]}")==""
+}

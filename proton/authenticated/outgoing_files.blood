@@ -4,7 +4,7 @@ struct MailFile {
     name: str,
     mime: str,
     key: str,
-    fields: str,
+    data:str, packet:str, signature:str,
 }
 
 priv fn protect_file(auth: str, name: str, mime: str, encoded: str) -> Option<MailFile> needs { Vault } {
@@ -17,8 +17,7 @@ priv fn protect_file(auth: str, name: str, mime: str, encoded: str) -> Option<Ma
     let signature = provider_string(material.root(),"Signature")
     let key = provider_string(material.root(),"Key")
     if data=="" || packet=="" || signature=="" || key=="" { return .None }
-    let fields = "\"Data\":${quoted(data)},\"Packet\":${quoted(packet)},\"Signature\":${quoted(signature)}"
-    .Some(MailFile { name: name.clone(), mime: mime.clone(), key: move key, fields: move fields })
+    .Some(MailFile { name: name.clone(), mime: mime.clone(), key: move key, data: move data,packet: move packet,signature: move signature })
 }
 
 fn prepare_uploads(mut a: Account, args: std.json.DocNode, bytes: u64, auth: str) -> Option<Vec<MailFile>>
@@ -50,7 +49,7 @@ fn prepare_uploads(mut a: Account, args: std.json.DocNode, bytes: u64, auth: str
             }
         }
         if !method { return .None }
-        let encoded = mail_bridge("","{\"Action\":\"encode\",\"Text\":${quoted(event)}}",150000)
+        let encoded = std.enc.base64_str(event,.Standard)
         total += encoded.len()
         if total>5242880 { return .None }
         let .Some(file) = protect_file(auth,filename,"text/calendar; method=$kind",encoded) else { return .None }
@@ -78,10 +77,8 @@ fn prepare_uploads(mut a: Account, args: std.json.DocNode, bytes: u64, auth: str
     .Some(move out)
 }
 
-fn send_upload(a: Account, id: str, file: MailFile) -> str needs { Vault, ProtonCurl } {
-    let data = "{\"Action\":\"multipart\",\"Message\":${quoted(id)},\"Name\":${quoted(file.name)},\"Mime\":${quoted(file.mime)},${file.fields}}"
-    let request = "{\"op\":\"outgoing\",\"Data\":${quoted(data)}}"
-    let bytes = vault_bytes(request,8388608)
+fn send_upload(a: Account, id: str, file: MailFile) -> str needs { std.sys.Random, ProtonCurl } {
+    let bytes = upload_body(id,file,mail_boundary())
     let n = bytes.len()
     if n==0 || n>8388608 { return "" }
     let out = std.bytes.Bytes.zeroed(65536)
@@ -151,16 +148,45 @@ fn receive_attachment(mut a: Account, op: str, args: std.json.DocNode) -> str ne
     let data = obj(fetch(mut a,"/mail/v4/attachments/$id"))
     if data.is_empty() { return "null" }
     let encrypted = provider_string(data.root(),"Data")
-    let action = if text { "text" } else { "open" }
-    let request = "{\"Action\":\"$action\",\"Packet\":${quoted(packet)},\"Data\":${quoted(encrypted)}}"
-    let raw = open_mail_file(a,provider_string(source.root(),"AddressID"),request)
-    if raw.len()<3 || !raw.starts_with("{") || !raw.ends_with("}") { return "null" }
+    let request = "{\"Action\":\"open\",\"Packet\":${quoted(packet)},\"Data\":${quoted(encrypted)}}"
+    let raw = obj(open_mail_file(a,provider_string(source.root(),"AddressID"),request))
+    if raw.is_empty() {return "null"}
+    let .Some(value)=raw.root().get("base64") else {return "null"}
+    let encoded=value.as_str() ?? return "null"
     if save {
-        let doc = obj(raw)
-        if doc.is_empty() { return "null" }
-        let encoded = provider_string(doc.root(),"base64")
         if encoded=="" { return "null" }
         return drive_store_file(mut a,path,encoded,"application/octet-stream")
     }
-    "{\"name\":${quoted(name)},\"type\":${quoted(mime)},${raw[1..raw.len()]}"
+    attachment_content(name,mime,encoded,text)
+}
+
+fn attachment_content(name:str,mime:str,encoded:str,text:bool) -> str {
+    let bytes=std.enc.base64_decode_vec(encoded,.Standard) ?? return "null"
+    if bytes.len()>5242880 {return "null"}
+    let prefix="{\"name\":${quoted(name)},\"type\":${quoted(mime)},"
+    if !text {
+        let hash=std.enc.hex_32(std.crypto.sha256(bytes.view_of()))
+        return "$prefix\"base64\":${quoted(encoded)},\"sha256\":\"$hash\"}"
+    }
+    let body=std.text.from_utf8_slice(bytes.view_of()) ?? return "null"
+    if body.contains("\x00") {return "null"}
+    let start=if body.starts_with(std.text.from_scalar(0xfeff)) {3u64} else {0u64}
+    let end=start
+    let count=0u64
+    while end<body.len() && count<12000 {
+        end+=std.text.scalar_len(body.byte(end))
+        count+=1
+    }
+    "$prefix\"body\":${quoted(body[start..end])},\"truncated\":${end<body.len()}}"
+}
+
+test "outgoing attachment codec validates the full text before limiting Unicode scalars" {
+    let sample=std.text.repeat("é",12000)
+    let raw="${std.text.from_scalar(0xfeff)}${sample}☃"
+    let value=obj(attachment_content("n","text/plain",std.enc.base64_str(raw,.Standard),true))
+    assert provider_string(value.root(),"body")==sample && provider_bool(value.root(),"truncated")
+    assert attachment_content("n","text/plain","AA==",true)=="null"
+    assert attachment_content("n","text/plain","/w==",true)=="null"
+    let digest=obj(attachment_content("n","application/octet-stream","YWJj",false))
+    assert provider_string(digest.root(),"sha256")==fixture_digest("abc")
 }

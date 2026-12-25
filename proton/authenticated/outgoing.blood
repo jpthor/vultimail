@@ -100,7 +100,7 @@ priv fn mail_parent(mut a: Account, args: std.json.DocNode, mut body: str) -> Op
     .Some("")
 }
 
-fn outgoing_call(mut a: Account, op: str, args: std.json.DocNode) -> str needs { Vault, ProtonCurl, std.sys.Random } {
+fn outgoing_call(mut a: Account, op: str, args: std.json.DocNode) -> str needs { std.os.Libc, std.sys.Clock, Vault, ProtonCurl, std.sys.Random } {
     if a.failed || !a.mail || !outgoing_allowed(a.grants,a.drive_grants,op) { return "null" }
     if op=="reply_all" || op=="schedule_email" { return reviewed_send(mut a,op,args) }
     if op!="send_email" && op!="save_draft" { return receive_attachment(mut a,op,args) }
@@ -111,12 +111,12 @@ fn outgoing_call(mut a: Account, op: str, args: std.json.DocNode) -> str needs {
     deliver_mail(mut a,args,op=="send_email",Delivery {})
 }
 
-fn deliver_mail(mut a: Account,args: std.json.DocNode,sending: bool,delivery: Delivery) -> str needs { Vault, ProtonCurl, std.sys.Random } {
+fn deliver_mail(mut a: Account,args: std.json.DocNode,sending: bool,delivery: Delivery) -> str needs { std.sys.Clock, Vault, ProtonCurl, std.sys.Random } {
     submit_mail(mut a,args,sending,delivery,false)
 }
 
 // Only an owner workflow can retain the sent ID. Never return it to MCP.
-fn submit_mail(mut a: Account,args: std.json.DocNode,sending: bool,delivery: Delivery,retain_id:bool) -> str needs { Vault, ProtonCurl, std.sys.Random } {
+fn submit_mail(mut a: Account,args: std.json.DocNode,sending: bool,delivery: Delivery,retain_id:bool) -> str needs { std.sys.Clock, Vault, ProtonCurl, std.sys.Random } {
     let sender = provider_string(args,"sender")
     let subject = provider_string(args,"subject")
     let body = provider_string(args,"body")

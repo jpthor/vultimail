@@ -288,7 +288,7 @@ priv fn take_invite(mut pending:Vec<InviteApproval>,token:str,now:u64) -> Option
     result
 }
 
-priv fn invitation_message(mut a:Account,p:InvitePlan,cancel:bool) -> bool needs {Vault,ProtonCurl,std.sys.Random} {
+priv fn invitation_message(mut a:Account,p:InvitePlan,cancel:bool) -> bool needs {std.sys.Clock,Vault,ProtonCurl,std.sys.Random} {
     let audience=if cancel {p.removed.clone()} else {p.attending.clone()}
     let method=if cancel {"CANCEL"} else {"REQUEST"}
     let subject=if cancel {"Calendar cancellation"} else {"Invitation: ${p.title}"}

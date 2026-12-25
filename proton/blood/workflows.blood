@@ -142,6 +142,10 @@ priv fn wf_digits(s: str) -> i64 {
 }
 
 fn wf_stamp(iso: str, zone_offset: i64, now_ms: u64) -> i64 {
+    wf_parse_stamp(iso,.Some(zone_offset),now_ms)
+}
+
+fn wf_parse_stamp(iso:str,zone_offset:Option<i64>,now_ms:u64) -> i64 {
     if iso.len() != 20 && iso.len() != 25 { return -1 }
     for c in iso.chars() { if c > 127 { return -1 } }
     if iso.byte(4) != '-' || iso.byte(7) != '-' || iso.byte(10) != 'T' || iso.byte(13) != ':' || iso.byte(16) != ':' { return -1 }
@@ -164,7 +168,7 @@ fn wf_stamp(iso: str, zone_offset: i64, now_ms: u64) -> i64 {
         offset = (60 * oh + om) * 60
         if sign == '-' { offset = -offset }
     }
-    if offset != zone_offset { return -1 }
+    if zone_offset is .Some(expected) && offset!=expected { return -1 }
     let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
     let feb = if leap { 29i64 } else { 28i64 }
     let lengths: [i64; 12] = [31, feb, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]

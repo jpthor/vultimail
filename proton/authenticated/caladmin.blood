@@ -14,10 +14,7 @@ struct CalendarChange {
     method:str, path:str, body:str, preview:str, snapshot:str, result:str,
 }
 
-fn caladmin_now() -> u64 needs {Vault} {
-    let millis=std.num.parse_u64(mail_bridge("",r#"{"Action":"now"}"#,32)) ?? 0
-    millis/1000
-}
+fn caladmin_now() -> u64 needs {std.sys.Clock} { mail_now_ms()/1000 }
 
 fn caladmin_status(row:std.json.DocNode,now:u64) -> str {
     let expiry=unsigned_arg(row,"ExpirationTime",0)
@@ -179,7 +176,7 @@ fn caladmin_commit(mut a:Account,op:str,prior:RuleReview,token:str,change:Calend
     change.result.clone()
 }
 
-fn caladmin(mut a:Account,op:str,args:std.json.DocNode) -> str needs {Vault,ProtonCurl,std.sys.Random} {
+fn caladmin(mut a:Account,op:str,args:std.json.DocNode) -> str needs {std.sys.Clock,Vault,ProtonCurl,std.sys.Random} {
     if !a.worker_calendar || !a.worker_calendar_admin || !a.worker_event_edit || !valid_handle(a.calendar) {return "null"}
     let token=provider_string(args,"confirmation")
     let prior=RuleReview {token:a.cal_review.token.clone(),until:a.cal_review.until,snapshot:a.cal_review.snapshot.clone()}

@@ -1,0 +1,167 @@
+namespace proton
+
+priv fn header_ok(value:str) -> bool {
+    !value.contains("\r") && !value.contains("\n") && !value.contains("\x00")
+}
+
+fn mail_boundary() -> str needs {std.sys.Random} {
+    std.enc.hex_str(std.sys.Random.bytes(30) ?? return "")
+}
+
+// The binary multipart request contains encrypted packets and their signature.
+// No clear file contents, passphrase or session key are serialized here.
+fn upload_body(id:str,file:MailFile,boundary:str) -> std.bytes.Bytes {
+    let out=std.bytes.Bytes.new()
+    if boundary.len()!=60 || !std.enc.is_lower_hex(boundary) {return move out}
+    for value in [id.clone(),file.name.clone(),file.mime.clone()] {
+        if value.is_empty() || !header_ok(value) || value.len()>4096 {return move out}
+    }
+    for (key,value) in [("Filename",file.name.clone()),("MessageID",id.clone()),("MIMEType",file.mime.clone()),
+                        ("ContentID",""),("Disposition","attachment")] {
+        out.push_str("--$boundary\r\nContent-Disposition: form-data; name=\"$key\"\r\n\r\n$value\r\n")
+    }
+    for (key,encoded) in [("KeyPackets",file.packet.clone()),("DataPacket",file.data.clone()),("Signature",file.signature.clone())] {
+        if encoded=="" || encoded.len()>8388608 {return std.bytes.Bytes.new()}
+        let data=std.enc.base64_decode_vec(encoded,.Standard) ?? return std.bytes.Bytes.new()
+        if data.is_empty() {return std.bytes.Bytes.new()}
+        let filename=std.text.ascii_lower_str(key)
+        out.push_str("--$boundary\r\nContent-Disposition: form-data; name=\"$key\"; filename=\"$filename\"\r\nContent-Type: application/octet-stream\r\n\r\n")
+        out.push_bytes(data.view_of())
+        out.push_str("\r\n")
+        if out.len()>8388608 {return std.bytes.Bytes.new()}
+    }
+    out.push_str("--$boundary--\r\n")
+    move out
+}
+
+struct ForwardedPart { name:str, encoded:str }
+
+priv fn mail_date(seconds:u64) -> str {
+    if seconds>9223372036 {return ""}
+    let iso=std.time.format_rfc3339(std.time.Timestamp {ns:seconds.to_i64()*1000000000})
+    let weekdays:Vec<str> =["Thu","Fri","Sat","Sun","Mon","Tue","Wed"]
+    let months:Vec<str> =["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"]
+    let month=std.num.parse_u64(iso[5..7]) ?? return ""
+    "${weekdays[(seconds/86400)%7]}, ${iso[8..10]} ${months[month-1]} ${iso[0..4]} ${iso[11..19]} +0000"
+}
+
+priv fn encoded_subject(value:str) -> str {
+    if !header_ok(value) {return ""}
+    let encode=value.starts_with("=?")
+    for b in std.bytes.of_str(value) {if b<32 || b>126 {encode=true}}
+    if !encode {if value.len()>970 {return ""}; return value.clone()}
+    // Each RFC 2047 encoded word is at most 75 bytes, including its wrappers.
+    let words:Vec<str> =[]
+    let part=""
+    for ch in value.chars() {
+        let next=std.text.from_scalar(ch)
+        if part.len()+next.len()>45 {
+            words.push("=?UTF-8?B?${std.enc.base64_str(part,.Standard)}?=")
+            part=""
+        }
+        part.push(next)
+    }
+    if part!="" {words.push("=?UTF-8?B?${std.enc.base64_str(part,.Standard)}?=")}
+    std.text.join(words,"\r\n ")
+}
+
+priv fn mail_disposition(name:str) -> str {
+    if name=="" || !header_ok(name) {return ""}
+    let printable=true
+    for b in std.bytes.of_str(name) {if b<32 || b>126 {printable=false}}
+    if printable {
+        let escaped=name.replace("\\","\\\\").replace("\"","\\\"")
+        return "attachment; filename=\"$escaped\""
+    }
+    let out="attachment; filename*=utf-8''"
+    for b in std.bytes.of_str(name) {
+        if std.text.is_ascii_alnum(b) || b=='-' || b=='_' || b=='.' {
+            out.push(std.text.from_scalar(b.to_u32()))
+        } else {
+            out.push("%")
+            out.push(std.text.from_scalar(std.enc.hex_digit_upper((b>>4).to_u64()).to_u32()))
+            out.push(std.text.from_scalar(std.enc.hex_digit_upper((b&15).to_u64()).to_u32()))
+        }
+    }
+    move out
+}
+
+priv fn append_part(mut out:str,boundary:str,part:ForwardedPart,plain:bool) -> bool {
+    let data:view str=part.encoded
+    if data.len()>5242880 || !std.text.is_ascii(data) {return false}
+    out.push("--$boundary\r\n")
+    if plain {
+        out.push("Content-Type: text/plain; charset=utf-8\r\n")
+    } else {
+        let disposition=mail_disposition(part.name)
+        if disposition=="" || disposition.len()>960 {return false}
+        out.push("Content-Disposition: $disposition\r\nContent-Type: application/octet-stream\r\n")
+    }
+    out.push("Content-Transfer-Encoding: base64\r\n\r\n")
+    let pos=0u64
+    while pos<data.len() {
+        let end=std.num.min(pos+76,data.len())
+        out.push(data[pos..end])
+        out.push("\r\n")
+        pos=end
+    }
+    out.push("\r\n")
+    out.len()<=5242880
+}
+
+// Rebuild a minimal message. Never copy the source transport headers, BCC,
+// HTML or provider-supplied attachment MIME types into the forwarded file.
+fn encode_forward(from:str,to:str,cc:str,subject:str,seconds:u64,text:str,parts:Vec<ForwardedPart>,boundary:str) -> str {
+    let date=mail_date(seconds)
+    let title=encoded_subject(subject)
+    if date=="" || title=="" || !address_allowed(from) || parts.len()>10 || text.len()>5242880 ||
+       boundary.len()!=60 || !std.enc.is_lower_hex(boundary) {return ""}
+    let out="From: $from\r\n"
+    for (field,raw) in [("To",to.clone()),("Cc",cc.clone())] {
+        let emails=std.json.decode<Vec<str>>(raw) ?? return ""
+        if emails.len()>1000 {return ""}
+        for address in emails {if !address_allowed(address) {return ""}}
+        if !emails.is_empty() {out.push("$field: ${std.text.join(emails,",\r\n ")}\r\n")}
+    }
+    out.push("Subject: $title\r\nDate: $date\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"$boundary\"\r\n\r\n")
+    let body=ForwardedPart {name:"",encoded:std.enc.base64_str(text,.Standard)}
+    if !append_part(mut out,boundary,body,true) {return ""}
+    for part in parts {
+        let bytes=std.enc.base64_decode_vec(part.encoded,.Standard) ?? return ""
+        if std.enc.base64_str(bytes.view_of(),.Standard)!=part.encoded || !append_part(mut out,boundary,part,false) {return ""}
+    }
+    out.push("--$boundary--\r\n")
+    if out.len()>5242880 {return ""}
+    std.enc.base64_str(out,.Standard)
+}
+
+test "outgoing MIME headers and encoded file data preserve the safe subset" {
+    assert mail_date(0)=="Thu, 01 Jan 1970 00:00:00 +0000"
+    assert mail_date(1735689600)=="Wed, 01 Jan 2025 00:00:00 +0000"
+    assert encoded_subject("☃")=="=?UTF-8?B?4piD?="
+    assert mail_disposition("a ☃.txt")=="attachment; filename*=utf-8''a%20%E2%98%83.txt"
+    let boundary=std.text.repeat("a",60)
+    let parts:Vec<ForwardedPart> = [ForwardedPart {name:"note.txt",encoded:"ZmlsZQ=="}]
+    let value=encode_forward("a@example.test","[]","[]","Subject",0,"body",parts,boundary)
+    let raw=std.enc.base64_decode_vec(value,.Standard) ?? []
+    let msg=std.text.from_utf8_slice(raw.view_of()) ?? ""
+    assert msg.contains("Subject: Subject\r\n")
+    assert msg.contains("filename=\"note.txt\"")
+    assert msg.contains("\r\n\r\nZmlsZQ==\r\n")
+    assert !msg.contains("Bcc:")
+    assert encode_forward("a@example.test","[]","[]","Subject\r\nBcc: x",0,"body",parts,boundary)==""
+    assert encode_forward("a@example.test","[]","[]","Subject",0,"body",[ForwardedPart {name:"x",encoded:"a\n"}],boundary)==""
+}
+
+test "outgoing multipart includes only encrypted file parts and reviewed metadata" {
+    let boundary=std.text.repeat("1",60)
+    let file=MailFile {name:"doc.txt",mime:"text/plain",key:"private",data:"ZGF0YQ==",packet:"cGFja2V0",signature:"c2ln"}
+    let form=upload_body("draft-1",file,boundary).to_str() ?? ""
+    assert form.starts_with("--$boundary\r\n")
+    assert form.contains("name=\"KeyPackets\"")
+    assert form.contains("\r\n\r\npacket\r\n")
+    assert form.contains("\r\n\r\ndata\r\n")
+    assert form.contains("\r\n\r\nsig\r\n")
+    assert !form.contains("private")
+    assert upload_body("draft\r\n",file,boundary).len()==0
+}

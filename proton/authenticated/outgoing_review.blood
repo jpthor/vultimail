@@ -8,15 +8,15 @@ struct Delivery {
     until: u64 = 0,
 }
 
-fn delivery_fresh(d: Delivery) -> bool needs { Vault } {
+fn delivery_fresh(d: Delivery) -> bool needs { std.sys.Clock } {
     if d.until==0 { return d.stamp==0 && d.parent=="" && d.cc.is_empty() }
     if std.perf.now_ns()>=d.until { return false }
     if d.stamp==0 { return d.parent!="" }
-    let now = std.num.parse_u64(mail_bridge("",r#"{"Action":"now"}"#,32)) ?? 0
+    let now = mail_now_ms()
     now>0 && d.stamp>=60 && d.stamp<=253402387199 && now<=(d.stamp-60)*1000
 }
 
-priv fn reply_addresses(row: std.json.DocNode, sender: str) -> str needs { Vault } {
+priv fn reply_addresses(row: std.json.DocNode, sender: str) -> str {
     if sender=="" { return "" }
     let fallback="[${quoted(sender)}]"
     let .Some(headers)=row.get("ParsedHeaders") else { return fallback }
@@ -26,13 +26,13 @@ priv fn reply_addresses(row: std.json.DocNode, sender: str) -> str needs { Vault
     while it.next(headers) is .Some(header) {
         if std.text.ascii_lower_str(header.key_str())!="reply-to" { continue }
         if result!="" || !header.value.is_str() { return "" }
-        result=mail_bridge("","{\"Action\":\"replyTo\",\"Text\":${header.value.encode()}}",65536)
+        result=reply_list(header.value.as_str() ?? return "")
         if result=="" { return "" }
     }
     if result=="" { fallback } else { move result }
 }
 
-fn reviewed_send(mut a: Account, op: str, args: std.json.DocNode) -> str needs { Vault, ProtonCurl, std.sys.Random } {
+fn reviewed_send(mut a: Account, op: str, args: std.json.DocNode) -> str needs { std.os.Libc, std.sys.Clock, Vault, ProtonCurl, std.sys.Random } {
     // Consume before parsing or reading any message. Changes and stale tokens
     // both require a fresh review, even if no request reached the provider.
     let prior=RuleReview { token:a.mail_review.token.clone(),snapshot:a.mail_review.snapshot.clone(),until:a.mail_review.until }
@@ -56,11 +56,8 @@ fn reviewed_send(mut a: Account, op: str, args: std.json.DocNode) -> str needs {
     let now=0u64
     if delayed {
         if !a.grants.contains("schedule") || instant=="" || zone=="" { return "null" }
-        let clock=obj(mail_bridge("","{\"Action\":\"clock\",\"Text\":${quoted(instant)},\"Name\":${quoted(zone)}}",128))
-        if clock.is_empty() { return "null" }
-        let .Some(value)=clock.root().get("Offset") else { return "null" }
-        offset=value.as_i64() ?? { return "null" }
-        now=unsigned_arg(clock.root(),"Now",0)
+        now=mail_now_ms()
+        offset=delivery_offset(instant,zone,now) ?? return "null"
     } else if !reply { return "null" }
     let folder=provider_string(args,"folder")
     let handle=provider_string(args,"message_id")
@@ -165,4 +162,35 @@ test "delivery requires a matching zone and at least sixty seconds lead time" (s
     let iso="2039-07-02T09:00:00+04:00"
     assert (wf_stamp(iso,14400,now)==stamp)==(delta>=60000)
     assert wf_stamp(iso,14401+tape.pick(86400).to_i64(),now)==-1
+}
+
+fn mail_now_ms() -> u64 needs {std.sys.Clock} {
+    let now=std.time.wall_ns()
+    if now<=0 {0} else {now.to_u64()/1000000}
+}
+
+// Resolve the user's offset-bearing instant against the same TZif database
+// DAV uses. Use whole seconds here so dates beyond 2262 don't overflow.
+fn delivery_offset(instant:str,name:str,now:u64) -> Option<i64> needs {std.os.Libc} {
+    if now==0 || name=="Local" || name=="" || !std.text.is_ascii_alpha(name.byte(0)) {return .None}
+    let at=wf_parse_stamp(instant,.None,now)
+    if at<0 {return .None}
+    let rules=zone_rules(name) ?? return .None
+    let offset=rules.tz.offset_at(at).offset_secs.to_i64()
+    if wf_stamp(instant,offset,now)!=at {return .None}
+    .Some(offset)
+}
+
+test "outgoing delivery resolves DST at the requested instant and rejects gaps" {
+    provide {std.os.Libc} {
+        let ny="America/New_York"
+        assert delivery_offset("2024-03-10T02:15:00-05:00",ny,1).is_none()
+        assert delivery_offset("2024-11-03T01:30:00-04:00",ny,1)==.Some(-14400)
+        assert delivery_offset("2024-11-03T01:30:00-05:00",ny,1)==.Some(-18000)
+        assert delivery_offset("2039-07-02T09:00:00+04:00","Asia/Dubai",1)==.Some(14400)
+        assert delivery_offset("2300-12-31T23:59:59Z","UTC",1)==.Some(0)
+        for name in ["Local","../utc","UTC/../UTC","UTC/",""] {
+            assert delivery_offset("2039-07-02T09:00:00Z",name,1).is_none()
+        }
+    }
 }

@@ -2,14 +2,10 @@ package main
 
 import (
 	"bytes"
-	"crypto/sha256"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"io"
-	"mime/multipart"
 	"strings"
-	"unicode/utf8"
 
 	pgp "github.com/ProtonMail/gopenpgp/v2/crypto"
 )
@@ -19,12 +15,8 @@ import (
 const mailFileLimit = 5 << 20
 
 type outgoingInput struct {
-	From, Subject                             string
-	To, Cc                                    []string
-	Date                                      int64
-	Files                                     []forwardedPart
-	Action, Text, Public, Name, Mime, Message string
-	Data, Packet, Signature, Key              []byte
+	Action, Text, Public         string
+	Data, Packet, Signature, Key []byte
 }
 
 func outgoing(r *Request) []byte {
@@ -35,16 +27,6 @@ func outgoing(r *Request) []byte {
 	defer clear(in.Data)
 	defer clear(in.Key)
 	switch in.Action {
-	case "clock":
-		return outgoingClock(in.Text, in.Name)
-	case "now":
-		return outgoingNow()
-	case "replyTo":
-		return outgoingReplyTo(in.Text)
-	case "eml":
-		return outgoingEML(in)
-	case "encode":
-		return []byte(base64.StdEncoding.EncodeToString([]byte(in.Text)))
 	case "wrap":
 		if len(in.Key) != 32 || !strings.HasPrefix(in.Public, "-----BEGIN PGP PUBLIC KEY BLOCK-----") {
 			return nil
@@ -64,9 +46,7 @@ func outgoing(r *Request) []byte {
 			return nil
 		}
 		return []byte(base64.StdEncoding.EncodeToString(packet))
-	case "multipart":
-		return outgoingMultipart(in)
-	case "body", "file", "open", "text":
+	case "body", "file", "open":
 	default:
 		return nil
 	}
@@ -95,7 +75,7 @@ func outgoing(r *Request) []byte {
 	if err != nil {
 		return nil
 	}
-	if in.Action == "open" || in.Action == "text" {
+	if in.Action == "open" {
 		if len(in.Packet) == 0 || len(in.Data) == 0 || len(in.Data) > mailFileLimit+65536 {
 			return nil
 		}
@@ -115,21 +95,7 @@ func outgoing(r *Request) []byte {
 		if err != nil || len(data) > mailFileLimit {
 			return nil
 		}
-		if in.Action == "text" {
-			data = bytes.TrimPrefix(data, []byte{0xef, 0xbb, 0xbf})
-			if !utf8.Valid(data) || bytes.IndexByte(data, 0) >= 0 {
-				return nil
-			}
-			end := 0
-			for n := 0; n < 12000 && end < len(data); n++ {
-				_, w := utf8.DecodeRune(data[end:])
-				end += w
-			}
-			result, _ := json.Marshal(map[string]any{"body": string(data[:end]), "truncated": end < len(data)})
-			return result
-		}
-		digest := sha256.Sum256(data)
-		result, _ := json.Marshal(map[string]any{"base64": base64.StdEncoding.EncodeToString(data), "sha256": hex.EncodeToString(digest[:])})
+		result, _ := json.Marshal(map[string]any{"base64": data})
 		return result
 	}
 	sk, err := pgp.GenerateSessionKeyAlgo("aes256")
@@ -173,33 +139,4 @@ func outgoing(r *Request) []byte {
 	}
 	result, _ := json.Marshal(map[string]any{"Data": encrypted, "Packet": packet, "Signature": sig.GetBinary(), "Key": sk.GetBase64Key()})
 	return result
-}
-
-func outgoingMultipart(in outgoingInput) []byte {
-	if in.Name == "" || in.Message == "" || in.Mime == "" || strings.ContainsAny(in.Name+in.Message+in.Mime, "\x00\r\n") || len(in.Packet) == 0 || len(in.Data) == 0 || len(in.Signature) == 0 {
-		return nil
-	}
-	var buf bytes.Buffer
-	writer := multipart.NewWriter(&buf)
-	for _, pair := range [][2]string{{"Filename", in.Name}, {"MessageID", in.Message}, {"MIMEType", in.Mime}, {"ContentID", ""}, {"Disposition", "attachment"}} {
-		if writer.WriteField(pair[0], pair[1]) != nil {
-			return nil
-		}
-	}
-	for _, part := range []struct {
-		name string
-		data []byte
-	}{{"KeyPackets", in.Packet}, {"DataPacket", in.Data}, {"Signature", in.Signature}} {
-		dest, err := writer.CreateFormFile(part.name, strings.ToLower(part.name))
-		if err != nil {
-			return nil
-		}
-		if _, err = dest.Write(part.data); err != nil {
-			return nil
-		}
-	}
-	if writer.Close() != nil {
-		return nil
-	}
-	return buf.Bytes()
 }

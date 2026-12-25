@@ -29,7 +29,7 @@ fn forwarded_eml(mut a: Account, args: std.json.DocNode) -> str needs { Vault, P
     if subject.is_empty() { subject = "(no subject)" }
     if from=="" || to=="" || cc=="" || date>9223372036 || clean_text(subject,400)!=subject { return "" }
     let size = text.len()
-    let parts: Vec<str> = []
+    let parts: Vec<ForwardedPart> = []
     if row.get("Attachments") is .Some(files) {
         if !files.is_array() || files.len()>10 { return "" }
         if files.len()>0 && !outgoing_allowed(a.grants,a.drive_grants,"download_attachment") { return "" }
@@ -45,10 +45,9 @@ fn forwarded_eml(mut a: Account, args: std.json.DocNode) -> str needs { Vault, P
             let data = provider_string(opened.root(),"base64")
             size += data.len()
             if size>5242880 { return "" }
-            parts.push("{\"Name\":${quoted(name)},\"Data\":${quoted(data)}}")
+            parts.push(ForwardedPart {name:move name,encoded:move data})
         }
     }
     if !parts.is_empty() && outgoing_source(mut a,folder,token)!=snapshot { return "" }
-    let payload = "{\"Action\":\"eml\",\"From\":${quoted(from)},\"To\":$to,\"Cc\":$cc,\"Subject\":${quoted(subject)},\"Date\":$date,\"Text\":${quoted(text)},\"Files\":[${std.text.join(parts,",")}]}"
-    mail_bridge("",payload,6990508)
+    encode_forward(from,to,cc,subject,date,text,parts,mail_boundary())
 }

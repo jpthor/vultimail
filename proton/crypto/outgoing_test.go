@@ -74,15 +74,6 @@ func TestOutgoingAttachment(t *testing.T) {
 	if json.Unmarshal(mailOp(t, r, file), &parsed) != nil || !bytes.Equal(text, parsed.Base64) {
 		t.Fatal("attachment mismatch")
 	}
-	file.Action = "multipart"
-	file.Message = "draft-1"
-	file.Name = "doc.txt"
-	file.Mime = "text/plain"
-	form := mailOp(t, r, file)
-	if !bytes.Contains(form, []byte("KeyPackets")) || bytes.Contains(form, text) {
-		t.Fatal("bad upload")
-	}
-	file.Action = "open"
 	file.Data[len(file.Data)-1] ^= 1
 	if mailOp(t, r, file) != nil {
 		t.Fatal("corrupt data accepted")

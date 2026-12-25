@@ -93,7 +93,7 @@ priv fn invite_verify(mut a:Account,token:str,sender:str,scope:str) -> str needs
     move result
 }
 
-fn dav_invite(mut a:Account,op:str,args:std.json.DocNode) -> str needs {Vault,ProtonCurl,std.sys.Random} {
+fn dav_invite(mut a:Account,op:str,args:std.json.DocNode) -> str needs {std.sys.Clock,Vault,ProtonCurl,std.sys.Random} {
     let sender=provider_string(args,"sender")
     if !a.mail || !a.grants.contains("send") || !a.folders.contains("INBOX") || !a.senders.contains(sender) || a.expected=="" {return "null"}
     let base="\"Owner\":${quoted(a.expected)},\"Sender\":${quoted(sender)}"
