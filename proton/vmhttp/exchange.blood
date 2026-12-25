@@ -56,7 +56,7 @@ fn load_roots(ctx:u64)->bool needs {Tls} {
     Tls.default_roots(ctx)==1
 }
 
-fn open_tls(host:[u8],until:u64)->u64 needs {Tls,std.os.Libc,Resolver} {
+fn open_tls(host:[u8],until:u64,port:u16)->u64 needs {Tls,std.os.Libc,Resolver} {
     let ctx=Tls.context(Tls.method())
     if ctx==0 {return 0}
     defer Tls.drop_context(ctx)
@@ -73,7 +73,7 @@ fn open_tls(host:[u8],until:u64)->u64 needs {Tls,std.os.Libc,Resolver} {
         // Match both the certificate hostname and the SNI name.
         if Tls.host(ssl,name)!=1 || Tls.option(ssl,55,0,name)!=1 {return 0}
     }
-    let fd=dial(host,until)
+    let fd=dial(host,until,port)
     if fd<0 {return 0}
     if Tls.bind(ssl,fd)!=1 {let _=Tls.close(fd);return 0}
     loop {
@@ -201,16 +201,16 @@ fn receive_response(ssl:u64,until:u64,persistent:bool,mut out:[u8],mut meta:[u64
     0
 }
 fn exchange(host:[u8],path:[u8],verb:[u8],headers:[u8],body:[u8],mut out:[u8],mut meta:[u64],
-            connect_seconds:i32,total_seconds:i32,mut state:[u64])->i32 needs {Tls,Resolver,std.os.Libc} {
+            connect_seconds:i32,total_seconds:i32,mut state:[u64],port:u16=443)->i32 needs {Tls,Resolver,std.os.Libc} {
     if host.len()==0 || host.len()>253 || body.len()>8388608 || out.len()==0 || out.len()>8388608 ||
        meta.len()!=3 || connect_seconds<=0 || total_seconds<connect_seconds || total_seconds>300 {return 0}
     let start=millis()
     let until=start+1000*connect_seconds.to_u64()
-    let persistent=state.len()==6 && body.len()==0 && std.slice.eq(verb,b"GET") &&
+    let persistent=port==443 && state.len()==6 && body.len()==0 && std.slice.eq(verb,b"GET") &&
         std.slice.eq(host,b"mail.proton.me") && path.len()>=5 && std.slice.eq(path[0..5],b"/api/")
     let request=std.bytes.Bytes.zeroed(32768)
     defer {clear_bytes(mut request)}
-    let n=head(verb,host,path,headers,body.len(),persistent,mut request.slice_mut(0,32768))
+    let n=head(verb,host,path,headers,body.len(),persistent,mut request.slice_mut(0,32768),port)
     if n==0 {return 0}
     // Darwin sockets have SO_NOSIGPIPE. Linux OpenSSL writes require a
     // thread-local mask. Drain only a newly blocked SIGPIPE before restoring.
@@ -228,7 +228,7 @@ fn exchange(host:[u8],path:[u8],verb:[u8],headers:[u8],body:[u8],mut out:[u8],mu
     }
     let born=start
     let ssl=if persistent {borrow_socket(mut state,start,mut born)} else {0u64}
-    if ssl==0 {ssl=open_tls(host,until)}
+    if ssl==0 {ssl=open_tls(host,until,port)}
     if ssl==0 {return if millis()>=until {-1} else {0}}
     defer {discard(ssl)}
     until=start+1000*total_seconds.to_u64()

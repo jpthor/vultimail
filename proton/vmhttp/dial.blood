@@ -67,8 +67,8 @@ fn query(host:[u8],until:u64)->Vec<str> needs {std.os.Libc,Resolver} {
     []
 }
 
-fn dial(host:[u8],until:u64)->i32 needs {std.os.Libc,Resolver} {
-    let addresses=std.sys.SocketAddr.from_dns(query(host,until),443) ?? return -1
+fn dial(host:[u8],until:u64,port:u16)->i32 needs {std.os.Libc,Resolver} {
+    let addresses=std.sys.SocketAddr.from_dns(query(host,until),port) ?? return -1
     for i in 0..addresses.len() {
         let now=millis()
         if now>=until {break}

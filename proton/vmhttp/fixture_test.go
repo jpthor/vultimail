@@ -20,7 +20,7 @@ import (
 func TestExchange(t *testing.T) {
 	tmp := t.TempDir()
 	crt, key := filepath.Join(tmp, "cert.pem"), filepath.Join(tmp, "key.pem")
-	cmd := exec.Command("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=mail.proton.me", "-addext", "subjectAltName=DNS:mail.proton.me,DNS:app.simplelogin.io", "-keyout", key, "-out", crt)
+	cmd := exec.Command("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=mail.proton.me", "-addext", "subjectAltName=DNS:mail.proton.me,DNS:app.simplelogin.io,DNS:family.example.invalid", "-keyout", key, "-out", crt)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("%v %s", err, out)
 	}
@@ -31,7 +31,7 @@ func TestExchange(t *testing.T) {
 	var mu sync.Mutex
 	var clients []string
 	s := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.TLS == nil || r.TLS.ServerName != r.Host || r.Close == (r.Host == "mail.proton.me" && r.Method == "GET" && strings.HasPrefix(r.URL.Path, "/api/")) {
+		if r.TLS == nil || r.TLS.ServerName != strings.Split(r.Host, ":")[0] || r.Close == (r.Host == "mail.proton.me" && r.Method == "GET" && strings.HasPrefix(r.URL.Path, "/api/")) {
 			t.Error("bad TLS host or connection policy")
 		}
 		b, _ := io.ReadAll(r.Body)
@@ -82,6 +82,11 @@ func TestExchange(t *testing.T) {
 			z := zlib.NewWriter(w)
 			z.Write([]byte("yes"))
 			z.Close()
+		case "/family/join":
+			if r.Host != "family.example.invalid:8443" || r.Method != "POST" || string(b) != "signed-proof" || r.Header.Get("Authorization") != "" || r.Header.Get("Content-Type") != "application/octet-stream" {
+				t.Error("family post scope")
+			}
+			w.Write([]byte("family-test"))
 		case "/redirect":
 			http.Redirect(w, r, "/unexpected", 302)
 		case "/large":

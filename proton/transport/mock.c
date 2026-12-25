@@ -265,3 +265,10 @@ uint64_t vm_proton_https(const uint8_t *uid, size_t uid_len,
     meta[0] = status;
     return sink.used;
 }
+
+// Offline invites are handled by the owner fixture. Never dial an origin.
+uint64_t vm_proton_invite(const uint8_t *origin,size_t olen,const uint8_t *proof,size_t plen,
+                          uint8_t *out,size_t cap) {
+    (void)origin; (void)olen; (void)proof; (void)plen; (void)out; (void)cap;
+    return 0;
+}

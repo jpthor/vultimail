@@ -43,6 +43,7 @@ int main(int argc,char **argv) {
     if(vm_alias_fetch(B("alias"),B("PATCH"),B("alias/5"),B("{}"),buf,1048576)!=2 || memcmp(buf,"{}",2)) return 4;
     const char body[]="--012345678901234567890123456789012345678901234567890123456789\r\nabc";
     if(vm_auth_mail_upload(B("uid"),B("fixture"),B(body),buf,65536)!=3 || memcmp(buf,"yes",3)) return 5;
+    if(vm_proton_invite(B("https://family.example.invalid:8443"),B("signed-proof"),buf,65)!=11 || memcmp(buf,"family-test",11)) return 15;
     uint64_t res[3]={0};
     if(vmhttp_exchange(B("wrong.invalid"),B("/"),B("GET"),NULL,0,NULL,0,buf,8,res,3,2,3)!=0) return 6;
     if(vmhttp_exchange(B("mail.proton.me"),B("/redirect"),B("GET"),NULL,0,NULL,0,buf,8,res,3,2,3)!=0) return 7;

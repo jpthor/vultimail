@@ -2,7 +2,7 @@ namespace vmhttp
 
 // Pure HTTP framing only. TLS, certificate verification and deadlines stay
 // outside the Blood HTTP client. Never invoke http.Client.Host.
-pub fn head(verb:[u8], host:[u8], target:[u8], lines:[u8], size:u64, persistent:bool, mut out:[u8]) -> u64 {
+pub fn head(verb:[u8], host:[u8], target:[u8], lines:[u8], size:u64, persistent:bool, mut out:[u8], port:u16=443) -> u64 {
     let method:http.Method=match std.text.from_utf8_slice(verb) ?? return 0 {
         "GET"=>.Get, "PUT"=>.Put, "POST"=>.Post, "DELETE"=>.Delete, "PATCH"=>.Patch,
         _=>return 0,
@@ -11,7 +11,7 @@ pub fn head(verb:[u8], host:[u8], target:[u8], lines:[u8], size:u64, persistent:
     let path=std.text.from_utf8_slice(target) ?? return 0
     let headers=std.text.from_utf8_slice(lines) ?? return 0
     if !path.starts_with("/") || path.contains("#") || path.contains("\\") || size>8388608 {return 0}
-    let url=http.Url {scheme:.Https,host:move name,port:443,target:move path}
+    let url=http.Url {scheme:.Https,host:move name,port:port,target:move path}
     let raw=http.format_request_head(method,url,"*/*",headers,size,persistent) ?? return 0
     if raw.len()>out.len() {return 0}
     std.slice.copy_from(mut out,std.bytes.of_str(raw))

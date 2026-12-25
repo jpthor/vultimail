@@ -17,7 +17,7 @@ if [[ " $* " == *" --check "* ]]; then
     stage=$(mktemp -d)
     trap 'rm -rf "$stage"' EXIT
     cp ./*.blood package.lock "$stage/"
-    sed 's/let fd=dial(host,until)/let fd=Resolver.fixture()/; /fn load_roots(/,/^}/s/if std.os.target() is .Linux/if false/' exchange.blood >"$stage/exchange.blood"
+    sed 's/let fd=dial(host,until,port)/let fd=Resolver.fixture()/; /fn load_roots(/,/^}/s/if std.os.target() is .Linux/if false/' exchange.blood >"$stage/exchange.blood"
     sed '/extern service Resolver {/a\
     fn fixture()->i32 = "fixture_connect";
 ' dial.blood >"$stage/dial.blood"
