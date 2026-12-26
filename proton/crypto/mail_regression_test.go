@@ -321,6 +321,20 @@ func TestFolderCountsAndBindings(t *testing.T) {
 	if len(names) != 7 || names[5].(record)["folder"] != "Labels/To review" || names[6].(record)["folder"] != "Folders/Filed" || strings.Contains(string(driveJSON(names)), "77") || !reflect.DeepEqual(names[0].(record)["counts"], record{"UNSEEN": "3", "MESSAGES": "10"}) {
 		t.Fatal("folder inventory or counts")
 	}
+	write("counts.json", record{"Code": 1000, "Counts": []record{{"LabelID": "0", "Total": 11, "Unread": 4}}})
+	if fresh := call("list_folders", record{})["folders"].([]any); fresh[0].(record)["counts"].(record)["MESSAGES"] != "11" {
+		t.Fatal("repeated listing returned stale counts")
+	}
+	write("counts.json", record{"Code": 999})
+	if call("list_folders", record{}) != nil {
+		t.Fatal("count failure returned a stale listing")
+	}
+	write("counts.json", record{"Code": 1000, "Counts": []record{}})
+	write("folders.json", record{"Code": 1000, "Labels": []record{}})
+	if fresh := call("list_folders", record{})["folders"].([]any); len(fresh) != 6 {
+		t.Fatal("failed count did not invalidate folder inventory")
+	}
+	write("folders.json", record{"Code": 1000, "Labels": []record{folder}})
 	row := syntheticMessage(1)
 	write("messages.json", record{"Code": 1000, "Messages": []record{row}})
 	write("message.json", record{"Code": 1000, "Message": row})

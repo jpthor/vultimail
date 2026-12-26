@@ -33,6 +33,7 @@ struct Account {
     content: bool = false,
     organize: bool = false,
     custom_folders: bool = false,
+    folder_list_until: u64 = 0,
     labels: Map<str,str> = Map.new<str,str>(),
     names: Vec<str> = [],
     folders: Vec<str> = ["INBOX"],
@@ -188,6 +189,7 @@ fn verify_account(mut a: Account) -> bool needs { ProtonCurl } {
 }
 
 fn bind_identity(mut a: Account, user: HttpReply) -> bool needs { ProtonCurl } {
+    a.folder_list_until=0
     if !successful(user) { return false }
     let doc = obj(user.body)
     let .Some(info) = doc.root().get("User") else { return false }

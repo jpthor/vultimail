@@ -6,9 +6,10 @@ fn selected_label(a: Account, folder: str) -> str {
     ""
 }
 
-// Resolve top-level labels from the provider for each request. Bind handles
+// Resolve labels afresh for any operation that acts on a folder. Bind handles
 // to the resolved ID so a reused name cannot redirect an old mail handle.
 fn refresh_labels(mut a: Account) -> bool needs { Vault, ProtonCurl, std.sys.Random } {
+    a.folder_list_until=0
     if !a.custom_folders { return false }
     let names: Vec<str> = []
     let labels = Map.new<str,str>()

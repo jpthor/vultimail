@@ -139,6 +139,7 @@ fn account_frame(raw: [u8], mut a: Account, worker: bool) -> str needs { std.os.
 }
 
 fn selected_request(mut a: Account,op:str,args:std.json.DocNode,worker:bool) -> str needs { std.os.Libc, std.sys.Clock, Vault, ProtonCurl, std.sys.Random } {
+    if op!="list_folders" || !args.is_object() || args.len()!=0 {a.folder_list_until=0}
     let policy = Access { mail: a.mail, content: a.content, organize: a.organize, calendar: !worker && !a.calendar.is_empty(), contacts: !worker && a.contact_access,
         bound: !a.failed && !a.users.is_empty() && !a.addresses.is_empty() }
     if args.is_object() && policy.bound {

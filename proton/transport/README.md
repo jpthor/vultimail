@@ -127,6 +127,9 @@ mail labels (types 1 and 3) and message counts, since a custom folder listing
 requests all three in sequence. Other API reads use 250 ms.
 This can happen once per minute. The next request opens a new connection.
 No request is replayed and no service status or folder count is cached.
+Consecutive folder listings may reuse the label names and IDs for three
+seconds from a successful refresh. A different operation, account rebind
+or failed count ends reuse. Operations on custom folders resolve them afresh.
 
 From a checkout, run `VULTIMAIL_BLOOD_BIN="$PWD/blood/vultimail" benchmarks/mcp-loopback.sh`
 with a built worker. The benchmark builds a separate mock owner in a
@@ -135,6 +138,11 @@ and contact probes, five calendar listings and five folder listings in each
 of five repetitions. One run uses a steady 30 ms delay. A second run delays
 the first connection by 300 ms per request. A third changes the first
 connection from 30 to 180 ms per request just before the first folder
-listing. The test checks request count, rotation after both label reads,
-connection count and median recovery. It does not predict latency on a
-uniformly slow network or include Drive, SimpleLogin or SSH.
+listing. A fourth delays every connection by 180 ms per request. The test
+checks all 25 count requests, 72 total requests, connection rotation and
+median recovery. It does not include Drive, SimpleLogin or SSH.
+
+On Linux, a separate zero-delay run keeps one worker and one mock owner
+alive for 1,100 mixed calls. The test records RSS, swap, RSS plus swap and
+peak RSS at 11, 550 and 1,100 calls and after ten idle seconds. This is a
+short allocation check with small fixtures. VPS idle behavior can differ.

@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -24,6 +25,28 @@ func must(t *testing.T, err error) {
 	if err != nil {
 		t.Fatal(err)
 	}
+}
+
+// Only sample the two synthetic child processes. Never log raw proc files.
+func memorySample(t *testing.T, role string, pid, calls int, idle bool) {
+	t.Helper()
+	raw, err := os.ReadFile(fmt.Sprintf("/proc/%d/status", pid))
+	must(t, err)
+	fields := map[string]int{}
+	for _, line := range strings.Split(string(raw), "\n") {
+		key, value, ok := strings.Cut(line, ":")
+		if ok && (key == "VmRSS" || key == "VmHWM" || key == "VmSwap") {
+			var n int
+			_, err := fmt.Sscanf(value, "%d kB", &n)
+			must(t, err)
+			fields[key] = n
+		}
+	}
+	if len(fields) != 3 {
+		t.Fatal("missing Linux memory statistics")
+	}
+	t.Logf("%s calls=%d idle=%t KiB rss=%d swap=%d rss+swap=%d peak=%d", role, calls, idle,
+		fields["VmRSS"], fields["VmSwap"], fields["VmRSS"]+fields["VmSwap"], fields["VmHWM"])
 }
 
 func TestMixedReads(t *testing.T) {
@@ -51,6 +74,7 @@ func TestMixedReads(t *testing.T) {
 	var mu sync.Mutex
 	var sockets map[string]int
 	var scenario string
+	var counts int
 	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		row, ok := routes[r.RequestURI]
 		if !ok || r.Method != "GET" || r.Host != "mail.proton.me" {
@@ -60,7 +84,16 @@ func TestMixedReads(t *testing.T) {
 		}
 		mu.Lock()
 		sockets[r.RemoteAddr]++
+		if r.RequestURI == "/api/mail/v4/messages/count" {
+			counts++
+		}
 		delay := 30 * time.Millisecond
+		if scenario == "memory" {
+			delay = 0
+		}
+		if scenario == "uniformly-slow" {
+			delay = 180 * time.Millisecond
+		}
 		if len(sockets) == 1 {
 			switch scenario {
 			case "slow-first":
@@ -97,10 +130,15 @@ func TestMixedReads(t *testing.T) {
 		t.Fatalf("%v %s", err, log)
 	}
 	var steady time.Duration
-	for _, mode := range []string{"steady", "slow-first", "slow-mid-session"} {
+	modes := []string{"steady", "slow-first", "slow-mid-session", "uniformly-slow"}
+	if runtime.GOOS == "linux" {
+		modes = append(modes, "memory")
+	}
+	for _, mode := range modes {
 		degraded := mode != "steady"
 		mu.Lock()
 		scenario = mode
+		counts = 0
 		sockets = map[string]int{}
 		mu.Unlock()
 		t.Run(mode, func(t *testing.T) {
@@ -160,7 +198,11 @@ func TestMixedReads(t *testing.T) {
 			fmt.Fprintln(in, `{"jsonrpc":"2.0","method":"notifications/initialized"}`)
 			rpc("tools/list", "{}")
 			samples := map[string][]time.Duration{}
-			for rep := 0; rep < 5; rep++ {
+			rounds := 5
+			if mode == "memory" {
+				rounds = 100
+			}
+			for rep := 0; rep < rounds; rep++ {
 				start := time.Now()
 				for i := 0; i < 11; i++ {
 					name, args := "list_folders", "{}"
@@ -177,6 +219,16 @@ func TestMixedReads(t *testing.T) {
 					samples[name] = append(samples[name], time.Since(begin))
 				}
 				samples["session"] = append(samples["session"], time.Since(start))
+				if mode == "memory" && (rep == 0 || rep == 49 || rep == 99) {
+					memorySample(t, "worker", worker.Process.Pid, (rep+1)*11, false)
+					memorySample(t, "owner", owner.Process.Pid, (rep+1)*11, false)
+				}
+			}
+			if mode == "memory" {
+				time.Sleep(10 * time.Second)
+				memorySample(t, "worker", worker.Process.Pid, rounds*11, true)
+				memorySample(t, "owner", owner.Process.Pid, rounds*11, true)
+				return
 			}
 			mu.Lock()
 			defer mu.Unlock()
@@ -184,12 +236,14 @@ func TestMixedReads(t *testing.T) {
 			for _, count := range sockets {
 				total += count
 			}
-			if total != 112 || (!degraded && len(sockets) != 1) || (degraded && len(sockets) != 2) {
-				t.Fatal("unexpected request or socket count", total, len(sockets))
+			// Two enrollment requests, then five rounds of two probes,
+			// five calendars, two label lookups and five live counts.
+			if total != 72 || counts != 25 || (!degraded && len(sockets) != 1) || (degraded && len(sockets) != 2) {
+				t.Fatal("unexpected requests, counts or sockets", total, counts, len(sockets))
 			}
-			if mode == "slow-mid-session" {
+			if mode == "slow-mid-session" || mode == "uniformly-slow" {
 				for _, count := range sockets {
-					if count != 11 && count != 101 {
+					if count != 11 && count != 61 {
 						t.Fatal("expected rotation after the two label reads", count)
 					}
 				}
@@ -200,7 +254,7 @@ func TestMixedReads(t *testing.T) {
 				if name == "session" {
 					if !degraded {
 						steady = values[len(values)/2]
-					} else if values[len(values)/2] > 2*steady {
+					} else if mode != "uniformly-slow" && values[len(values)/2] > 2*steady {
 						t.Error("warm session did not recover after socket rotation")
 					}
 				}
