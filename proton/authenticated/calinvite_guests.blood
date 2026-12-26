@@ -62,31 +62,48 @@ fn valid_invitation_target(event:std.json.DocNode,cal:str,id:str) -> bool {
     true
 }
 
+// The summary and detail views may differ in order, row IDs and update
+// timestamps. Both must independently cover the entire approved audience.
+priv fn guest_statuses(rows:std.json.DocNode,p:InvitePlan)->Option<Map<str,u64>> {
+    if !rows.is_array() || rows.len()!=p.prior_tokens.len() {return .None}
+    let statuses=Map.new<str,u64>()
+    let it=rows.elems()
+    while it.next(rows) is .Some(row) {
+        let key=provider_string(row,"Token")
+        let status=unsigned_arg(row,"Status",99)
+        if !p.prior_tokens.contains(key) || statuses.lookup(key).is_some() || status>10 {return .None}
+        statuses.insert(move key,status)
+    }
+    .Some(move statuses)
+}
+
 fn previous_guests(event:std.json.DocNode,p:InvitePlan) -> Option<str> {
     let value=""
     let list="[]"
     if event.get("Attendees") is .Some(rows) && !rows.is_null() {list=rows.encode()}
-    if event.get("AttendeesInfo") is .Some(info) && !info.is_null() {
+    if event.get("AttendeesInfo") is .Some(info) && !info.is_null() && !(info.is_array() && info.len()==0) {
         if !info.is_object() {return .None}
         if info.get("MoreAttendees") is .Some(more) && more.encode()!="0" && more.encode()!="false" {return .None}
         if info.get("Attendees") is .Some(rows) {
-            if list!="[]" && list!=rows.encode() {return .None}
+            if list!="[]" && list!=rows.encode() {
+                let summary=obj(list)
+                if summary.is_empty() {return .None}
+                let prior=guest_statuses(summary.root(),p) ?? return .None
+                let details=guest_statuses(rows,p) ?? return .None
+                for token in p.prior_tokens {
+                    if prior.lookup(token)!=details.lookup(token) {return .None}
+                }
+            }
             list=rows.encode()
         }
     }
     let rows=obj(list)
-    if rows.is_empty() || !rows.root().is_array() || rows.root().len()!=p.prior_tokens.len() {return .None}
+    if rows.is_empty() || guest_statuses(rows.root(),p).is_none() {return .None}
     if !p.prior_tokens.is_empty() {
         let cards=event.get("AttendeesEvents") ?? return .None
         if !cards.is_array() || cards.len()!=1 {return .None}
         value=",\"PreviousAttendees\":${cards.encode()}"
     } else if event.get("AttendeesEvents") is .Some(cards) && !cards.is_null() && cards.encode()!="[]" {return .None}
-    let seen=Set.new<str>()
-    let it=rows.root().elems()
-    while it.next(rows.root()) is .Some(row) {
-        let key=provider_string(row,"Token")
-        if !p.prior_tokens.contains(key) || !seen.insert(key.clone()) || unsigned_arg(row,"Status",99)>10 {return .None}
-    }
     .Some(move value)
 }
 
@@ -102,10 +119,16 @@ fn attendee_fields(p:InvitePlan,existing:str) -> Option<str> {
             let it=rows.elems()
             while it.next(rows) is .Some(row) {
                 let token=provider_string(row,"Token")
+                if !p.tokens.contains(token) {continue}
                 let status=unsigned_arg(row,"Status",99)
                 let comment="null"
                 if row.get("Comment") is .Some(v) && !v.is_null() {
-                    if !v.is_str() || v.encode().len()>4096 {return .None}
+                    if v.encode().len()>4096 {return .None}
+                    if !v.is_str() {
+                        if !owner_fields(v,["Type","Message"]) || unsigned_arg(v,"Type",2)>1 {return .None}
+                        let message=v.get("Message") ?? return .None
+                        if !message.is_str() {return .None}
+                    }
                     comment=v.encode()
                 }
                 old.insert(token.clone(),"\"Status\":$status,\"Comment\":$comment")

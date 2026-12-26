@@ -237,8 +237,64 @@ func TestCalendarInvitations(t *testing.T) {
 	if got := submit("update_event", add); got["updated"] != true || got["delivery"] != "submitted" {
 		t.Fatal("adding first attendee failed", got)
 	}
-	if len(read()["Event"].(record)["Attendees"].([]any)) != 1 {
+	added := read()["Event"].(record)
+	if len(added["Attendees"].([]any)) != 1 {
 		t.Fatal("first attendee missing")
+	}
+	shared["SharedEvents"] = added["SharedEventContent"]
+	shared["AttendeesEvents"] = added["AttendeesEventContent"]
+	shared["Attendees"] = added["Attendees"]
+	first := added["Attendees"].([]any)[0].(record)
+	detail := record{"ID": "row-1", "Token": first["Token"], "Status": first["Status"], "UpdateTime": nil,
+		"Comment": record{"Type": 0, "Message": "fixture"}}
+	shared["AttendeesInfo"] = record{"Attendees": []record{detail}, "MoreAttendees": 0}
+	store(1)
+	fresh = call("read_event", record{"path": plain["path"]})
+	for _, key := range []string{"Token", "Status"} {
+		old := detail[key]
+		if key == "Token" {
+			detail[key] = "unapproved"
+		} else {
+			detail[key] = 3
+		}
+		store(1)
+		bad := record{"event_id": plain["path"], "sender": sender, "snapshot": fresh["etag"], "attendees": []string{guest}}
+		bad["confirmation"] = submit("delete_event", bad)["confirmation"]
+		if result := submit("delete_event", bad); result["write_error"] != "calendar-guest-state" {
+			t.Fatal("conflicting guest metadata", key, result)
+		}
+		clean()
+		detail[key] = old
+	}
+	store(1)
+	for _, op := range []string{"update_event", "delete_event"} {
+		undo := record{"event_id": plain["path"], "sender": sender, "snapshot": fresh["etag"], "attendees": []string{guest}}
+		if op == "update_event" {
+			undo["attendees"] = []string{}
+			undo["remove_attendees"] = []string{guest}
+		}
+		review := submit(op, undo)
+		if review["confirmation"] == nil {
+			t.Fatal("missing undo preview", op, review)
+		}
+		clean()
+		undo["confirmation"] = review["confirmation"]
+		if result := submit(op, undo); result["delivery"] != "submitted" {
+			t.Fatal("undo failed", op, result)
+		}
+		batch := mailRecord(t, dir, "event_sync.request")["Events"].([]any)[0].(record)
+		if batch["ID"] != "e1" {
+			t.Fatal("wrong target")
+		}
+		if op == "update_event" {
+			wire := batch["Event"].(record)
+			if len(wire["Attendees"].([]any)) != 0 || wire["RemovedAttendeeAddresses"].([]any)[0] != guest {
+				t.Fatal("missing attendee removal")
+			}
+		}
+		if err := os.Remove(capture); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 
@@ -314,7 +370,14 @@ func TestPlainCalendarWrites(t *testing.T) {
 				}
 				noMailMutation(t, dir, "event_sync")
 			}
-			event["AttendeesInfo"] = record{"Attendees": []record{}, "MoreAttendees": 0}
+			event["AttendeesInfo"] = []record{}
+			event["MoreAttendees"] = 1
+			save("event.json", record{"Code": 1000, "Event": event})
+			if got := call("update_event", change); got["write_error"] != "calendar-metadata" {
+				t.Fatal("hidden attendee accepted", got)
+			}
+			noMailMutation(t, dir, "event_sync")
+			delete(event, "MoreAttendees")
 			event["Notifications"] = []record{{"Type": 1, "Trigger": "-PT15M"}, {"Type": 0, "Trigger": "-P1D"}}
 			save("event.json", record{"Code": 1000, "Event": event})
 			checkReminders := func() {

@@ -234,24 +234,25 @@ fn solo_metadata_error(event: std.json.DocNode, cal: str, id: str, child:bool) -
     if unsigned_arg(event,"IsOrganizer",0)!=1 {return "calendar-owner"}
     if provider_string(event,"SharedKeyPacket")=="" {return "calendar-packet"}
     if !child && event.get("RecurrenceID") is .Some(value) && !value.is_null() {return "calendar-series"}
-    if !solo_attendees_empty(event) {return "calendar-metadata"}
-    ""
-}
-
-fn solo_attendees_empty(event:std.json.DocNode)->bool {
     // Proton returns the attendee envelope even on personal events.
-    // Accept only an explicitly empty list with no hidden guests.
-    if event.get("AttendeesInfo") is .Some(info) && !info.is_null() && info.encode()!="{}" {
-        if !info.is_object() || !owner_fields(info,["Attendees","MoreAttendees"]) {return false}
-        let .Some(rows)=info.get("Attendees") else {return false}
-        let .Some(more)=info.get("MoreAttendees") else {return false}
-        if !rows.is_array() || rows.len()!=0 || (more.as_u64()!=.Some(0) && more.as_bool()!=.Some(false)) {return false}
+    // An empty container has no entries. A populated envelope must
+    // explicitly account for both visible and hidden guests.
+    if event.get("AttendeesInfo") is .Some(info) && !info.is_null() &&
+       !((info.is_object() || info.is_array()) && info.len()==0) {
+        if !info.is_object() || !owner_fields(info,["Attendees","MoreAttendees"]) {return "calendar-envelope"}
+        let .Some(rows)=info.get("Attendees") else {return "calendar-envelope"}
+        let .Some(more)=info.get("MoreAttendees") else {return "calendar-metadata"}
+        if !rows.is_array() || rows.len()!=0 || (more.as_u64()!=.Some(0) && more.as_bool()!=.Some(false)) {return "calendar-metadata"}
     }
     for key in ["AttendeesEvents","Attendees","MoreAttendees","ParentID"] {
         if event.get(key) is .Some(v) && !v.is_null() && v.encode()!="[]" && v.encode()!="{}" &&
-            v.encode()!="0" && v.encode()!="false" && v.encode()!="\"\"" { return false }
+            v.encode()!="0" && v.encode()!="false" && v.encode()!="\"\"" {
+            if key=="ParentID" {return "calendar-series"}
+            if key=="AttendeesEvents" {return "calendar-guest-blocks"}
+            return "calendar-metadata"
+        }
     }
-    true
+    ""
 }
 
 // Mirror metadata must agree with the signed master. Never change an
@@ -367,7 +368,7 @@ fn calendar_commit(mut a: Account, args: std.json.DocNode, worker: bool, invitat
         let .Some(event) = record.root().get("Event") else { return CAL_LOST }
         if invitation is .Some(plan) {
             if !worker || !valid_invitation_target(event,cal,id) {return CAL_INVALID}
-            guest_fields=previous_guests(event,plan) ?? return CAL_INVALID
+            guest_fields=previous_guests(event,plan) ?? return calendar_reject(worker,"calendar-guest-state")
             guest_record=raw.clone()
         } else {
             let stage=solo_metadata_error(event,cal,id,false)
@@ -418,7 +419,7 @@ fn calendar_commit(mut a: Account, args: std.json.DocNode, worker: bool, invitat
     let metadata=""
     if invitation is .Some(plan) {
         if !deleting {
-            metadata=attendee_fields(plan,guest_record) ?? return CAL_INVALID
+            metadata=attendee_fields(plan,guest_record) ?? return calendar_reject(worker,"calendar-guest-response")
             guest_fields.push(plan.sealed)
         }
     }
