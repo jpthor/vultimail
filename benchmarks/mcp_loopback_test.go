@@ -50,7 +50,7 @@ func TestMixedReads(t *testing.T) {
 	}
 	var mu sync.Mutex
 	var sockets map[string]int
-	var slow bool
+	var scenario string
 	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		row, ok := routes[r.RequestURI]
 		if !ok || r.Method != "GET" || r.Host != "mail.proton.me" {
@@ -60,13 +60,20 @@ func TestMixedReads(t *testing.T) {
 		}
 		mu.Lock()
 		sockets[r.RemoteAddr]++
-		delay := slow && len(sockets) == 1
-		mu.Unlock()
-		if delay {
-			time.Sleep(300 * time.Millisecond)
-		} else {
-			time.Sleep(30 * time.Millisecond)
+		delay := 30 * time.Millisecond
+		if len(sockets) == 1 {
+			switch scenario {
+			case "slow-first":
+				delay = 300 * time.Millisecond
+			case "slow-mid-session":
+				// Start after enrollment, probes and five calendar reads.
+				if sockets[r.RemoteAddr] > 9 {
+					delay = 180 * time.Millisecond
+				}
+			}
 		}
+		mu.Unlock()
+		time.Sleep(delay)
 		fmt.Fprint(w, `{"Code":1000,`+row[1:])
 	}))
 	server.TLS = &tls.Config{Certificates: []tls.Certificate{pair}, MinVersion: tls.VersionTLS12}
@@ -90,12 +97,13 @@ func TestMixedReads(t *testing.T) {
 		t.Fatalf("%v %s", err, log)
 	}
 	var steady time.Duration
-	for _, degraded := range []bool{false, true} {
+	for _, mode := range []string{"steady", "slow-first", "slow-mid-session"} {
+		degraded := mode != "steady"
 		mu.Lock()
-		slow = degraded
+		scenario = mode
 		sockets = map[string]int{}
 		mu.Unlock()
-		t.Run(fmt.Sprintf("slow-first=%t", degraded), func(t *testing.T) {
+		t.Run(mode, func(t *testing.T) {
 			dir, err := os.MkdirTemp("/tmp", "vmmixed-")
 			must(t, err)
 			defer os.RemoveAll(dir)
@@ -178,6 +186,13 @@ func TestMixedReads(t *testing.T) {
 			}
 			if total != 112 || (!degraded && len(sockets) != 1) || (degraded && len(sockets) != 2) {
 				t.Fatal("unexpected request or socket count", total, len(sockets))
+			}
+			if mode == "slow-mid-session" {
+				for _, count := range sockets {
+					if count != 11 && count != 101 {
+						t.Fatal("expected rotation after the two label reads", count)
+					}
+				}
 			}
 			for name, values := range samples {
 				slices.Sort(values)

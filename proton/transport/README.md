@@ -121,8 +121,10 @@ exclusive file per operation. An existing file prevents a second capture.
 ## Mixed MCP latency check
 
 The owner enables TCP_NODELAY and keeps one idle API connection. Two
-consecutive successful reads on a reused connection taking at least 250 ms
-each, with at most 64 KiB decoded per read, retire the socket after delivery.
+consecutive slow reads on a reused connection, with at most 64 KiB decoded
+per read, retire the socket after delivery. The threshold is 120 ms for
+mail labels (types 1 and 3) and message counts, since a custom folder listing
+requests all three in sequence. Other API reads use 250 ms.
 This can happen once per minute. The next request opens a new connection.
 No request is replayed and no service status or folder count is cached.
 
@@ -131,6 +133,8 @@ with a built worker. The benchmark builds a separate mock owner in a
 temporary directory with HTTPS restricted to loopback. It checks calendar
 and contact probes, five calendar listings and five folder listings in each
 of five repetitions. One run uses a steady 30 ms delay. A second run delays
-the first connection by 300 ms per request. The test checks request count,
+the first connection by 300 ms per request. A third changes the first
+connection from 30 to 180 ms per request just before the first folder
+listing. The test checks request count, rotation after both label reads,
 connection count and median recovery. It does not predict latency on a
 uniformly slow network or include Drive, SimpleLogin or SSH.
