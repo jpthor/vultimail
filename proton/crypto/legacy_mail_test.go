@@ -27,6 +27,14 @@ func TestFilterReview(t *testing.T) {
 		t.Fatal(list)
 	}
 	args := record{"name": "Route", "field": "sender", "value": sender, "destination": "Folders/Filed", "enabled": true}
+	pattern := maps.Clone(args)
+	pattern["value"] = "receipts+*@example.invalid, billing@example.invalid"
+	pattern["enabled"] = false
+	plan := call("save_filter", pattern)
+	if plan["requires_confirmation"] != true || !strings.Contains(plan["after"].(record)["sieve"].(string), `anyof (address :matches "From" "receipts+*@example.invalid", address :is "From" "billing@example.invalid")`) {
+		t.Fatal("missing wildcard and exact OR preview", plan)
+	}
+	noMailMutation(t, dir, "filter_check", "filter_create")
 	preview := call("save_filter", args)
 	if preview["requires_confirmation"] != true {
 		t.Fatal(preview)
@@ -73,6 +81,17 @@ func TestFilterReview(t *testing.T) {
 	scan["confirmation"] = call("backfill_filter", scan)["confirmation"]
 	if r := call("backfill_filter", scan); r["complete"] != true {
 		t.Fatal(r)
+	}
+	delete(scan, "confirmation")
+	scan["value"] = pattern["value"]
+	for address, want := range map[string]float64{
+		"Receipts+ABC@example.invalid": 1, "billing@example.invalid": 1,
+		"failed-payments+ABC@example.invalid": 0, "receipts+ABC@sub.example.invalid": 0,
+	} {
+		write("messages.json", record{"Code": 1000, "Total": 1, "Messages": []record{{"ID": "m1", "Sender": record{"Address": address}, "Subject": "Synthetic", "Time": 1735689600, "Unread": 1, "LabelIDs": []string{"0"}}}})
+		if got := call("preview_filter_matches", scan); got["count_on_page"] != want {
+			t.Fatal("unexpected match", address, got)
+		}
 	}
 }
 func TestDraftAndScheduleReview(t *testing.T) {

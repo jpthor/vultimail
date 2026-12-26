@@ -240,6 +240,23 @@ priv fn filter_domain(domain: str) -> bool {
 }
 
 fn filter_condition(field: str, value: str) -> str {
+    if (field=="sender" || field=="recipient") && value.contains(",") {
+        if value.len()>4096 || filter_literal(value,4096)=="" {return ""}
+        let terms:Vec<str> = []
+        let seen=Set.new<str>()
+        for raw in value.split(",") {
+            let item=raw.trim()
+            if terms.len()>=16 || !seen.insert(filter_fold(item)) {return ""}
+            let condition=filter_single(field,item)
+            if condition=="" {return ""}
+            terms.push(move condition)
+        }
+        return "anyof (${std.text.join(terms,", ")})"
+    }
+    filter_single(field,value)
+}
+
+priv fn filter_single(field:str,value:str)->str {
     let quoted = filter_literal(value, 254)
     if quoted == "" { return "" }
     if field == "subject" { return "header :contains \"Subject\" $quoted" }
@@ -252,12 +269,31 @@ fn filter_condition(field: str, value: str) -> str {
     if field != "sender" && field != "recipient" { return "" }
     let parts = value.split("@")
     if parts.len() != 2 || parts[0] == "" || parts[0].len() > 64 || !filter_domain(parts[1]) { return "" }
-    for b in std.bytes.of_str(parts[0]) {
+    let wildcard=parts[0].ends_with("*")
+    let local=std.text.strip_suffix(parts[0],"*") ?? parts[0].clone()
+    if local=="" {return ""}
+    for b in std.bytes.of_str(local) {
         if !std.text.is_ascii_alnum(b) && b != '.' && b != '_' && b != '%' && b != '+' && b != 39 && b != '-' {
             return ""
         }
     }
-    if field == "sender" { "address :is \"From\" $quoted" } else { "address :is [\"To\", \"Cc\", \"Bcc\"] $quoted" }
+    let op=if wildcard {":matches"} else {":is"}
+    if field == "sender" { "address $op \"From\" $quoted" } else { "address $op [\"To\", \"Cc\", \"Bcc\"] $quoted" }
+}
+
+priv fn address_matches(address:str,value:str)->bool {
+    for raw in value.split(",") {
+        let pattern=raw.trim()
+        if !pattern.contains("*") {
+            if pattern==address {return true}
+            continue
+        }
+        let parts=pattern.split("*")
+        if parts.len()==2 && parts[0]!="" && parts[1].starts_with("@") &&
+           address.starts_with(parts[0]) && address.ends_with(parts[1]) &&
+           address.split("@").len()==2 {return true}
+    }
+    false
 }
 
 priv fn filter_leaf(destination: str) -> str {
@@ -362,7 +398,7 @@ fn filter_matches(args: std.json.DocNode) -> str {
         if labels.len() == 0 { return "false" }
         return std.json.encode(labels[labels.len() - 1] == domain)
     }
-    if field == "sender" { return std.json.encode(sender == value) }
+    if field == "sender" { return std.json.encode(address_matches(sender,value)) }
     if field == "subject" {
         return std.json.encode(filter_fold(filter_str(args, "subject")).contains(value))
     }
@@ -372,7 +408,7 @@ fn filter_matches(args: std.json.DocNode) -> str {
     let it = people.elems()
     while it.next(people) is .Some(person) {
         let .Some(address) = person.as_str() else { return "" }
-        if filter_fold(address) == value { return "true" }
+        if address_matches(filter_fold(address),value) { return "true" }
     }
     "false"
 }
@@ -435,6 +471,12 @@ test "structured Sieve conditions reject interpolation, invalid domains and cont
     assert filter_condition("domain", "example") == ""
     assert filter_condition("sender", "xx@bad-.example") == ""
     assert filter_condition("sender", "a@b@example.org") == ""
+    for bad in ["*@example.org","a**@example.org","a*b@example.org","a@*.example.org",
+                "a@x.org,","a@x.org, A@x.org","a@x.org,\nb@x.org","a@x.org, bad"] {
+        assert filter_condition("sender",bad)==""
+    }
+    assert filter_condition("recipient","bot+*@example.org")==r#"address :matches ["To", "Cc", "Bcc"] "bot+*@example.org""#
+    assert filter_condition("subject","one, two")==r#"header :contains "Subject" "one, two""#
 }
 
 test "filing compares folded names and warns about stop commands only at boundaries" {
