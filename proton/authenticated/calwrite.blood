@@ -213,18 +213,41 @@ priv fn cal_keys(a: Account, bootstrap: std.json.DocNode) -> Option<(str,str)> n
     .Some((move member,move auth))
 }
 
-fn solo_event(event: std.json.DocNode, cal: str, id: str, child:bool) -> bool {
-    if provider_string(event,"ID")!=id || provider_string(event,"CalendarID")!=cal ||
-       unsigned_arg(event,"IsOrganizer",0)!=1 || provider_string(event,"SharedKeyPacket")=="" { return false }
-    if !child && event.get("RecurrenceID") is .Some(value) && !value.is_null() { return false }
+// Carry existing provider reminders through a personal edit. Never accept
+// reminder settings from the caller or copy arbitrary provider properties.
+fn personal_reminders(event:std.json.DocNode)->Option<str> {
+    let .Some(rows)=event.get("Notifications") else {return .Some("")}
+    if rows.is_null() {return .Some("")}
+    if !rows.is_array() || rows.len()>32 {return .None}
+    let it=rows.elems()
+    while it.next(rows) is .Some(row) {
+        if !owner_fields(row,["Type","Trigger"]) || unsigned_arg(row,"Type",2)>1 {return .None}
+        let trigger=provider_string(row,"Trigger")
+        if trigger.is_empty() || trigger.len()>64 {return .None}
+        for b in std.bytes.of_str(trigger) {if b<33 || b>126 {return .None}}
+    }
+    .Some(",\"Notifications\":${rows.encode()}")
+}
+
+fn solo_metadata_error(event: std.json.DocNode, cal: str, id: str, child:bool) -> str {
+    if provider_string(event,"ID")!=id || provider_string(event,"CalendarID")!=cal {return "calendar-identity"}
+    if unsigned_arg(event,"IsOrganizer",0)!=1 {return "calendar-owner"}
+    if provider_string(event,"SharedKeyPacket")=="" {return "calendar-packet"}
+    if !child && event.get("RecurrenceID") is .Some(value) && !value.is_null() {return "calendar-series"}
+    if !solo_attendees_empty(event) {return "calendar-metadata"}
+    ""
+}
+
+fn solo_attendees_empty(event:std.json.DocNode)->bool {
     // Proton returns the attendee envelope even on personal events.
     // Accept only an explicitly empty list with no hidden guests.
     if event.get("AttendeesInfo") is .Some(info) && !info.is_null() && info.encode()!="{}" {
         if !info.is_object() || !owner_fields(info,["Attendees","MoreAttendees"]) {return false}
         let .Some(rows)=info.get("Attendees") else {return false}
-        if !rows.is_array() || rows.len()!=0 || unsigned_arg(info,"MoreAttendees",1)!=0 {return false}
+        let .Some(more)=info.get("MoreAttendees") else {return false}
+        if !rows.is_array() || rows.len()!=0 || (more.as_u64()!=.Some(0) && more.as_bool()!=.Some(false)) {return false}
     }
-    for key in ["AttendeesEvents","Attendees","Notifications","MoreAttendees","ParentID"] {
+    for key in ["AttendeesEvents","Attendees","MoreAttendees","ParentID"] {
         if event.get(key) is .Some(v) && !v.is_null() && v.encode()!="[]" && v.encode()!="{}" &&
             v.encode()!="0" && v.encode()!="false" && v.encode()!="\"\"" { return false }
     }
@@ -317,6 +340,7 @@ fn calendar_commit(mut a: Account, args: std.json.DocNode, worker: bool, invitat
     let id = ""
     let previous = ""
     let color = "null"
+    let reminders=""
     let sequence = 0u64
     let prior = ""
     let recurring = false
@@ -345,7 +369,12 @@ fn calendar_commit(mut a: Account, args: std.json.DocNode, worker: bool, invitat
             if !worker || !valid_invitation_target(event,cal,id) {return CAL_INVALID}
             guest_fields=previous_guests(event,plan) ?? return CAL_INVALID
             guest_record=raw.clone()
-        } else if !solo_event(event,cal,id,false) { return calendar_reject(worker,"calendar-metadata") }
+        } else {
+            let stage=solo_metadata_error(event,cal,id,false)
+            if stage!="" {return calendar_reject(worker,stage)}
+            let .Some(settings)=personal_reminders(event) else {return calendar_reject(worker,"calendar-reminders")}
+            reminders=move settings
+        }
         let body = opened_resource(mut a,raw,id,true)
         if body=="" {return CAL_STALE}
         original=body.clone()
@@ -405,7 +434,7 @@ fn calendar_commit(mut a: Account, args: std.json.DocNode, worker: bool, invitat
         change = if create {
             "{\"Overwrite\":0,\"Event\":{$props$metadata,\"Permissions\":3,\"IsOrganizer\":1,\"Color\":null,\"Notifications\":null}}"
         } else {
-            "{\"ID\":${quoted(id)},\"Event\":{$props$metadata,\"Permissions\":1,\"Color\":$color}}"
+            "{\"ID\":${quoted(id)},\"Event\":{$props$metadata$reminders,\"Permissions\":1,\"Color\":$color}}"
         }
     }
     let batch=CalendarBatch {}

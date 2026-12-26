@@ -277,6 +277,7 @@ func TestPlainCalendarWrites(t *testing.T) {
 			delete(event, "SharedEventContent")
 			event["AttendeesEvents"] = []record{}
 			event["AttendeesInfo"] = record{"Attendees": []record{}, "MoreAttendees": 0}
+			event["Notifications"] = []record{{"Type": 1, "Trigger": "-PT15M"}}
 			save("event.json", record{"Code": 1000, "Event": event})
 			handle := got["path"]
 			previous := call("get_event", record{"event_id": handle})
@@ -290,6 +291,7 @@ func TestPlainCalendarWrites(t *testing.T) {
 			for _, info := range []record{
 				{"Attendees": []record{{"Email": "guest@example.invalid"}}, "MoreAttendees": 0},
 				{"Attendees": []record{}, "MoreAttendees": 1},
+				{"Attendees": []record{}, "MoreAttendees": true},
 				{"Attendees": []record{}},
 			} {
 				event["AttendeesInfo"] = info
@@ -299,11 +301,35 @@ func TestPlainCalendarWrites(t *testing.T) {
 				}
 				noMailMutation(t, dir, "event_sync")
 			}
+			event["AttendeesInfo"] = record{"Attendees": []record{}, "MoreAttendees": false}
+			for _, invalid := range []record{
+				{"Type": 2, "Trigger": "-PT1M"},
+				{"Type": 1, "Trigger": "-PT1M", "Email": "guest@example.invalid"},
+				{"Type": 0, "Trigger": "bad\nvalue"},
+			} {
+				event["Notifications"] = []record{invalid}
+				save("event.json", record{"Code": 1000, "Event": event})
+				if result := call("update_event", change); result["write_error"] != "calendar-reminders" {
+					t.Fatal("unsafe reminder metadata", result)
+				}
+				noMailMutation(t, dir, "event_sync")
+			}
 			event["AttendeesInfo"] = record{"Attendees": []record{}, "MoreAttendees": 0}
+			event["Notifications"] = []record{{"Type": 1, "Trigger": "-PT15M"}, {"Type": 0, "Trigger": "-P1D"}}
 			save("event.json", record{"Code": 1000, "Event": event})
+			checkReminders := func() {
+				t.Helper()
+				saved := mailRecord(t, dir, "event_sync.request")["Events"].([]any)[0].(record)["Event"].(record)
+				want := fixture[[]byte](t)(json.Marshal(event["Notifications"]))
+				got := fixture[[]byte](t)(json.Marshal(saved["Notifications"]))
+				if !bytes.Equal(got, want) {
+					t.Fatal("existing reminders changed during edit")
+				}
+			}
 			if result := call("update_event", change); result["path"] != handle {
 				t.Fatal("update failed", result)
 			}
+			checkReminders()
 			if err := os.Remove(file); err != nil {
 				t.Fatal(err)
 			}
@@ -315,6 +341,7 @@ func TestPlainCalendarWrites(t *testing.T) {
 			if result := call("save_event", record{"calendar": "default", "path": handle, "etag": raw["etag"], "icalendar": updated}); result["path"] != handle {
 				t.Fatal("save edit failed", result)
 			}
+			checkReminders()
 			if err := os.Remove(file); err != nil {
 				t.Fatal(err)
 			}

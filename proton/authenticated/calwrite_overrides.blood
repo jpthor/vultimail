@@ -112,6 +112,7 @@ fn stage_overrides(mut batch:CalendarBatch, a:Account, auth:str, uid:str, master
         let id=""
         let previous=""
         let color="null"
+        let reminders=""
         let next=sequence
         let unchanged=false
         for old in prior.children {
@@ -120,7 +121,8 @@ fn stage_overrides(mut batch:CalendarBatch, a:Account, auth:str, uid:str, master
             if doc.is_empty() {return false}
             let event=doc.root().get("Event") ?? return false
             id=old.id.clone()
-            if !solo_event(event,a.calendar,id,true) {return false}
+            if solo_metadata_error(event,a.calendar,id,true)!="" {return false}
+            reminders=personal_reminders(event) ?? return false
             let parts=cal_component(old.card,uid,a.address,true,0,at) ?? return false
             if !series_matches(event,parts) {return false}
             let (signed,cards)=shared_blocks(event) ?? return false
@@ -160,7 +162,7 @@ fn stage_overrides(mut batch:CalendarBatch, a:Account, auth:str, uid:str, master
             if id=="" {
                 batch.changes.push("{\"Overwrite\":0,\"Event\":{$props,\"Permissions\":3,\"IsOrganizer\":1,\"Color\":null,\"Notifications\":null}}")
             } else {
-                batch.changes.push("{\"ID\":${quoted(id)},\"Event\":{$props,\"Permissions\":1,\"Color\":$color}}")
+                batch.changes.push("{\"ID\":${quoted(id)},\"Event\":{$props$reminders,\"Permissions\":1,\"Color\":$color}}")
             }
         }
         batch.ids.push(id.clone())
